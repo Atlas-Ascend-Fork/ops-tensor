@@ -685,12 +685,14 @@ private:
     __aicore__ inline void CalcKBlock(uint64_t m, uint64_t n, bool hasBias, uint64_t& ka, uint64_t& kb,
                                       uint64_t& k0) const
     {
+        constexpr uint64_t A_B_LOAD_BALANCE_FACTOR = 2UL;
         const uint64_t maxMForExtendedK = hasBias ? EXTENDED_L1_K_MAX_M_WITH_BIAS : GMM_FR_WQ_M_L1;
         kb = m <= maxMForExtendedK && n <= NARROW_TILE_N ? L1_K_EXTENDED : L1_K_BASE;
         const uint64_t mAlign = Align16(m);
         const uint64_t aCapacityBytes = A_L1_SINGLE_BUF_SIZE - (hasBias ? BIAS_L1_SINGLE_BUF_SIZE : 0);
         const uint64_t capacity = aCapacityBytes / (mAlign * kb);
-        ka = Min(CeilDiv(n, mAlign * 2), capacity) * kb;
+        // Use a factor of 2 to balance A/B loads: FP8 A uses 1 byte per element, FP4 B packs 2 per byte.
+        ka = Min(CeilDiv(n, mAlign * A_B_LOAD_BALANCE_FACTOR), capacity) * kb;
         k0 = m <= SHORT_TILE_M && n <= NARROW_TILE_N ? L0_K_EXTENDED : L0_K_BASE;
     }
 

@@ -61,7 +61,6 @@ private:
     static constexpr uint64_t GROUP_LIST_TYPE_SPARSE = 2UL;
     static constexpr uint64_t SPARSE_GROUP_LIST_ITEM_STRIDE = 2UL;
     static constexpr uint64_t SPARSE_GROUP_LIST_SPLIT_VALUE_OFFSET = 1UL;
-    static constexpr int64_t BLOCK_CUBE_MASK = BLOCK_CUBE - 1;
     static constexpr uint32_t LEFT_SHIFT_16 = 16;
     // Bit mask that keeps the upper 19 bits of the fp32 scale bits (see kernel_qbmm_cube.h).
     static constexpr uint64_t DEQ_SCALE_MUL = 0xFFFFE000UL;
@@ -273,10 +272,7 @@ private:
                 }
                 continue;
             }
-            // NOTE: BaseMBalance (per-group dynamic M re-balancing) is intentionally disabled to
-            // keep behaviour aligned with cgmct (host-provided baseM). The implementation is kept
-            // for future performance work; re-enable by uncommenting the line below.
-            // BaseMBalance(scheduler, problemM, gmmParams.baseM);
+            // Use the host-provided baseM to match cgmct behavior.
             scheduler.UpdateNextProblem(SchedulerProblemShape{problemM, problemN, problemK, 0});
             ProcessSingleGroup<false>(scheduler, groupIdx);
         }
@@ -291,7 +287,6 @@ private:
         const int64_t problemK = asc::te::get<MNK_K>(problemShape_);
         UpdateBaseOffsets(groupIdx); // unconditional offset advance, see main loop comment
         if (problemM > 0 && problemN > 0 && problemK > 0) {
-            // BaseMBalance(scheduler, problemM, gmmParams.baseM);  // see note in main loop
             scheduler.UpdateNextProblem(SchedulerProblemShape{problemM, problemN, problemK, 0});
             if (IsLastGroupAndNeedSplit(scheduler)) {
                 scheduler.UpdateTailTile();
@@ -322,6 +317,7 @@ private:
         if (params.gmmArrayGmAddr != nullptr) {
             mListGm_ = params.gmmArrayGmAddr;
             kListGm_ = params.gmmArrayGmAddr + GMM_CUBE_MKN_LIST_LEN;
+            // Skip the 2 preceding lists (M and K) to reach the N list.
             nListGm_ = params.gmmArrayGmAddr + GMM_CUBE_MKN_LIST_LEN * 2;
         }
         const ProblemShape initProblemShape{gmmParams.m, gmmParams.n, gmmParams.k, 0};
@@ -355,20 +351,6 @@ private:
         mmadOp_.Init(initProblemShape, l0Shape, static_cast<uint64_t>(gmmParams.kAL1),
                      static_cast<uint64_t>(gmmParams.kBL1), Blaze::Gemm::DOUBLE_BUFFER_COUNT,
                      static_cast<QuantMode>(gmmParams.x2QuantMode), isBias_, enableL0CPingPong);
-    }
-
-    __aicore__ inline void BaseMBalance(BlockScheduler& scheduler, int64_t m, int64_t baseM)
-    {
-        if constexpr (!TRANS_A) {
-            if (m <= 0) {
-                return;
-            }
-            const int64_t safeBaseM = baseM > 0 ? baseM : static_cast<int64_t>(BLOCK_CUBE);
-            const int64_t mCnt = (m + safeBaseM - 1) / safeBaseM;
-            const int64_t balancedBaseM = (m + mCnt - 1) / mCnt;
-            curBaseM_ = static_cast<uint32_t>((balancedBaseM + BLOCK_CUBE_MASK) & ~BLOCK_CUBE_MASK);
-            scheduler.UpdateBaseM(curBaseM_);
-        }
     }
 
     __aicore__ inline bool IsLastGroupAndNeedSplit(const BlockScheduler& scheduler)
