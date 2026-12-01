@@ -19,7 +19,6 @@
 #include "blaze/gemm/block/block_scheduler_grouped_matmul.h"
 #include "blaze/gemm/kernel/kernel_universal_decl.h"
 #include "blaze/gemm/policy/dispatch_policy.h"
-#include "blaze/epilogue/block/block_epilogue_rotate_quant.h"
 
 namespace Blaze {
 namespace Gemm {

@@ -472,7 +472,7 @@ private:
     bool deferWriteback_ = false;
     bool pendingWriteback_[WORKSPACE_COUNT] = {false, false};
     bool inputDoubleBuffered_{false};
-    uint32_t ubSlotBytes_{AscendC::TOTAL_UB_SIZE};
+    uint32_t ubSlotBytes_{};
     bool splitM_{false};
     uint64_t inputSequence_{0};
 };
