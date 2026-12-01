@@ -42,7 +42,8 @@ def generate(args):
         dtype=np.float32,
     ).astype(np.float32)
     golden_max = np.full((TOTAL_T, TOTAL_S), np.finfo(np.float32).min, dtype=np.float32)
-    golden_sum = np.zeros((TOTAL_T, TOTAL_S), dtype=np.float32)
+    # The empty-history path returns a unit expSum with a zero numerator.
+    golden_sum = np.ones((TOTAL_T, TOTAL_S), dtype=np.float32)
     golden_output = np.zeros((TOTAL_T, TOTAL_S, TOTAL_D), dtype=np.float32)
     if args.valid_blocks > 0:
         valid_residual = residual[:, : args.valid_blocks, :]

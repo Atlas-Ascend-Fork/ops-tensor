@@ -1,0 +1,15 @@
+caseName,m,n,k,groupRows,layoutB,groupListType,hasBias,outputDtype,level0Size,cores
+offset_nz_float16_no_bias,48,64,512,16;12;20,nz,0,0,float16,512,1
+length_nz_float16_no_bias,48,64,512,16;12;20,nz,1,0,float16,512,1
+sparse_zn_bfloat16_bias,48,64,1024,16;12;20,zn,2,1,bfloat16,512,1
+nz_mnk_tails,133,130,514,65;1;67,nz,1,1,float16,512,1
+zn_mnk_tails,133,130,514,65;1;67,zn,0,1,bfloat16,512,1
+single_row_empty_experts,1,2,4,0;1;0,nz,0,0,bfloat16,512,1
+empty_middle_expert,35,66,1024,17;0;18,zn,1,1,float16,512,1
+scale1_window_tail,3,16,4098,1;1;1,nz,1,1,bfloat16,512,1
+level0_segment_256,3,16,4098,1;1;1,nz,1,1,bfloat16,256,1
+scale0_window_tail,3,16,16386,1;1;1,zn,0,1,float16,512,1
+multiple_cores_and_tiles,771,258,1024,257;257;257,nz,1,0,bfloat16,512,2
+sparse_empty_middle_nz,35,66,514,17;0;18,nz,2,1,float16,512,1
+sparse_empty_first_zn,35,17,514,0;17;18,zn,2,0,bfloat16,512,2
+sparse_multiple_empty,1,16,514,0;1;0,nz,2,1,float16,512,1
