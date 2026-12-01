@@ -123,6 +123,7 @@ matmul-weight-quant@ops-tensor:
     release:
       style:
         - ops/ops-tensor/include/blaze/gemm/block/block_mmad_weight_prologue_mx.h
+        - ops/ops-tensor/include/blaze/gemm/block/block_mmad_weight_prologue_mx_pipeline.h
         - ops/ops-tensor/include/blaze/gemm/block/block_scheduler_matmul_swat_with_tail_split.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_matmul_mix_weight_prologue.h
         - ops/ops-tensor/include/blaze/gemm/block/block_mmad_wqmm_mix_prologue_fixpipe_quant.h
@@ -144,6 +145,7 @@ gmm@ops-tensor:
       style:
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_per_token_scale.h
         - ops/ops-tensor/include/blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h
+        - ops/ops-tensor/include/blaze/gemm/block/block_scheduler_wqgmm_n_resplit.h
         - ops/ops-tensor/include/blaze/gemm/block/block_mmad_qgmm_mx.h
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_swiglu_mx_quant.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_gmm_fixpipe_quant.h

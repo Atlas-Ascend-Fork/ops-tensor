@@ -36,6 +36,7 @@
 #define IMPL_TENSOR_API_UTILS_INT_IMPL_H
 #endif
 
+#include "blaze/gemm/block/block_scheduler_wqgmm_n_resplit.h"
 #include "blaze/gemm/kernel/kernel_wqgmm_mix_weight_prologue.h"
 
 #define ACL_CHECK(expr)                                                                                               \

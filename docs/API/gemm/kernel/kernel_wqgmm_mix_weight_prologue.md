@@ -21,15 +21,34 @@ Kernel 层拥有 group/block 调度、AIV Prologue、AIC MMAD 调用和同步生
 
 ## MX Pipeline 策略约束
 
-`Blaze::Gemm::Kernel::MxPipeline::GmmWeightQuantMxKernel` 的 `PipelineStages_` 必须与
-`BlockMmad::DispatchPolicy`、`BlockPrologue::DispatchPolicy` 对应同一个
-`MxWeightPipelineConfig`，否则编译期报错，避免生产者和消费者采用不同的缓冲布局与同步协议。
+优化路径通过 `Blaze::Gemm::Kernel::GemmUniversal` 特化进入，复用现有
+`KernelWqgmmMxMix` 调度标记。第三个模板参数只表示 Epilogue；权重 Prologue
+由 BlockMmad 推导，Scheduler 由调用方包含对应头文件并显式传入。
 
-`MxPipelineMode` 与模式派发语义定义在 `blaze/gemm/policy/dispatch_policy.h` 中的
-`MxWeightPipelinePolicy`；物理缓冲布局和搬运配置仍由 Block 层的
-`MxWeightPipelineConfig` 管理。原有 Config 名称、模式编号和默认路径保持不变。
+`GroupedMatmulWithWeightQuantMxPipeline<Mode, SMS>`
+继承已有权重前处理策略，提供模式、TensorList 语义、权重槽数、scale 槽数和 scale K 窗口。
+权重槽数、scale 槽数和窗口大小由 Mode 推导，不再提供额外模板参数。
+BlockMmad 与 Prologue 共用同一 DispatchPolicy，物理地址由 Block 层内部配置管理。
+Prologue 通过 BlockMmad 模板入参取得 `BlockMmad::PipelineConfig` 中的 BL1 地址与步长，
+不再在 Kernel 层维护另一套分区，也不增加运行时地址数组的构造或传递。
 
-调用方通过 `Params` 和 `operator()` 进入 Kernel；不再提供未使用的 `RunSssUnfolded` 入口。
+N-resplit 调度实现位于 `blaze/gemm/block/block_scheduler_wqgmm_n_resplit.h`，
+旧 Kernel 限定名的兼容别名也放在该文件。Kernel 不包含或绑定具体调度器。
+
+L1Storage 统一管理权重、bias、激活和 scale，不再维护单独的 WeightL1Storage。
+存量实现和流水特化共用的存储与 scale 搬运保留在已有 BlockMmad 头文件内部，
+删除独立的 common 头文件；`block_mmad.h` 统一包含各个特化，文件末尾不追加 include。
+Tensor 构造直接使用 TensorAPI 的 make_tensor、make_mem_ptr 和布局接口，不新增仅本组件使用的公共封装。
+计算和搬运处直接调用 TensorAPI，不额外封装只转调一次的 MMAD、copy 和参数赋值函数。
+
+优化入口的类型组合为：
+
+~~~cpp
+#include "blaze/gemm/block/block_scheduler_wqgmm_n_resplit.h"
+#include "blaze/gemm/kernel/kernel_universal.h"
+using Kernel = Blaze::Gemm::Kernel::GemmUniversal<
+    ProblemShape, BlockMmad, Blaze::Epilogue::Block::BlockEpilogueEmpty, BlockScheduler>;
+~~~
 
 ## 公共接口
 
@@ -249,3 +268,9 @@ Kernel把局部epilogue参数的`inputScale`设为64，恢复FP4转换的数值�
 ### 兼容性边界
 
 主线GMM/QBMM的公共MMAD和默认Epilogue路径不因此切换到新快速实现。参数合法性由上层ACLNN/Tiling校验；Kernel为设备侧`void`模板，不返回ACLNN错误码。
+
+### 参数与物理分区职责
+
+优化策略的 Params 不再传递 L1 offsets 数组。BlockMmad::MakeL1Offsets 根据 bias 生成内部布局，Prologue 获取同一布局规则并持有配置。BlockMmad::MakeParams 负责参数驱动模式的切块和容量初始化，Kernel 仅传递输入地址与属性。
+
+旧 Kernel 暂留以兼容 V2/V3 和路由融合调用，完成调用方迁移后再移除。GemmUniversal 特化由 kernel_universal.h 聚合注册，调用方无需自行寻找特化文件。

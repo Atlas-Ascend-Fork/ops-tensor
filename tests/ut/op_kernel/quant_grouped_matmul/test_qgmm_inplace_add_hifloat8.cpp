@@ -18,6 +18,7 @@
 #include "kernel_ut_runner.h"
 #include "tikicpulib.h"
 #include "qgmm_cube.h"
+#include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
 #include "blaze/epilogue/block/block_epilogue_dequant.h"
 #include "blaze/gemm/block/block_mmad.h"
 #include "blaze/gemm/kernel/kernel_universal.h"

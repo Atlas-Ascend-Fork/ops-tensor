@@ -14,9 +14,9 @@
  * (kernel_universal_decl.h) and then every kernel_xx.h specialization fragment in this directory.
  * Users of these kernels include this header only; the fragments themselves include
  * kernel_universal_decl.h so they stay self-contained without including this header back.
- * Standalone kernel classes are included directly rather than aggregated here:
- * kernel_wqgmm_mix_weight_prologue.h defines GmmWeightQuantMxKernel, and
- * kernel_wqgmm_mx_mix_finalize_routing.h defines GmmWqgmmMxFinalizeRoutingKernel.
+ * The weight-prologue specialization header also retains its legacy standalone entry.
+ * Other standalone kernels are included directly: kernel_wqgmm_mx_mix_finalize_routing.h
+ * defines GmmWqgmmMxFinalizeRoutingKernel.
  * The deprecated rename shim kernel_gmm_fixpipe_quant.h is also included directly.
  */
 #pragma once
@@ -57,6 +57,7 @@
 #include "blaze/gemm/kernel/kernel_tbmm_basic.h"
 #include "blaze/gemm/kernel/kernel_tqbmm.h"
 #include "blaze/gemm/kernel/kernel_wqgmm_mix_antiquant.h"
+#include "blaze/gemm/kernel/kernel_wqgmm_mix_weight_prologue.h"
 #include "blaze/gemm/kernel/kernel_wqmm_mix_antiquant.h"
 #include "blaze/gemm/kernel/kernel_wqmm_mix_pergroup.h"
 #include "blaze/gemm/kernel/kernel_rotate_dual_level_quant.h"

@@ -29,6 +29,7 @@
 #define __fp4e2m1x2 fp4x2_e2m1_t
 #define __fp4e1m2x2 fp4x2_e1m2_t
 #endif
+#include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
 #include "blaze/gemm/kernel/kernel_wqgmm_mix_weight_prologue.h"
 #if defined(ASCENDC_CPU_DEBUG)
 #undef __fp4e1m2x2

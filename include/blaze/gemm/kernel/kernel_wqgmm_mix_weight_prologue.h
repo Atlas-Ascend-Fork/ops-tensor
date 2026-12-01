@@ -10,7 +10,7 @@
 
 /*!
  * \file kernel_wqgmm_mix_weight_prologue.h
- * \brief MX weight-quant grouped-matmul mix kernel with its scheduler and weight prologue.
+ * \brief MX weight-quant grouped-matmul mix kernel with a separate tile scheduler and weight prologue.
  */
 #pragma once
 
@@ -21,7 +21,7 @@
 #include "tensor_api/tensor.h"
 
 #include "blaze/gemm/block/block_mmad.h"
-#include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
+#include "blaze/gemm/kernel/kernel_universal_decl.h"
 #include "blaze/gemm/policy/dispatch_policy.h"
 #include "blaze/gemm/tile/compute.h"
 #include "blaze/gemm/tile/datamove.h"
@@ -38,132 +38,6 @@ using AscendC::HardEvent;
 using AscendC::SetFlag;
 using AscendC::TEventID;
 using AscendC::WaitFlag;
-
-/*!
- * \brief Device-side tile enumerator for N-resplit + split-M execution.
- *
- * The host tiling describes N as three consecutive segments: main blocks,
- * first-tail blocks, and second-tail blocks. For each grouped problem this
- * scheduler further splits M around baseM and assigns the resulting M/N tiles
- * to cube cores in a round-robin order. The starting core rotates between
- * groups so uneven expert sizes do not repeatedly load the same cores.
- */
-template <typename ProblemShape_>
-class BlockSchedulerWqgmmNResplit {
-public:
-    struct Params {
-        uint64_t mainBlockCount;
-        uint64_t mainBlockSize;
-        uint64_t firstTailBlockCount;
-        uint64_t firstTailBlockSize;
-        uint64_t secondTailBlockCount;
-        uint64_t secondTailBlockSize;
-        uint64_t coreNum;
-        uint64_t cubeNumBlocksN;
-        int32_t baseM;
-        uint64_t nSize;
-    };
-
-    using BlockShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
-    using BlockCoord = asc::te::coord<int64_t, int64_t, int64_t, int64_t>;
-    using ProblemShape = ProblemShape_;
-
-    __aicore__ inline explicit BlockSchedulerWqgmmNResplit(const Params& params) : params_(params)
-    {
-        cubeBlockIdx_ = AscendC::GetBlockIdx();
-        if ASCEND_IS_AIV {
-            cubeBlockIdx_ >>= 1;
-        }
-
-        nBlockNum_ = params_.mainBlockCount + params_.firstTailBlockCount + params_.secondTailBlockCount;
-        seg01Count_ = params_.mainBlockCount + params_.firstTailBlockCount;
-        seg1Base_ = params_.mainBlockCount * params_.mainBlockSize;
-        seg2Base_ = seg1Base_ + params_.firstTailBlockCount * params_.firstTailBlockSize;
-    }
-
-    // Initialize the per-group scheduling state before enumerating that group's tiles.
-    __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape)
-    {
-        startBasicBlockId_ = (startBasicBlockId_ + prevTileNum_) % params_.coreNum;
-        mSize_ = asc::te::get<MNK_M>(problemShape);
-        mBlkNum_ = CeilDiv(mSize_, static_cast<uint64_t>(params_.baseM));
-        mStep_ = CeilDiv(mSize_, mBlkNum_);
-        tileNum_ = mBlkNum_ * nBlockNum_;
-
-        const uint64_t first = cubeBlockIdx_ >= startBasicBlockId_ ? cubeBlockIdx_ : cubeBlockIdx_ + params_.coreNum;
-        tileIdx_ = first - startBasicBlockId_;
-        prevTileNum_ = tileNum_;
-    }
-
-    // Return the next element coordinate assigned to this cube core.
-    __aicore__ inline bool GetTileIdx(BlockCoord& blockCoord)
-    {
-        if (tileIdx_ >= tileNum_) {
-            return false;
-        }
-
-        const uint64_t mIdx = tileIdx_ / nBlockNum_;
-        const uint64_t nIdx = tileIdx_ % nBlockNum_;
-        const uint64_t mOffset = mIdx * mStep_;
-        uint64_t nOffset = 0;
-
-        if (nIdx < params_.mainBlockCount) {
-            nOffset = nIdx * params_.mainBlockSize;
-        } else if (nIdx < seg01Count_) {
-            const uint64_t localIdx = nIdx - params_.mainBlockCount;
-            nOffset = seg1Base_ + localIdx * params_.firstTailBlockSize;
-        } else {
-            const uint64_t localIdx = nIdx - seg01Count_;
-            nOffset = seg2Base_ + localIdx * params_.secondTailBlockSize;
-        }
-
-        AscendC::Std::get<MNK_M>(blockCoord) = static_cast<int64_t>(mOffset);
-        AscendC::Std::get<MNK_N>(blockCoord) = static_cast<int64_t>(nOffset);
-
-        tileIdx_ += params_.coreNum;
-        return true;
-    }
-
-    // Resolve the true M/N tile shape for a previously returned coordinate.
-    __aicore__ inline BlockShape GetBlockShape(const BlockCoord& blockCoord) const
-    {
-        const uint64_t mOffset = static_cast<uint64_t>(asc::te::get<MNK_M>(blockCoord));
-        const uint64_t nOffset = static_cast<uint64_t>(asc::te::get<MNK_N>(blockCoord));
-
-        const uint64_t mL1Size = mOffset + mStep_ > mSize_ ? mSize_ - mOffset : mStep_;
-
-        uint64_t segSize = params_.secondTailBlockSize;
-        if (nOffset < seg1Base_) {
-            segSize = params_.mainBlockSize;
-        } else if (nOffset < seg2Base_) {
-            segSize = params_.firstTailBlockSize;
-        }
-        const uint64_t nL1Size = nOffset + segSize > params_.nSize ? params_.nSize - nOffset : segSize;
-        return {static_cast<int64_t>(mL1Size), static_cast<int64_t>(nL1Size), 0, 0};
-    }
-
-private:
-    Params params_;
-
-    uint64_t cubeBlockIdx_{0};
-
-    // N-segment constants derived from host tiling.
-    uint64_t seg01Count_{0};
-    uint64_t seg1Base_{0};
-    uint64_t seg2Base_{0};
-    uint64_t nBlockNum_{0};
-
-    // Per-group runtime state.
-    uint64_t mSize_{0};
-    uint64_t mBlkNum_{0};
-    uint64_t mStep_{0};
-    uint64_t tileNum_{0};
-    uint64_t tileIdx_{0};
-
-    // Cross-group rolling state.
-    uint64_t startBasicBlockId_{0};
-    uint64_t prevTileNum_{0};
-};
 
 static constexpr int32_t QUADRUPLE_BUFFER_NUM = 4;
 
@@ -466,11 +340,11 @@ private:
     static constexpr uint64_t CONTINUOUS_PAIR_K_SMALL = 256UL;
     static constexpr uint64_t CONTINUOUS_PAIR_N_THRESHOLD = 128UL;
     struct V3L1Params {
-        const uint64_t* weightOffsets = MxWeightQuantGmmL1Layout::WEIGHT_OFFSETS;
-        const uint64_t* biasOffsets = MxWeightQuantGmmL1Layout::BIAS_L1_OFFSETS;
-        const uint64_t* scaleBOffsets = MxWeightQuantGmmL1Layout::SCALE_B_OFFSETS;
+        const uint64_t* weightOffsets = Blaze::Gemm::Block::Detail::MxWeightQuantGmmL1Layout::WEIGHT_OFFSETS;
+        const uint64_t* biasOffsets = Blaze::Gemm::Block::Detail::MxWeightQuantGmmL1Layout::BIAS_L1_OFFSETS;
+        const uint64_t* scaleBOffsets = Blaze::Gemm::Block::Detail::MxWeightQuantGmmL1Layout::SCALE_B_OFFSETS;
         decltype(asc::te::make_shape(0L, 0L, 0L, 0L)) l1TileShape = asc::te::make_shape(
-            0L, 0L, 0L, static_cast<int64_t>(MxWeightQuantGmmL1Layout::SCALE_K_WINDOW));
+            0L, 0L, 0L, static_cast<int64_t>(Blaze::Gemm::Block::Detail::MxWeightQuantGmmL1Layout::SCALE_K_WINDOW));
         uint16_t readyFlag = 1;
         uint16_t freeFlag = 0;
         bool hasBias = false;
@@ -787,10 +661,8 @@ __aicore__ inline void WQGMM_MX_PROLOGUE_CLASS::operator()(const GMWeightTensorT
                                                            uint64_t nAlign)
 {
     // Type assertions - __aicore__ guarantees these types are valid
-    static_assert(std::is_same_v<OutType, __fp8e4m3> || AscendC::IsSameType<OutType, fp8_e4m3fn_t>::value,
-                  "OutType must be fp8_e4m3fn_t");
-    static_assert(std::is_same_v<InType, __fp4e2m1x2> || AscendC::IsSameType<InType, fp4x2_e2m1_t>::value ||
-                      AscendC::IsSameType<InType, fp4x2_e1m2_t>::value,
+    static_assert(AscendC::IsSameType<OutType, fp8_e4m3fn_t>::value, "OutType must be fp8_e4m3fn_t");
+    static_assert(AscendC::IsSameType<InType, fp4x2_e2m1_t>::value || AscendC::IsSameType<InType, fp4x2_e1m2_t>::value,
                   "InType must be fp4x2_e2m1_t or fp4x2_e1m2_t");
     static_assert(AscendC::IsSameType<BiasType, half>::value || AscendC::IsSameType<BiasType, bfloat16_t>::value,
                   "BiasType must be half or bfloat16_t");
@@ -1042,6 +914,8 @@ __aicore__ inline auto WQGMM_MX_PROLOGUE_CLASS::MakeL1BiasTensor(uint64_t nL1Siz
  *   by MMAD after prologue conversion to an A-compatible compute type.
  */
 GROUPED_MATMUL_RESPLIT_KERNEL_TEMPLATE_PARAM
+// Compatibility implementation for existing V2/V3 and finalize-routing callers.
+// Retire after all callers migrate to the GemmUniversal specialization below.
 class GmmWeightQuantMxKernel {
 public:
     using ProblemShape = ProblemShape_;
@@ -1057,7 +931,7 @@ public:
     using BiasType = typename BlockMmad::BiasType;
     static constexpr bool HAS_EPILOGUE = !AscendC::Std::is_same_v<BlockEpilogue, void>;
     using EpilogueParamsOwner = AscendC::Std::conditional_t<HAS_EPILOGUE, BlockEpilogue, BlockPrologue>;
-    using Scheduler = Block::BlockSchedulerGmmSwatWithTailSplit;
+    using Scheduler = BlockScheduler;
     using ScaleType = ScaleAType;
     using LayoutB = typename BlockMmad::LayoutB;
     using LayoutScaleB = typename BlockMmad::LayoutScaleB;
@@ -1081,6 +955,10 @@ public:
         "BlockMmad and BlockPrologue must use the same dispatch policy");
     static_assert(AscendC::Std::is_same_v<typename BlockMmad::DispatchPolicy::ScheduleType, KernelWqgmmMxMix>,
                   "GMM MX A8W4 requires KernelWqgmmMxMix scheduling");
+    static_assert(
+        AscendC::Std::is_one_of_v<typename BlockMmad::DispatchPolicy, GroupedMatmulWithWeightQuantMx,
+                                  GroupedMatmulFinalizeRoutingWithWeightQuantMx, GroupedMatmulSwigluWithWeightQuantMx>,
+        "Mode-specific MX weight pipelines must use GemmUniversal");
 
     struct GmParams {
         ProblemShape problemShape;
@@ -1337,10 +1215,10 @@ private:
         }
     }
 
-    template <bool IsAic>
+    template <bool IsAic, class BlockInfo>
     __aicore__ inline void DispatchBlock(const Params& params, BlockMmad* blockMmad, BlockPrologue* prologue,
-                                         BlockEpilogue* epilogue, const typename Scheduler::BlockInfo& block,
-                                         uint32_t expert, int64_t mOffset, int64_t groupM, int64_t scaleK)
+                                         BlockEpilogue* epilogue, const BlockInfo& block, uint32_t expert,
+                                         int64_t mOffset, int64_t groupM, int64_t scaleK)
     {
         const auto& shape = block.blockShape;
         const auto& coord = block.blockCoord;
@@ -1625,188 +1503,24 @@ namespace Kernel {
 
 namespace MxPipeline {
 
-template <typename ProblemShape_, bool ColumnFirst = false, bool Incremental = false>
-class BlockSchedulerWqgmmNResplit {
-public:
-    struct Params {
-        uint64_t mainBlockCount;
-        uint64_t mainBlockSize;
-        uint64_t firstTailBlockCount;
-        uint64_t firstTailBlockSize;
-        uint64_t secondTailBlockCount;
-        uint64_t secondTailBlockSize;
-        uint64_t coreNum;
-        uint64_t cubeNumBlocksN;
-        int32_t baseM;
-        uint64_t nSize;
-    };
-
-    using BlockShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
-    using BlockCoord = asc::te::coord<int64_t, int64_t, int64_t, int64_t>;
-    using ProblemShape = ProblemShape_;
-
-    __aicore__ inline explicit BlockSchedulerWqgmmNResplit(const Params& params) : params_(params)
-    {
-        cubeBlockIdx_ = AscendC::GetBlockIdx();
-        if ASCEND_IS_AIV {
-            cubeBlockIdx_ >>= 1;
-        }
-        nBlockNum_ = params_.mainBlockCount + params_.firstTailBlockCount + params_.secondTailBlockCount;
-        seg01Count_ = params_.mainBlockCount + params_.firstTailBlockCount;
-        seg1Base_ = params_.mainBlockCount * params_.mainBlockSize;
-        seg2Base_ = seg1Base_ + params_.firstTailBlockCount * params_.firstTailBlockSize;
-    }
-
-    // Initialize the per-group scheduling state before enumerating that group's tiles.
-    __aicore__ inline void UpdateNextProblem(const ProblemShape& problemShape)
-    {
-        startBasicBlockId_ = (startBasicBlockId_ + prevTileNum_) % params_.coreNum;
-        mSize_ = asc::te::get<MNK_M>(problemShape);
-        mBlkNum_ = CeilDiv(mSize_, static_cast<uint64_t>(params_.baseM));
-        const uint64_t baseM = static_cast<uint64_t>(params_.baseM);
-        // Single and complete M tiles do not need a second dynamic division.
-        mStep_ = mBlkNum_ <= 1 ? mSize_ : (mSize_ == mBlkNum_ * baseM ? baseM : CeilDiv(mSize_, mBlkNum_));
-        tileNum_ = mBlkNum_ * nBlockNum_;
-
-        const uint64_t first = cubeBlockIdx_ >= startBasicBlockId_ ? cubeBlockIdx_ : cubeBlockIdx_ + params_.coreNum;
-        tileIdx_ = first - startBasicBlockId_;
-        prevTileNum_ = tileNum_;
-        // Idle cores never enumerate this group; avoid their division/remainder setup.
-        if (Incremental && tileIdx_ < tileNum_) {
-            const uint64_t innerCount = ColumnFirst ? mBlkNum_ : nBlockNum_;
-            if (innerCount == 1) {
-                outerTileIdx_ = tileIdx_;
-                innerTileIdx_ = 0;
-                outerTileStep_ = params_.coreNum;
-                innerTileStep_ = 0;
-            } else {
-                outerTileIdx_ = tileIdx_ / innerCount;
-                innerTileIdx_ = tileIdx_ % innerCount;
-                outerTileStep_ = params_.coreNum / innerCount;
-                innerTileStep_ = params_.coreNum % innerCount;
-            }
-        }
-    }
-
-    // Return the next element coordinate assigned to this cube core.
-    __aicore__ inline bool GetTileIdx(BlockCoord& blockCoord)
-    {
-        BlockShape unusedShape;
-        return GetTileIdx(blockCoord, unusedShape);
-    }
-
-    __aicore__ inline bool GetTileIdx(BlockCoord& blockCoord, BlockShape& shape)
-    {
-        if (tileIdx_ >= tileNum_) {
-            return false;
-        }
-
-        const uint64_t innerCount = ColumnFirst ? mBlkNum_ : nBlockNum_;
-        const uint64_t outer = Incremental ? outerTileIdx_ : tileIdx_ / innerCount;
-        const uint64_t inner = Incremental ? innerTileIdx_ : tileIdx_ % innerCount;
-        const uint64_t mIdx = ColumnFirst ? inner : outer;
-        const uint64_t nIdx = ColumnFirst ? outer : inner;
-        const uint64_t mOffset = mIdx * mStep_;
-        uint64_t nOffset = 0UL;
-        uint64_t segmentSize = params_.secondTailBlockSize;
-
-        if (nIdx < params_.mainBlockCount) {
-            nOffset = nIdx * params_.mainBlockSize;
-            segmentSize = params_.mainBlockSize;
-        } else if (nIdx < seg01Count_) {
-            const uint64_t localIdx = nIdx - params_.mainBlockCount;
-            nOffset = seg1Base_ + localIdx * params_.firstTailBlockSize;
-            segmentSize = params_.firstTailBlockSize;
-        } else {
-            const uint64_t localIdx = nIdx - seg01Count_;
-            nOffset = seg2Base_ + localIdx * params_.secondTailBlockSize;
-        }
-
-        AscendC::Std::get<MNK_M>(blockCoord) = static_cast<int64_t>(mOffset);
-        AscendC::Std::get<MNK_N>(blockCoord) = static_cast<int64_t>(nOffset);
-
-        shape = {static_cast<int64_t>(mOffset + mStep_ > mSize_ ? mSize_ - mOffset : mStep_),
-                 static_cast<int64_t>(nOffset + segmentSize > params_.nSize ? params_.nSize - nOffset : segmentSize), 0,
-                 0};
-        AdvanceTile();
-        return true;
-    }
-
-    // Resolve the true M/N tile shape for a previously returned coordinate.
-    __aicore__ inline BlockShape GetBlockShape(const BlockCoord& blockCoord) const
-    {
-        const uint64_t mOffset = static_cast<uint64_t>(asc::te::get<MNK_M>(blockCoord));
-        const uint64_t nOffset = static_cast<uint64_t>(asc::te::get<MNK_N>(blockCoord));
-        const uint64_t rows = mOffset + mStep_ > mSize_ ? mSize_ - mOffset : mStep_;
-        uint64_t columns = params_.secondTailBlockSize;
-        if (nOffset < seg1Base_) {
-            columns = params_.mainBlockSize;
-        } else if (nOffset < seg2Base_) {
-            columns = params_.firstTailBlockSize;
-        }
-        columns = nOffset + columns > params_.nSize ? params_.nSize - nOffset : columns;
-        return {static_cast<int64_t>(rows), static_cast<int64_t>(columns), 0, 0};
-    }
-
-private:
-    __aicore__ inline void AdvanceTile()
-    {
-        tileIdx_ += params_.coreNum;
-        if constexpr (!Incremental) {
-            return;
-        }
-        outerTileIdx_ += outerTileStep_;
-        innerTileIdx_ += innerTileStep_;
-        const uint64_t innerCount = ColumnFirst ? mBlkNum_ : nBlockNum_;
-        if (innerTileIdx_ >= innerCount) {
-            innerTileIdx_ -= innerCount;
-            ++outerTileIdx_;
-        }
-    }
-
-    Params params_;
-
-    uint64_t cubeBlockIdx_{0};
-
-    // N-segment constants derived from host tiling.
-    uint64_t seg01Count_{0};
-    uint64_t seg1Base_{0};
-    uint64_t seg2Base_{0};
-    uint64_t nBlockNum_{0};
-
-    // Per-group runtime state.
-    uint64_t mSize_{0};
-    uint64_t mBlkNum_{0};
-    uint64_t mStep_{0};
-    uint64_t tileNum_{0};
-    uint64_t tileIdx_{0};
-    uint64_t innerTileIdx_{0};
-    uint64_t outerTileIdx_{0};
-    uint64_t innerTileStep_{0};
-    uint64_t outerTileStep_{0};
-
-    // Cross-group rolling state.
-    uint64_t startBasicBlockId_{0};
-    uint64_t prevTileNum_{0};
-};
-
-template <class OutType_, class InType_, class BiasType_, uint32_t Mode_ = 0U>
+template <class BlockMmad_>
 class GroupedWeightPrologueMx {
 public:
-    using DispatchPolicy = MxWeightPipelineConfig<Mode_, OutType_, BiasType_>;
-    using OutType = OutType_;
-    using InType = InType_;
-    using BiasType = BiasType_;
+    using DispatchPolicy = typename BlockMmad_::DispatchPolicy;
+    using OutType = typename BlockMmad_::AType;
+    using InType = typename BlockMmad_::BType;
+    using BiasType = typename BlockMmad_::BiasType;
     struct Params {
         __gm__ InType* ptrB{nullptr};
     };
-    using PipelineConfig = MxWeightPipelineConfig<Mode_, OutType, BiasType>;
+    using PipelineConfig = typename BlockMmad_::PipelineConfig;
     template <typename MmadParams>
     __aicore__ inline explicit GroupedWeightPrologueMx(const MmadParams& params)
     {
-        weightOffsets_ = params.weightOffsets;
-        biasOffsets_ = params.biasOffsets;
-        scaleBOffsets_ = params.scaleBOffsets;
+        l1Offsets_ = BlockMmad_::MakeL1Offsets(params.hasBias);
+        weightOffsets_ = l1Offsets_.weightOffsets;
+        biasOffsets_ = l1Offsets_.biasOffsets;
+        scaleBOffsets_ = l1Offsets_.scaleBOffsets;
         scaleKWindowSize_ = AscendC::Std::get<SCALE_SHAPE_INDEX>(params.l1TileShape);
         readyFlag_ = params.readyFlag;
         freeFlag_ = params.freeFlag;
@@ -1838,11 +1552,10 @@ public:
         if ((MODE == MxPipelineMode::Aligned) && GetSubBlockIdx() != 0) {
             return;
         }
-        static_assert(std::is_same_v<OutType, __fp8e4m3> || AscendC::IsSameType<OutType, fp8_e4m3fn_t>::value,
-                      "OutType must be fp8_e4m3fn_t");
-        static_assert(std::is_same_v<InType, __fp4e2m1x2> || AscendC::IsSameType<InType, fp4x2_e2m1_t>::value ||
-                          AscendC::IsSameType<InType, fp4x2_e1m2_t>::value,
-                      "InType must be fp4x2_e2m1_t or fp4x2_e1m2_t");
+        static_assert(AscendC::IsSameType<OutType, fp8_e4m3fn_t>::value, "OutType must be fp8_e4m3fn_t");
+        static_assert(
+            AscendC::IsSameType<InType, fp4x2_e2m1_t>::value || AscendC::IsSameType<InType, fp4x2_e1m2_t>::value,
+            "InType must be fp4x2_e2m1_t or fp4x2_e1m2_t");
         static_assert(AscendC::IsSameType<BiasType, half>::value || AscendC::IsSameType<BiasType, bfloat16_t>::value,
                       "BiasType must be half or bfloat16_t");
 
@@ -1858,7 +1571,7 @@ public:
             if (!hasBias_) {
                 const uint64_t nAlignL1 = CeilAlign(nL1Size, static_cast<uint64_t>(BLOCK_CUBE));
                 while (offsetParam.kbL1Size > WEIGHT_FRAGMENT_K &&
-                       nAlignL1 * offsetParam.kbL1Size * sizeof(OutType) > QUAD_B_STRIDE) {
+                       nAlignL1 * offsetParam.kbL1Size * sizeof(OutType) > PipelineConfig::QUAD_B_STRIDE) {
                     offsetParam.kbL1Size >>= 1;
                 }
             }
@@ -1887,7 +1600,7 @@ public:
     }
 
 private:
-    static constexpr auto MODE = static_cast<MxPipelineMode>(Mode_);
+    static constexpr auto MODE = static_cast<MxPipelineMode>(DispatchPolicy::MODE);
     __aicore__ static inline void LoadMxScaleTransposeIndices(uint64_t ubOffset, uint16_t readyEvent)
     {
         auto layout = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1, Tile::MX_SCALE_TRANS_ID_SIZE);
@@ -2080,41 +1793,23 @@ private:
         }
     }
 
-    static constexpr uint64_t QUAD_B_STRIDE = 65536UL;
-    static constexpr uint64_t QUAD_A_BASE = 311296UL;
-    static constexpr uint64_t QUAD_A_STRIDE = 106496UL;
-    static constexpr uint64_t QUAD_SCALE_A_BASE = 262144UL;
-    static constexpr uint64_t QUAD_SCALE_B_BASE = 278528UL;
-    static constexpr uint64_t QUAD_SCALE_STRIDE = 8192UL;
-    static constexpr uint64_t KB = 1024UL;
-    static constexpr uint64_t BIAS_L1_BYTES = 4UL * KB;
-    static constexpr uint64_t DOUBLE_A_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {128UL * KB, 256UL * KB};
-    static constexpr uint64_t DOUBLE_B_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {0UL, 384UL * KB};
-    static constexpr uint64_t DOUBLE_SCALE_A_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {64UL * KB, 448UL * KB};
-    static constexpr uint64_t DOUBLE_SCALE_B_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {96UL * KB, 480UL * KB};
-    static constexpr uint64_t DOUBLE_BIAS_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {64UL * KB, 380UL * KB};
-    static constexpr uint64_t TRIPLE_A_L1_OFFSETS[TRIPLE_BUFFER_COUNT] = {0UL, 256UL * KB, 192UL * KB};
-    static constexpr uint64_t TRIPLE_B_L1_OFFSETS[TRIPLE_BUFFER_COUNT] = {64UL * KB, 320UL * KB, 448UL * KB};
-    static constexpr uint64_t TRIPLE_SCALE_A_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {128UL * KB, 384UL * KB};
-    static constexpr uint64_t TRIPLE_SCALE_B_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {160UL * KB, 416UL * KB};
-
     static constexpr uint64_t UB_MTE2_BUFFER_NUM = 4UL;
     static constexpr uint64_t WEIGHT_8BIT_BUFFER_NUM = 4UL;
-    static constexpr uint64_t DEFAULT_PACKED_INPUT_BYTES = 80UL * KB;
-    static constexpr uint64_t ALIGNED_PACKED_INPUT_BYTES = 64UL * KB;
+    static constexpr uint64_t DEFAULT_PACKED_INPUT_BYTES = 80UL * PipelineConfig::KB;
+    static constexpr uint64_t ALIGNED_PACKED_INPUT_BYTES = 64UL * PipelineConfig::KB;
     static constexpr uint64_t WEIGHT_4BIT_TOTAL_SIZE = (MODE == MxPipelineMode::Aligned) ? ALIGNED_PACKED_INPUT_BYTES :
                                                                                            DEFAULT_PACKED_INPUT_BYTES;
     static constexpr uint64_t WEIGHT_4BIT_SINGLE_BUFFER_SIZE = WEIGHT_4BIT_TOTAL_SIZE / UB_MTE2_BUFFER_NUM;
-    static constexpr uint64_t WEIGHT_8BIT_TOTAL_SIZE = 128UL * KB;
+    static constexpr uint64_t WEIGHT_8BIT_TOTAL_SIZE = 128UL * PipelineConfig::KB;
     static constexpr uint64_t BIAS_UB_SINGLE_BUFFER_SIZE = 512UL;
     static constexpr uint64_t MX_BIAS_SINGLE_VECTOR_SIZE = 128UL;
     static constexpr uint64_t BIAS_UB_TOTAL_SIZE = 4UL * BIAS_UB_SINGLE_BUFFER_SIZE;
     static constexpr uint64_t BIAS_UB_INPUT_OFFSET = WEIGHT_4BIT_TOTAL_SIZE + WEIGHT_8BIT_TOTAL_SIZE;
     static constexpr uint64_t BIAS_UB_OUTPUT_OFFSET = BIAS_UB_INPUT_OFFSET + BIAS_UB_TOTAL_SIZE;
     static constexpr uint64_t MX_SCALE_TRANS_ID_OFFSET = BIAS_UB_OUTPUT_OFFSET + BIAS_UB_TOTAL_SIZE;
-    static constexpr uint64_t MX_SCALE_TRANS_ID_BUFFER_SIZE = 1UL * KB;
+    static constexpr uint64_t MX_SCALE_TRANS_ID_BUFFER_SIZE = 1UL * PipelineConfig::KB;
     static constexpr uint64_t MX_SCALE_OUTPUT_OFFSET = MX_SCALE_TRANS_ID_OFFSET + MX_SCALE_TRANS_ID_BUFFER_SIZE;
-    static constexpr uint64_t MX_SCALE_OUTPUT_SINGLE_BUFFER_SIZE = 16UL * KB;
+    static constexpr uint64_t MX_SCALE_OUTPUT_SINGLE_BUFFER_SIZE = 16UL * PipelineConfig::KB;
     static constexpr uint64_t MX_SCALE_OUTPUT_BUFFER_NUM = ((MODE == MxPipelineMode::ParameterDriven) ||
                                                             (MODE == MxPipelineMode::WeightQuad) ||
                                                             (MODE == MxPipelineMode::OperandTriple)) ?
@@ -2134,8 +1829,8 @@ private:
     constexpr static AscendC::TEventID EVENT_ID_MTE2_TO_V = 0;
     static constexpr uint8_t SYNC_AIC_AIV_MODE = 4;
     static constexpr uint64_t MX_GROUP_SIZE = 32UL;
-    static constexpr uint64_t WEIGHT_L1_INIT_OFFSET = DOUBLE_B_L1_OFFSETS[0UL];
-    static constexpr uint64_t WEIGHT_L1_DB_OFFSET = DOUBLE_B_L1_OFFSETS[1UL];
+    static constexpr uint64_t WEIGHT_L1_INIT_OFFSET = PipelineConfig::DOUBLE_B_L1_OFFSETS[0UL];
+    static constexpr uint64_t WEIGHT_L1_DB_OFFSET = PipelineConfig::DOUBLE_B_L1_OFFSETS[1UL];
     static constexpr uint64_t L1_WEIGHT_OFFSETS[DOUBLE_BUFFER_COUNT] = {WEIGHT_L1_INIT_OFFSET * sizeof(OutType),
                                                                         WEIGHT_L1_DB_OFFSET * sizeof(OutType)};
     static constexpr uint64_t SYNC_AIV_AIC_FLAG = PipelineConfig::READY_FLAG;
@@ -2144,24 +1839,27 @@ private:
     static constexpr uint64_t MX_A8W4_L1_K_CONFIG_512 = 512UL;
     static constexpr uint64_t MX_A8W4_L1_K_DYNAMIC_CONFIG_N_THRESHOLD = 128UL;
     static constexpr uint64_t MX_A8W4_L1_K_DYNAMIC_CONFIG_M_THRESHOLD = 160UL;
-    static constexpr uint64_t BIAS_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {DOUBLE_BIAS_L1_OFFSETS[0UL],
-                                                                      DOUBLE_BIAS_L1_OFFSETS[1UL]};
-    static constexpr uint64_t SCALE_B_L1_INIT_OFFSET = DOUBLE_SCALE_B_L1_OFFSETS[0UL];
-    static constexpr uint64_t SCALE_B_L1_DB_OFFSET = DOUBLE_SCALE_B_L1_OFFSETS[1UL] - DOUBLE_SCALE_B_L1_OFFSETS[0UL];
-    static constexpr uint64_t BIAS_L1_SINGLE_BUFFER_SIZE = BIAS_L1_BYTES;
+    static constexpr uint64_t BIAS_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {PipelineConfig::DOUBLE_BIAS_L1_OFFSETS[0UL],
+                                                                      PipelineConfig::DOUBLE_BIAS_L1_OFFSETS[1UL]};
+    static constexpr uint64_t SCALE_B_L1_INIT_OFFSET = PipelineConfig::DOUBLE_SCALE_B_L1_OFFSETS[0UL];
+    static constexpr uint64_t SCALE_B_L1_DB_OFFSET = PipelineConfig::DOUBLE_SCALE_B_L1_OFFSETS[1UL] -
+                                                     PipelineConfig::DOUBLE_SCALE_B_L1_OFFSETS[0UL];
+    static constexpr uint64_t BIAS_L1_SINGLE_BUFFER_SIZE = PipelineConfig::BIAS_L1_BYTES;
     static constexpr uint64_t MX_SCALE_K_WINDOW_SIZE = (MODE == MxPipelineMode::WeightQuad) ?
                                                            PipelineConfig::DEFAULT_SCALE_WINDOW_K :
                                                            PipelineConfig::SCALE_WINDOW_K;
-    static constexpr uint64_t DOUBLE_WEIGHT_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {DOUBLE_B_L1_OFFSETS[0UL],
-                                                                               DOUBLE_B_L1_OFFSETS[1UL]};
+    static constexpr uint64_t DOUBLE_WEIGHT_L1_OFFSETS[DOUBLE_BUFFER_COUNT] = {
+        PipelineConfig::DOUBLE_B_L1_OFFSETS[0UL], PipelineConfig::DOUBLE_B_L1_OFFSETS[1UL]};
     static constexpr uint64_t TRIPLE_WEIGHT_L1_OFFSETS[TRIPLE_BUFFER_COUNT] = {
-        TRIPLE_B_L1_OFFSETS[0UL], TRIPLE_B_L1_OFFSETS[1UL], TRIPLE_B_L1_OFFSETS[2UL]};
+        PipelineConfig::TRIPLE_B_L1_OFFSETS[0UL], PipelineConfig::TRIPLE_B_L1_OFFSETS[1UL],
+        PipelineConfig::TRIPLE_B_L1_OFFSETS[2UL]};
 
     uint64_t cvLoopIdx_ = 0;
     uint64_t ubMte2LoopIdx_ = 0;
     uint64_t ubComputeLoopIdx_ = 0;
     uint64_t scaleComputeLoopIdx_ = 0;
     uint64_t scaleL1BufIdx_ = 0;
+    typename BlockMmad_::L1Offsets l1Offsets_{};
     const uint64_t* weightOffsets_;
     const uint64_t* biasOffsets_;
     const uint64_t* scaleBOffsets_;
@@ -2194,8 +1892,8 @@ private:
 
     __aicore__ inline uint64_t GetScaleBL1Offset(uint64_t bufferId) const
     {
-        uint64_t offset = l1BufferStage_ == TRIPLE_BUFFER_COUNT ? TRIPLE_SCALE_B_L1_OFFSETS[bufferId] :
-                                                                  DOUBLE_SCALE_B_L1_OFFSETS[bufferId];
+        uint64_t offset = l1BufferStage_ == TRIPLE_BUFFER_COUNT ? PipelineConfig::TRIPLE_SCALE_B_L1_OFFSETS[bufferId] :
+                                                                  PipelineConfig::DOUBLE_SCALE_B_L1_OFFSETS[bufferId];
         return offset +
                (l1BufferStage_ == DOUBLE_BUFFER_COUNT && hasBias_ && bufferId == 0 ? BIAS_L1_SINGLE_BUFFER_SIZE : 0UL);
     }
@@ -2355,7 +2053,7 @@ private:
             const uint64_t shift = hasBias_ && slot == 0 ? BIAS_L1_SINGLE_BUFFER_SIZE : 0;
             if constexpr ((MODE == MxPipelineMode::WeightQuad)) {
                 if (!hasBias_) {
-                    return QUAD_SCALE_B_BASE + slot * QUAD_SCALE_STRIDE;
+                    return PipelineConfig::QUAD_SCALE_B_BASE + slot * PipelineConfig::QUAD_SCALE_STRIDE;
                 }
             }
             return SCALE_B_L1_INIT_OFFSET + slot * SCALE_B_L1_DB_OFFSET + shift;
@@ -2372,7 +2070,7 @@ private:
             return;
         }
         ScaleTransfer transfer{};
-        const uint64_t slots = (MODE == MxPipelineMode::WeightQuad) && !hasBias_ ? QUADRUPLE_BUFFER_COUNT :
+        const uint64_t slots = (MODE == MxPipelineMode::WeightQuad) && !hasBias_ ? PipelineConfig::SCALE_STAGES :
                                                                                    DOUBLE_BUFFER_COUNT;
         transfer.l1Slot = scaleL1BufIdx_++ & (slots - 1);
         const uint64_t firstN = param.nL1Size > BLOCK_CUBE ?
@@ -2415,7 +2113,7 @@ private:
                                                            DOUBLE_WEIGHT_L1_OFFSETS[slot];
         } else if constexpr ((MODE == MxPipelineMode::WeightQuad)) {
             if (!hasBias_) {
-                return (cvLoopIdx_ & (QUADRUPLE_BUFFER_COUNT - 1)) * QUAD_B_STRIDE;
+                return (cvLoopIdx_ & (PipelineConfig::WEIGHT_STAGES - 1)) * PipelineConfig::QUAD_B_STRIDE;
             }
         }
         return L1_WEIGHT_OFFSETS[slot];
@@ -2438,7 +2136,7 @@ private:
             return biasOffsets_[slot];
         } else if constexpr ((MODE == MxPipelineMode::OperandTriple)) {
             const uint64_t biasSlot = l1BufferStage_ == TRIPLE_BUFFER_COUNT ? cvLoopIdx_ % TRIPLE_BUFFER_COUNT : slot;
-            return DOUBLE_BIAS_L1_OFFSETS[biasSlot];
+            return PipelineConfig::DOUBLE_BIAS_L1_OFFSETS[biasSlot];
         } else {
             return BIAS_L1_OFFSETS[slot];
         }
@@ -2467,14 +2165,17 @@ private:
     }
 };
 
-// Macro aliases keep long template specializations readable in declarations/definitions.
-#define GROUPED_MATMUL_RESPLIT_KERNEL_TEMPLATE_PARAM                                              \
-    template <class ProblemShape_, class BlockMmad_, class BlockScheduler_, class BlockEpilogue_, \
-              class BlockPrologue_, bool IsSingleMultiSingle_, uint32_t PipelineStages_>
+} // namespace MxPipeline
 
-#define GROUPED_MATMUL_RESPLIT_KERNEL_CLASS                                                            \
-    GmmWeightQuantMxKernel<ProblemShape_, BlockMmad_, BlockScheduler_, BlockEpilogue_, BlockPrologue_, \
-                           IsSingleMultiSingle_, PipelineStages_>
+// Select the optimized kernel through the same GemmUniversal customization point as other GEMM kernels.
+#define GROUPED_MATMUL_RESPLIT_KERNEL_TEMPLATE_PARAM \
+    template <class ProblemShape_, class BlockMmad_, class BlockEpilogue_, class BlockScheduler_>
+#define GROUPED_MATMUL_RESPLIT_KERNEL_CLASS                                                    \
+    GemmUniversal<ProblemShape_, BlockMmad_, BlockEpilogue_, BlockScheduler_,                  \
+                  AscendC::Std::enable_if_t<AscendC::Std::is_same_v<                           \
+                      typename BlockMmad_::DispatchPolicy,                                     \
+                      GroupedMatmulWithWeightQuantMxPipeline<BlockMmad_::DispatchPolicy::MODE, \
+                                                             BlockMmad_::DispatchPolicy::IS_SINGLE_MULTI_SINGLE>>>>
 
 /*!
  * \brief Group-level orchestrator for the MXFP8(M1 input) + FP4(weight input) grouped matmul path.
@@ -2496,28 +2197,33 @@ private:
  * Key constraints:
  * 1) groupList has groupNum rows; type 2 uses two columns and places empty groups after nonempty groups,
  *    with each partition ordered by expert index.
- * 2) BlockMmad and BlockPrologue must use the same dispatch policy so they agree on tile boundaries and sync points.
+ * 2) BlockMmad and BlockPrologue must use the same dispatch policy so they agree on tile boundaries and sync
+ * points.
  *
  * When to use:
- * - Use this kernel for the weight-quant grouped matmul path where weights are stored in FP4 and must be consumed
- *   by MMAD after prologue conversion to an A-compatible compute type.
+ * - Use this kernel for the weight-quant grouped matmul path where weights are stored in FP4 and must be
+ * consumed by MMAD after prologue conversion to an A-compatible compute type.
  */
-template <class ProblemShape_, class BlockMmad_, class BlockScheduler_, class BlockEpilogue_, class BlockPrologue_,
-          bool IsSingleMultiSingle_, uint32_t PipelineStages_ = 0U>
-class GmmWeightQuantMxKernel {
+template <class ProblemShape_, class BlockMmad_, class BlockEpilogue_, class BlockScheduler_>
+class GemmUniversal<ProblemShape_, BlockMmad_, BlockEpilogue_, BlockScheduler_,
+                    AscendC::Std::enable_if_t<AscendC::Std::is_same_v<
+                        typename BlockMmad_::DispatchPolicy,
+                        GroupedMatmulWithWeightQuantMxPipeline<BlockMmad_::DispatchPolicy::MODE,
+                                                               BlockMmad_::DispatchPolicy::IS_SINGLE_MULTI_SINGLE>>>> {
 public:
     using ProblemShape = ProblemShape_;
     using BlockMmad = BlockMmad_;
     using BlockScheduler = BlockScheduler_;
     using BlockEpilogue = BlockEpilogue_;
-    using BlockPrologue = BlockPrologue_;
+    using BlockPrologue = MxPipeline::GroupedWeightPrologueMx<BlockMmad>;
+    using DispatchPolicy = typename BlockMmad::DispatchPolicy;
     using AType = typename BlockMmad::AType;
     using BType = typename BlockMmad::BType;
     using ScaleAType = typename BlockMmad::ScaleAType;
     using ScaleBType = typename BlockMmad::ScaleBType;
     using CType = typename BlockMmad::CType;
     using BiasType = typename BlockMmad::BiasType;
-    static constexpr bool IS_SINGLE_MULTI_SINGLE = IsSingleMultiSingle_;
+    static constexpr bool IS_SINGLE_MULTI_SINGLE = DispatchPolicy::IS_SINGLE_MULTI_SINGLE;
     struct Params {
         ProblemShape problemShape;
         typename BlockMmad::Params mmad;
@@ -2528,11 +2234,11 @@ public:
         uint32_t hasBias;
     };
 
-    __aicore__ inline GmmWeightQuantMxKernel() = default;
+    __aicore__ inline GemmUniversal() = default;
     __aicore__ inline void operator()(const Params& params);
 
 private:
-    static constexpr auto MODE = static_cast<MxPipelineMode>(PipelineStages_);
+    static constexpr auto MODE = static_cast<MxPipelineMode>(DispatchPolicy::MODE);
     template <typename AType, bool AllowFastPath>
     __aicore__ static inline void CalcMxKernelKBlock(uint64_t mL1Size, uint64_t nL1Size, uint64_t aBufferBytes,
                                                      uint64_t& kaL1Size, uint64_t& kbL1Size, uint64_t& l0KSize)
@@ -2604,12 +2310,9 @@ private:
         return tensorList.GetDataPtr<T_>(tensorIdx);
     }
 
-    using PipelineConfig = MxWeightPipelineConfig<PipelineStages_, typename BlockMmad::AType,
-                                                  typename BlockMmad::BiasType>;
-    static_assert(AscendC::Std::is_same_v<typename BlockMmad::DispatchPolicy, PipelineConfig>,
-                  "Kernel pipeline mode must match BlockMmad dispatch policy");
-    static_assert(AscendC::Std::is_same_v<typename BlockPrologue::DispatchPolicy, PipelineConfig>,
-                  "Kernel pipeline mode must match weight prologue dispatch policy");
+    using PipelineConfig = typename BlockMmad::PipelineConfig;
+    static_assert(AscendC::Std::is_same_v<typename BlockPrologue::DispatchPolicy, DispatchPolicy>,
+                  "Kernel pipeline policy must match weight prologue policy");
     struct ProblemInfo {
         uint64_t k;
         uint64_t n;
@@ -2636,45 +2339,6 @@ private:
                               (groupListType_ == GROUP_LIST_TYPE_SPARSE ? SPARSE_GROUP_LIST_ITEM_STRIDE : 1U);
         return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(groupListGm_),
                                     TensorLayoutGroupList{}(1, size));
-    }
-
-    __aicore__ inline void InitializeMmad(const Params& params)
-    {
-        if constexpr ((MODE == MxPipelineMode::ParameterDriven)) {
-            constexpr uint64_t KB = 1024UL;
-            constexpr uint64_t BIAS_BYTES = 4UL * KB;
-            constexpr uint64_t L1_M = 256UL;
-            constexpr uint64_t L1_N = 256UL;
-            constexpr uint64_t K_STAGE = 256UL;
-            constexpr uint64_t SCALE_WINDOW = 4096UL;
-            const bool bias = params.hasBias != 0;
-            const uint64_t biasBytes = bias ? BIAS_BYTES : 0;
-            constexpr uint64_t weightBytes = L1_M * K_STAGE;
-            constexpr uint64_t l0K = K_STAGE / DOUBLE_BUFFER_COUNT;
-            for (uint64_t i = 0UL; i < DOUBLE_BUFFER_COUNT; ++i) {
-                const uint64_t shift = bias && i == 0 ? BIAS_BYTES : 0;
-                mmadParams_.weightOffsets[i] = i * 384UL * KB;
-                mmadParams_.biasOffsets[i] = (i == 0 ? 64UL : 380UL) * KB;
-                mmadParams_.aOffsets[i] = (128UL * KB) + i * (128UL * KB) + shift;
-                mmadParams_.scaleAOffsets[i] = (64UL * KB) + i * (384UL * KB) + shift;
-                mmadParams_.scaleBOffsets[i] = (96UL * KB) + i * (384UL * KB) + shift;
-            }
-            mmadParams_.aGmAddr = params.mmad.aGmAddr;
-            mmadParams_.scaleAGmAddr = params.mmad.scaleAGmAddr;
-            mmadParams_.scaleBGmAddr = params.mmad.scaleBGmAddr;
-            mmadParams_.biasGmAddr = params.mmad.biasGmAddr;
-            mmadParams_.cGmAddr = params.mmad.cGmAddr;
-            mmadParams_.aBufferBytes = (128UL * KB) - biasBytes;
-            mmadParams_.bBufferBytes = weightBytes;
-            mmadParams_.l1TileShape = {L1_M, L1_N, K_STAGE, SCALE_WINDOW};
-            mmadParams_.l0TileShape = {L1_M, L1_N, l0K};
-            mmadParams_.l1BufferNum = DOUBLE_BUFFER_COUNT;
-            mmadParams_.hasBias = bias;
-            mmadParams_.explicitL1Offsets = true;
-            mmadParams_.readyFlag = PipelineConfig::READY_FLAG;
-            mmadParams_.freeFlag = PipelineConfig::FREE_FLAG;
-            mmadParams_.seedWeightCredits = false;
-        }
     }
 
     __aicore__ inline void InitializeInputs(const Params& params)
@@ -2866,7 +2530,7 @@ private:
         if constexpr ((MODE == MxPipelineMode::ParameterDriven)) {
             return BlockMmad(mmadParams_);
         } else if constexpr ((MODE == MxPipelineMode::OperandTriple)) {
-            return BlockMmad(TRIPLE_BUFFER_COUNT);
+            return BlockMmad(PipelineConfig::WEIGHT_STAGES);
         } else {
             return BlockMmad{};
         }
@@ -2877,7 +2541,7 @@ private:
         if constexpr ((MODE == MxPipelineMode::ParameterDriven)) {
             return BlockPrologue(mmadParams_);
         } else if constexpr ((MODE == MxPipelineMode::OperandTriple)) {
-            return BlockPrologue(hasBias, TRIPLE_BUFFER_COUNT);
+            return BlockPrologue(hasBias, PipelineConfig::WEIGHT_STAGES);
         } else {
             return BlockPrologue(hasBias);
         }
@@ -2913,7 +2577,9 @@ private:
 GROUPED_MATMUL_RESPLIT_KERNEL_TEMPLATE_PARAM
 __aicore__ inline void GROUPED_MATMUL_RESPLIT_KERNEL_CLASS::operator()(const Params& params)
 {
-    InitializeMmad(params);
+    if constexpr (MODE == MxPipelineMode::ParameterDriven) {
+        mmadParams_ = BlockMmad::MakeParams(params.mmad, params.hasBias != 0);
+    }
     InitializeInputs(params);
     BlockScheduler scheduler(params.scheduler);
     const auto info = GetProblemInfo(params);
@@ -2927,8 +2593,6 @@ __aicore__ inline void GROUPED_MATMUL_RESPLIT_KERNEL_CLASS::operator()(const Par
 
 #undef GROUPED_MATMUL_RESPLIT_KERNEL_CLASS
 #undef GROUPED_MATMUL_RESPLIT_KERNEL_TEMPLATE_PARAM
-
-} // namespace MxPipeline
 
 } // namespace Kernel
 } // namespace Gemm

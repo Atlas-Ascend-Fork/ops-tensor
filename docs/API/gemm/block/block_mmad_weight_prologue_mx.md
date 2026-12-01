@@ -46,7 +46,7 @@ GMM/GMMFR 的构造参数包含 L1 分区、缓冲容量、ready/free 标志和�
 - AIV 是 B/bias L1 的生产者，AIC 等待 ready 标志；AIC 完成当前 K window 后发送 free 标志。
 - A、ScaleA 的 GM→L1 和全部操作数的 L1→L0 搬运由本组件负责；QBMM 还搬运 ScaleB 到 L1。
   B/bias 的 L1 地址和槽位所有权来自
-  `WeightL1Storage` 协作契约。
+  `L1Storage` 协作契约。
 
 ## 模板类型和别名
 
@@ -140,7 +140,7 @@ QBMM 按 host tiling 设置固定 K 尺寸，并使用默认的 ready/free 标�
 
 `SyncProtocol` 提供 QBMM 默认 ready/free 标志的模式和编号；GMM 使用 Params 中的编号。
 跨核握手通过 `sync.h` 的 CV 同步接口执行，AIC 使用 `PIPE_MTE1`，AIV 使用 `PIPE_MTE3`。
-`WeightL1Storage` 提供 `Init`、
+`L1Storage` 提供 `Init`、
 `MakeWeightTensor`、`MakeBiasTensor`、`WeightBufferSize`、`BiasBufferSize` 和 `BuffersPerHalf`。
 它们是 Kernel prologue 与 BlockMmad 之间的内部协作契约，调用方通常通过 Kernel 使用，不应自行创建
 第二套 L1 地址或同步协议。
