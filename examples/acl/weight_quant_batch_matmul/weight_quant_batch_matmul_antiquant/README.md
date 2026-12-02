@@ -17,7 +17,10 @@ weightDequant = (cast(weight) + antiquantOffset) * antiquantScale
 
 ## 支持架构
 
-Ascend 950 / DAV_3510，使用设备 0。
+本样例的编译目标为 Ascend 950 / DAV_3510，使用设备 0。入口固定为 `KERNEL_TYPE_MIX_AIC_1_2`，策略参数 `AivNum_` 固定为 2。
+
+WQMM Kernel 在 DAV_9201 和 DAV_9202 上使用 `KERNEL_TYPE_MIX_AIC_1_1`，策略参数 `AivNum_` 取 1。
+单 AIV 的组装方式见 [Kernel 调用示例](../../../../docs/API/gemm/kernel/kernel_wqmm_mix_antiquant.md#调用示例)。
 
 ## 使用约束
 

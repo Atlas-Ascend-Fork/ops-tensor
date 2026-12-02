@@ -3,9 +3,24 @@
  * Licensed under the CANN Open Software License Agreement Version 2.0.
  * See LICENSE in the root of the software repository for the full license.
  */
+#include <cstdlib>
+#include <iostream>
 #include "gtest/gtest.h"
+#include "gtest/gtest-spi.h"
 #include "wqmm_test_utils.h"
 #include "weight_quant_batch_matmul.h"
+
+namespace Blaze::Gemm {
+struct WqmmSingleAivCpuDebugSchedule {};
+
+// Use the SDK's 1:1 CPU runner on 3510 while keeping the production SoC guard.
+// Only this test schedule admits one AIV in a 3510 build.
+template <uint32_t UbInner, QuantMode Mode>
+struct MatmulWithWeightAntiquant<1, UbInner, 2, Mode, false, WqmmSingleAivCpuDebugSchedule>
+    : MatmulWithWeightAntiquant<2, UbInner, 2, Mode, false, KernelMmadAPrefetchBAntiquant> {
+    static constexpr uint64_t AIV_NUM = 1;
+};
+} // namespace Blaze::Gemm
 
 namespace {
 using namespace WeightQuantBatchMatmulUT;
@@ -17,8 +32,12 @@ struct ExecutionCase {
 template <class Component>
 __global__ __aicore__ void AntiquantExecutionKernel(GM_ADDR config, GM_ADDR traces)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     using Kernel = typename Component::Kernel;
+    if constexpr (Component::DispatchPolicy::AIV_NUM == 1) {
+        KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+    } else {
+        KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    }
     auto params = *reinterpret_cast<const typename Kernel::Params*>(config);
     uint64_t lane = 0;
     if ASCEND_IS_AIV {
@@ -46,6 +65,7 @@ void Execute(const ExecutionCase& c)
     constexpr bool TRANS = !Blaze::Gemm::IsTrans<typename Component::LayoutB>::value;
     constexpr bool OFFSET = Policy::HAS_ANTIQUANT_OFFSET;
     constexpr bool CHANNEL = Policy::ANTIQUANT_TYPE == QuantMode::PERCHANNEL_MODE;
+    constexpr bool SINGLE_AIV = Policy::AIV_NUM == 1;
     GmBuffer a(c.m * c.k * sizeof(X)), b(c.n * c.k), scale(c.n * sizeof(X)), offset(c.n * sizeof(X)),
         bias(c.n * sizeof(Bias)), output(c.m * c.n * sizeof(X) + 64), config(sizeof(typename Kernel::Params)),
         traces(3 * sizeof(VectorTrace));
@@ -62,8 +82,9 @@ void Execute(const ExecutionCase& c)
     params.mmadParams.biasGmAddr = bias.Get();
     params.mmadParams.hasBias = c.bias;
     params.mmadParams.kSize = c.k;
-    params.mmadParams.l1TileShape = asc::te::make_shape(int64_t(16), int64_t(32), c.ka, c.kb);
-    params.mmadParams.l0TileShape = asc::te::make_shape(int64_t(16), int64_t(32), int64_t(64));
+    const int64_t baseN = SINGLE_AIV ? c.n : 32;
+    params.mmadParams.l1TileShape = asc::te::make_shape(int64_t(16), baseN, c.ka, c.kb);
+    params.mmadParams.l0TileShape = asc::te::make_shape(int64_t(16), baseN, int64_t(64));
     params.prologueParams.bGmAddr = b.Get();
     params.prologueParams.scaleGmAddr = scale.Get();
     params.prologueParams.offsetGmAddr = offset.Get();
@@ -76,7 +97,7 @@ void Execute(const ExecutionCase& c)
     else
         params.schedulerParams = {16, 1, 0, 0, uint64_t(c.n), 16, 8, 1, 1};
     config.Set(std::vector<typename Kernel::Params>{params});
-    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+    AscendC::SetKernelMode(SINGLE_AIV ? KernelMode::MIX_AIC_1_1 : KernelMode::MIX_MODE);
     auto kernel = AntiquantExecutionKernel<Component>;
     ASSERT_TRUE(KERNEL_RUN_KF(kernel, 1, config.Get(), traces.Get()));
     auto* actual = reinterpret_cast<VectorTrace*>(traces.Get());
@@ -84,19 +105,20 @@ void Execute(const ExecutionCase& c)
     EXPECT_EQ(actual[0].stores, 0U);
     std::vector<uint64_t> widths = c.n == 88 ? std::vector<uint64_t>{32, 32, 16, 8} :
                                                std::vector<uint64_t>{uint64_t(c.n)};
-    for (uint64_t lane = 0; lane < 2; ++lane) {
+    for (uint64_t lane = 0; lane < Policy::AIV_NUM; ++lane) {
         uint64_t loads = 0, stores = 0;
         for (auto width : widths) {
             for (int64_t start = 0; start < c.k; start += c.kb) {
                 uint64_t lenK = std::min(c.kb, c.k - start);
                 if (TRANS) {
-                    uint64_t rows = lane == 0 ? width / 2 : width - width / 2;
+                    uint64_t splitN = width / Policy::AIV_NUM;
+                    uint64_t rows = lane == 0 ? splitN : width - splitN;
                     uint64_t vfBlocks = (lenK + 255) / 256;
                     stores += vfBlocks * rows * 2;
                     loads += vfBlocks * rows * (2 + (CHANNEL ? 1 + OFFSET : 0));
                 } else {
-                    uint64_t halfK = c.kb / 2;
-                    uint64_t localK = lane == 0 ? std::min(lenK, halfK) : (lenK > halfK ? lenK - halfK : 0);
+                    uint64_t splitK = c.kb / Policy::AIV_NUM;
+                    uint64_t localK = lane == 0 ? std::min(lenK, splitK) : (lenK > splitK ? lenK - splitK : 0);
                     for (uint64_t startK = 0; startK < localK; startK += 64) {
                         auto rows = std::min<uint64_t>(64, localK - startK);
                         uint64_t vfBlocks = (width + 255) / 256;
@@ -115,6 +137,10 @@ void Execute(const ExecutionCase& c)
         EXPECT_EQ(actual[lane + 1].sync.unexpectedFlags, 0U);
         EXPECT_EQ(actual[lane + 1].stores, stores * mTiles);
         EXPECT_EQ(actual[lane + 1].loads, loads * mTiles);
+    }
+    if constexpr (SINGLE_AIV) {
+        // Two complete L1 rounds fit before the AIV waits to write the K tail.
+        EXPECT_EQ(actual[1].sync.l1CopiesAtFirstWait, TRANS ? 4U : 8U);
     }
     // The PV memory shim does not implement MMAD numerics. Guard checking and
     // exact VF call counts remain observable and do not claim numerical coverage.
@@ -147,6 +173,48 @@ TEST(WqmmAntiquantExecutionTest, Fp8PerTensorSingleKFullA) { Execute<F16Fp8>({16
 TEST(WqmmAntiquantExecutionTest, Bf16Fp8OffsetAndBias) { Execute<B16Fp8>({16, 32, 128, 128, 128, true, false}); }
 TEST(WqmmAntiquantExecutionTest, HiFloat8ChannelKTail) { Execute<F16Hi8>({16, 32, 160, 256, 128, false, false}); }
 TEST(WqmmAntiquantExecutionTest, Bf16HiFloat8TensorMultiUb) { Execute<B16Hi8>({16, 32, 640, 128, 128, false, false}); }
+
+template <bool TransB, QuantMode Mode>
+struct SingleAivInt8 : Components<half, int8_t, half, half, TransB ? 512 : 256, 2, TransB, Mode, false, false> {
+    using Base = Components<half, int8_t, half, half, TransB ? 512 : 256, 2, TransB, Mode, false, false>;
+    using DispatchPolicy = Blaze::Gemm::MatmulWithWeightAntiquant<1, TransB ? 512 : 256, 2, Mode, false,
+                                                                  Blaze::Gemm::WqmmSingleAivCpuDebugSchedule>;
+    using BlockMmad = Blaze::Gemm::Block::BlockMmad<DispatchPolicy, half, typename Base::LayoutA, typename Base::BTypes,
+                                                    typename Base::BLayouts, half, typename Base::LayoutC, half,
+                                                    typename Base::LayoutBias>;
+    using Kernel = Blaze::Gemm::Kernel::GemmUniversal<typename Base::ProblemShape, BlockMmad, void,
+                                                      typename Base::Scheduler>;
+};
+
+template <class Component>
+void ExecuteSingleAiv()
+{
+    // CPU debug retains mode-specific state from the preceding 1:2 tests.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT(
+        {
+            testing::TestPartResultArray failures;
+            using Reporter = testing::ScopedFakeTestPartResultReporter;
+            Reporter reporter(Reporter::INTERCEPT_ONLY_CURRENT_THREAD, &failures);
+            // K rounds 256, 256 and 128 fill the two L1 slots and then reuse the first.
+            Execute<Component>({16, 128, 640, 256, 256, false, false});
+            for (int i = 0; i < failures.size(); ++i) {
+                std::cerr << failures.GetTestPartResult(i);
+            }
+            std::_Exit(failures.size() == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+        },
+        testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(WqmmSingleAivExecutionTest, NNPerTensorReusesL1OnKTail)
+{
+    ExecuteSingleAiv<SingleAivInt8<false, QuantMode::PERTENSOR_MODE>>();
+}
+TEST(WqmmSingleAivExecutionTest, NTPerChannelReusesL1OnKTail)
+{
+    ExecuteSingleAiv<SingleAivInt8<true, QuantMode::PERCHANNEL_MODE>>();
+}
+
 // Execute every production component emitted by the compilation matrix as
 // well as the orientation/quantization variants above. All three shapes are
 // needed for each type: blocked A, full interleaved A and contiguous full A

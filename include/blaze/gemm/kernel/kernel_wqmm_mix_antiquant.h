@@ -37,7 +37,7 @@ namespace RegNS = AscendC::Reg;
 
 template <typename XType_, typename WeightType_, typename AntiquantScaleType_, uint32_t UbMte2InnerSize_,
           uint32_t UbMte2BufNum_, bool TransB_, QuantMode AntiquantType_, bool HasAntiquantOffset_,
-          typename SyncProtocol_, typename SharedMemProvider_>
+          typename SyncProtocol_, typename SharedMemProvider_, uint64_t AivNum_ = 2>
 class KernelWqmmMixAntiquantPrologue {
     static_assert(AscendC::IsSameType<XType_, half>::value || AscendC::IsSameType<XType_, bfloat16_t>::value,
                   "KernelWqmmMixAntiquantPrologue requires FP16/BF16 output");
@@ -476,6 +476,7 @@ private:
         AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE3>(
             SyncProtocol::AIC_FREE_FLAG + (AscendC::GetSubBlockIdx() == 1 ? SyncProtocol::FLAG_ID_MAX : 0));
     }
+
     __aicore__ inline void SetAivToAic()
     {
         AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE3>(
@@ -489,16 +490,18 @@ private:
         uint64_t kSplitSize = kbL1Size_ >> 1;
         for (uint64_t kL1Offset = 0; kL1Offset < kSize; kL1Offset += kbL1Size_, cvLoopIdx_++) {
             uint64_t l1RealK = CalcRealLen(kSize, kL1Offset, kbL1Size_);
-            uint64_t coreKOffset = AscendC::GetSubBlockIdx() * kSplitSize;
-            uint64_t mte2RealK = AscendC::GetSubBlockIdx() == 0 ? Min(kSplitSize, l1RealK) :
-                                 l1RealK > kSplitSize           ? l1RealK - kSplitSize :
-                                                                  0;
+            uint64_t coreKOffset = 0;
+            uint64_t mte2RealK = l1RealK;
+            if constexpr (AivNum_ == 2) {
+                coreKOffset = AscendC::GetSubBlockIdx() * kSplitSize;
+                mte2RealK = AscendC::GetSubBlockIdx() == 0 ? Min(kSplitSize, l1RealK) :
+                                                             (l1RealK > kSplitSize ? l1RealK - kSplitSize : 0);
+            }
 
             auto gBTile = gB + (kL1Offset + coreKOffset) * weightStride_;
             CopyGmToUb(gBTile, gScale, gOffset, 0UL, tileN, mte2RealK);
 
-            // The two L1 weight buffers are initially free; reuse waits for the AIC.
-            // Each cross-core flag signals one handoff and cannot count repeated sets.
+            // Both L1 slots start free. The shared FREE flag is consumed in tile order on reuse.
             if (cvLoopIdx_ > 1U) {
                 WaitAicToAiv();
             }
@@ -558,9 +561,13 @@ private:
             return;
         }
         nL1Size_ = tileN;
-        uint64_t vec0Mte2RealN = nL1Size_ >> 1;
-        uint64_t l1RealN = AscendC::GetSubBlockIdx() == 0 ? vec0Mte2RealN : nL1Size_ - vec0Mte2RealN;
-        l1SplitVecOffset_ = AscendC::GetSubBlockIdx() * vec0Mte2RealN;
+        uint64_t l1RealN = nL1Size_;
+        l1SplitVecOffset_ = 0;
+        if constexpr (AivNum_ == 2) {
+            const uint64_t vec0Mte2RealN = nL1Size_ >> 1;
+            l1RealN = AscendC::GetSubBlockIdx() == 0 ? vec0Mte2RealN : nL1Size_ - vec0Mte2RealN;
+            l1SplitVecOffset_ = AscendC::GetSubBlockIdx() * vec0Mte2RealN;
+        }
 
         for (uint64_t kMte2Offset = 0; kMte2Offset < kSize; kMte2Offset += UbMte2InnerSize_) {
             uint64_t mte2RealK = CalcRealLen(kSize, kMte2Offset, UbMte2InnerSize_);
@@ -743,7 +750,7 @@ private:
         using WeightPrologue = KernelWqmmMixAntiquantPrologue<
             AType, BType, ScaleType, DispatchPolicy::UB_MTE2_INNER_SIZE, DispatchPolicy::UB_MTE2_BUFFER_NUM, TRANS_B,
             DispatchPolicy::ANTIQUANT_TYPE, DispatchPolicy::HAS_ANTIQUANT_OFFSET, typename DispatchPolicy::SyncProtocol,
-            SharedMemProvider>;
+            SharedMemProvider, DispatchPolicy::AIV_NUM>;
         const uint64_t n = static_cast<uint64_t>(asc::te::get<MNK_N>(params.problemShape));
         const uint64_t k = static_cast<uint64_t>(asc::te::get<MNK_K>(params.problemShape));
         AType scaleValue{0};

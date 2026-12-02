@@ -38,13 +38,14 @@ $$
 
 | 项目 | 支持范围 |
 | --- | --- |
-| 架构 | Ascend 950 / DAV_3510 |
+| 架构 | Ascend 950 / DAV_3510、DAV_9201、DAV_9202 |
 | 输入 `x`、输出 `y` | FP16 或 BF16，类型相同 |
 | 权重 `weight` | INT8、FP8 E4M3、HiFloat8 |
 | GM 权重存储 | 连续的 `(N,K)` 或 `(K,N)` 数组，见下表 |
 | `antiquantScale`、`antiquantOffset` | 类型与 `x` 相同；per-tensor 或 per-channel；偏移可选 |
 | `bias` | 形状 `(N,)`，类型为 `x` 类型或 FP32，可选 |
-| AIV 配置 | 每个 AIC 对应两个 AIV，输入缓冲区数量为 2 或 4 |
+| AIV 配置 | DAV_3510 每个 AIC 对应 2 个 AIV，使用 `KERNEL_TYPE_MIX_AIC_1_2`。DAV_9201 和 DAV_9202 每个 AIC 对应 1 个 AIV，使用 `KERNEL_TYPE_MIX_AIC_1_1`。 |
+| UB 权重输入缓冲区数量 | 2 或 4 |
 
 该特化不支持输入 `x` 转置、INT4、FP4、MX 量化和 GM WeightNZ 格式。
 `ProblemShape` 只描述 `(M,N,K)`，不包含 batch 维度。
@@ -82,7 +83,7 @@ Kernel 通过 `!IsTrans<LayoutB>::value` 推导方向。N 轴分块起点为 `co
 
 | 参数 | 含义及取值 |
 | --- | --- |
-| `AivNum_` | 每个 AIC 对应的 AIV 数量，取 2 |
+| `AivNum_` | 每个 AIC 对应的 AIV 数量。DAV_3510 取 2，DAV_9201 和 DAV_9202 必须显式取 1。 |
 | `UbMte2InnerSize_` | 权重输入 UB 行距，单位为字节；默认 512 |
 | `UbMte2BufNum_` | 输入缓冲区数量，取 2 或 4，默认 2 |
 | `AntiquantType_` | `QuantMode::PERCHANNEL_MODE` 或 `QuantMode::PERTENSOR_MODE` |
@@ -113,7 +114,11 @@ Kernel 通过 `!IsTrans<LayoutB>::value` 推导方向。N 轴分块起点为 `co
 ### AIV Prologue
 
 `KernelWqmmMixAntiquantPrologue` 封装权重前处理。其模板参数指定输入与权重类型、UB 行距与缓冲区数量、
-权重方向、反量化模式、同步协议和共享 L1 地址提供者。`AntiquantScaleType_` 必须与 `XType_` 相同。
+权重方向、反量化模式、同步协议和共享 L1 地址提供者，`AivNum_` 由调度策略传入。
+`AntiquantScaleType_` 必须与 `XType_` 相同。
+
+单 AIV 处理整个权重分块。双 AIV 在 `TRANS_B=true` 时沿 N 轴分工，在 `TRANS_B=false` 时沿每个 L1 权重分块的 K 轴分工。
+两种配置均使用两个 L1 权重缓冲区，核间信号见 [BlockMmad 缓冲与同步](../block/block_mmad_wqmm_mix_weight_prologue.md#缓冲与同步)。
 
 其 `Params` 为公开结构：
 
@@ -143,7 +148,7 @@ per-tensor 使用构造参数中的标量；未启用偏移时不读取 `blockOf
 
 ## 调用示例
 
-以下示例组装 INT8 权重、FP16 输入、GM `(N,K)` 权重存储、per-channel 且无偏移的 Kernel 类型：
+以下为 DAV_3510 的组装示例，使用 INT8 权重、FP16 输入、GM `(N,K)` 权重存储和 per-channel 反量化，偏移关闭。
 
 ```cpp
 using Policy = Blaze::Gemm::MatmulWithWeightAntiquant<
@@ -157,6 +162,10 @@ using Scheduler = Blaze::Gemm::Block::BlockSchedulerWqmmTailResplit<Shape>;
 using Kernel = Blaze::Gemm::Kernel::GemmUniversal<Shape, Block, void, Scheduler>;
 ```
 
-填充 `Kernel::Params` 后在混合核入口调用 `Kernel{}(params)`。
-完整的参数组装和运行方式见
+在 DAV_3510 上，入口声明 `KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2)`。
+在 DAV_9201 或 DAV_9202 上，同一权重布局可使用
+`MatmulWithWeightAntiquant<1, 512, 2, QuantMode::PERCHANNEL_MODE, false>`，入口声明
+`KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1)`。调用方需要按单 AIV 处理的完整权重分块配置 UB 行距及分块大小。
+
+填充 `Kernel::Params` 后在混合核入口调用 `Kernel{}(params)`。DAV_3510 的完整参数组装和运行方式见
 [权重反量化样例](../../../../examples/acl/weight_quant_batch_matmul/weight_quant_batch_matmul_antiquant/README.md)。

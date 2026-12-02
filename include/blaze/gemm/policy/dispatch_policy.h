@@ -418,7 +418,7 @@ struct MatmulMultiBlockFixpipeOpti {
 /**
  * @struct MatmulWithWeightAntiquant
  * @brief Blaze dispatch policy for 8-bit weight dequantization followed by AIC matrix multiplication.
- * @param [in] AivNum_: number of AIV sub-blocks per AIC: 3510 uses 2, 9201 uses 1
+ * @param [in] AivNum_: number of AIV sub-blocks per AIC: supports 1 or 2, 3510 uses 2, 9201/9202 uses 1
  * @param [in] UbMte2InnerSize_: weight input UB row pitch in bytes
  * @param [in] UbMte2BufNum_: number of prologue input buffers; only 2 or 4 are supported
  * @param [in] AntiquantType_: per-tensor or per-channel antiquantization
@@ -445,15 +445,13 @@ struct MatmulWithWeightAntiquant {
 
     static constexpr uint32_t BL1_BUFFER_NUM = UbMte2BufNum_;
 
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
-    static_assert(AivNum_ == 1, "Weight antiquantization on 9201 requires MIX_AIC_1_1");
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+    static_assert(AivNum_ == 1, "Weight antiquantization on 9201/9202 requires MIX_AIC_1_1");
 #elif defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
     static_assert(AivNum_ == 2, "Weight antiquantization on 3510 requires MIX_AIC_1_2");
 #else
     static_assert(AivNum_ == 1 || AivNum_ == 2, "Weight antiquantization requires one or two AIV sub-blocks");
 #endif
-    static_assert(!AscendC::Std::is_same_v<KernelSchedule_, KernelMmadAPrefetchBAntiquant> || AivNum_ == 2,
-                  "WQMM weight preprocessing requires two AIV sub-blocks");
     static_assert(UbMte2BufNum_ == 2 || UbMte2BufNum_ == 4,
                   "Weight antiquantization supports only 2 or 4 UB input buffers");
     static_assert(AntiquantType_ == QuantMode::PERTENSOR_MODE || AntiquantType_ == QuantMode::PERCHANNEL_MODE,

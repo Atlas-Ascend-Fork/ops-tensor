@@ -22,6 +22,7 @@ inline thread_local CopyInstruction* observedCopy = nullptr;
 // that bit before forwarding and records every real SDK handoff.
 struct AntiquantSyncTrace {
     uint64_t sets = 0, waits = 0, normalizedSets = 0, normalizedWaits = 0, unexpectedFlags = 0;
+    uint64_t l1Copies = 0, l1CopiesAtFirstWait = 0;
 };
 inline thread_local AntiquantSyncTrace* antiquantSyncTrace = nullptr;
 } // namespace WeightQuantBatchMatmulUT

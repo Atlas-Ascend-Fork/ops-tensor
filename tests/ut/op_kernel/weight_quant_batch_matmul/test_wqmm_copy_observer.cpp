@@ -25,6 +25,9 @@ extern "C" void __wrap__Z17copy_ubuf_to_cbufPvS_htttt(void* dst, void* src, uint
         record->srcGap = srcGap;
         record->dstGap = dstGap;
     }
+    if (auto* trace = WeightQuantBatchMatmulUT::antiquantSyncTrace) {
+        ++trace->l1Copies;
+    }
     __real__Z17copy_ubuf_to_cbufPvS_htttt(dst, src, sid, count, length, srcGap, dstGap);
 }
 
@@ -48,7 +51,9 @@ extern "C" void __wrap__Z15set_intra_block6pipe_tm(int pipe, uint64_t flag)
 extern "C" void __wrap__Z16wait_intra_block6pipe_tm(int pipe, uint64_t flag)
 {
     if (auto* trace = WeightQuantBatchMatmulUT::antiquantSyncTrace) {
-        ++trace->waits;
+        if (trace->waits++ == 0) {
+            trace->l1CopiesAtFirstWait = trace->l1Copies;
+        }
         trace->unexpectedFlags += flag != 8 && flag != 24;
         if (flag == 24) {
             flag -= 16;
