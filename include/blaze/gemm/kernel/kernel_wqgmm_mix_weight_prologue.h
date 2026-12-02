@@ -465,6 +465,7 @@ private:
 
     static constexpr uint64_t MX_GROUP_SIZE = 32;
 
+    static constexpr uint64_t SCALE_SHAPE_INDEX = 3UL;
     // Read-only views into the owning kernel's L1 configuration.
     const uint64_t* weightOffsets_;
     const uint64_t* biasOffsets_;
@@ -482,7 +483,7 @@ __aicore__ inline WQGMM_MX_PROLOGUE_CLASS::GroupedWeightPrologueMx(const MmadPar
     : weightOffsets_(params.weightOffsets),
       biasOffsets_(params.biasOffsets),
       scaleBOffsets_(params.scaleBOffsets),
-      scaleKWindowSize_(AscendC::Std::get<3>(params.l1TileShape)),
+      scaleKWindowSize_(AscendC::Std::get<SCALE_SHAPE_INDEX>(params.l1TileShape)),
       readyFlag_(params.readyFlag),
       freeFlag_(params.freeFlag),
       hasBias_(V3A8w4Fast ? false : params.hasBias)

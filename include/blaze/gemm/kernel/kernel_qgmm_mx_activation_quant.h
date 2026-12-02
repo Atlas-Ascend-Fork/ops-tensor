@@ -1,4 +1,3 @@
-// clang-format off
 /**
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
@@ -9,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+// clang-format off
 /*!
  * \file kernel_qgmm_mx_activation_quant.h
  * \brief Grouped MX matmul kernel with activation and dynamic MX quantization.
