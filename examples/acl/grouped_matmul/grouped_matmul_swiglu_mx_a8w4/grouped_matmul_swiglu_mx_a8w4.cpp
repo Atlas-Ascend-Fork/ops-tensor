@@ -18,6 +18,7 @@
 #if defined(IMPL_STD_ASCENDC_STD_INT_IMPL_H) && !defined(IMPL_TENSOR_API_UTILS_INT_IMPL_H)
 #define IMPL_TENSOR_API_UTILS_INT_IMPL_H
 #endif
+#include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
 #include "blaze/epilogue/block/block_epilogue_swiglu_mx_quant.h"
 #include "blaze/gemm/kernel/kernel_wqgmm_mix_weight_prologue.h"
 #include "data_utils.h"

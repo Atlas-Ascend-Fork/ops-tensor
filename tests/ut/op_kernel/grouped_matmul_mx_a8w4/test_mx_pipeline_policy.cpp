@@ -14,19 +14,21 @@
 namespace {
 using Blaze::Gemm::MxPipelineMode;
 template <MxPipelineMode Mode>
-using Config = Blaze::Gemm::MxWeightPipelineConfig<static_cast<uint32_t>(Mode), fp8_e4m3fn_t, bfloat16_t>;
+using Config = Blaze::Gemm::Block::Detail::MxWeightPipelineConfig<
+    Blaze::Gemm::GroupedMatmulWithWeightQuantMxPipeline<static_cast<uint32_t>(Mode)>, fp8_e4m3fn_t, bfloat16_t>;
 
-TEST(GroupedMatmulMxPipelinePolicyTest, OriginalRetainsDynamicAivContract)
+TEST(GroupedMatmulWithWeightQuantMxPipelineTest, OriginalRetainsDynamicAivContract)
 {
     using Policy = Config<MxPipelineMode::ParameterDriven>;
     EXPECT_EQ(Policy::MODE, static_cast<uint32_t>(MxPipelineMode::ParameterDriven));
-    EXPECT_EQ(Policy::K_SCHEDULE, Blaze::Gemm::WeightPrologueMxKSchedule::DYNAMIC);
-    EXPECT_EQ(Policy::SCALE_B_SOURCE, Blaze::Gemm::WeightPrologueMxScaleBSource::AIV);
+    using DispatchPolicy = Blaze::Gemm::GroupedMatmulWithWeightQuantMxPipeline<0U>;
+    EXPECT_EQ(DispatchPolicy::K_SCHEDULE, Blaze::Gemm::WeightPrologueMxKSchedule::DYNAMIC);
+    EXPECT_EQ(DispatchPolicy::SCALE_B_SOURCE, Blaze::Gemm::WeightPrologueMxScaleBSource::AIV);
     EXPECT_EQ(Policy::WeightStages(false), 2UL);
     EXPECT_EQ(Policy::ScaleWindow(false), 4096UL);
 }
 
-TEST(GroupedMatmulMxPipelinePolicyTest, AlignedRetainsDedicatedInputLayout)
+TEST(GroupedMatmulWithWeightQuantMxPipelineTest, AlignedRetainsDedicatedInputLayout)
 {
     using Policy = Config<MxPipelineMode::Aligned>;
     EXPECT_EQ(Policy::MODE, static_cast<uint32_t>(MxPipelineMode::Aligned));
@@ -35,7 +37,7 @@ TEST(GroupedMatmulMxPipelinePolicyTest, AlignedRetainsDedicatedInputLayout)
     EXPECT_EQ(Policy::WeightStages(false), 2UL);
 }
 
-TEST(GroupedMatmulMxPipelinePolicyTest, TripleRetainsStagesAndBiasFallback)
+TEST(GroupedMatmulWithWeightQuantMxPipelineTest, TripleRetainsStagesAndBiasFallback)
 {
     using Policy = Config<MxPipelineMode::OperandTriple>;
     EXPECT_EQ(Policy::MODE, static_cast<uint32_t>(MxPipelineMode::OperandTriple));
@@ -45,7 +47,7 @@ TEST(GroupedMatmulMxPipelinePolicyTest, TripleRetainsStagesAndBiasFallback)
     EXPECT_EQ(Policy::CreditLimit(1024UL, 256UL, false), 3UL);
 }
 
-TEST(GroupedMatmulMxPipelinePolicyTest, QuadRetainsWindowAndBiasFallback)
+TEST(GroupedMatmulWithWeightQuantMxPipelineTest, QuadRetainsWindowAndBiasFallback)
 {
     using Policy = Config<MxPipelineMode::WeightQuad>;
     EXPECT_EQ(Policy::MODE, static_cast<uint32_t>(MxPipelineMode::WeightQuad));

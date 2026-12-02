@@ -44,7 +44,7 @@
 ### 缓冲和同步
 
 - `l1BufferNum` 由 host tiling 保证为 2 或 4；B、bias 的 L1 半区/槽位地址必须与 AIC 的
-  `WeightL1Storage` 保持一致。
+  `L1Storage` 保持一致。
 - AIV 是 B/bias L1 的生产者，发送 ready 标志；AIC 等待 ready 标志，完成 MMAD 后发送
   free 标志。
 - AIV/AIC 必须使用相同的 `ProblemShape`、Scheduler 参数和 tile 序列。

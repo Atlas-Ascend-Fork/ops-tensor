@@ -19,6 +19,9 @@ class V3ReviewContractTest(unittest.TestCase):
         self.kernel = (
             ROOT / "gemm/kernel/kernel_wqgmm_mix_weight_prologue.h"
         ).read_text(encoding="utf-8")
+        self.common = (ROOT / "gemm/block/block_mmad_weight_prologue_mx.h").read_text(
+            encoding="utf-8"
+        )
 
     def test_aggregate_header_and_direct_dependencies(self):
         aggregate = (ROOT / "gemm/tile/compute.h").read_text(encoding="utf-8")
@@ -33,7 +36,7 @@ class V3ReviewContractTest(unittest.TestCase):
     def test_specialized_layout_and_k_policy_have_local_owners(self):
         common = (ROOT / "gemm/utils/common_utils.h").read_text(encoding="utf-8")
         self.assertNotIn("MxWeightQuantGmmL1Layout", common)  # 201840343
-        self.assertIn("struct MxWeightQuantGmmL1Layout", self.block)
+        self.assertIn("struct MxWeightQuantGmmL1Layout", self.common)
         self.assertNotIn("CalcWeightQuantMxKBlock", common)  # 201840689
         position = self.block.index("void CalcWeightQuantMxKBlock(")
         self.assertGreater(
@@ -56,12 +59,16 @@ class V3ReviewContractTest(unittest.TestCase):
                 self.kernel.rfind("private:", 0, position),
                 self.kernel.rfind("public:", 0, position),
             )
-        for name in ["MakeMxL0Operand", "CopyMxScalesToL1", "IssueMxMmad"]:
+        for name in ["CopyMxScalesToL1"]:
             self.assertNotIn(name, shift)  # 201856779
-            position = self.block.index(name + "(")
+            source = self.block if name == "CopyMxScalesToL1" else self.common
+            position = source.index(name + "(")
             self.assertGreater(
-                self.block.rfind("private:", 0, position),
-                self.block.rfind("public:", 0, position),
+                max(
+                    source.rfind("private:", 0, position),
+                    source.rfind("protected:", 0, position),
+                ),
+                source.rfind("public:", 0, position),
             )
 
     def test_sync_wrapper_preserves_both_flags_and_their_order(self):

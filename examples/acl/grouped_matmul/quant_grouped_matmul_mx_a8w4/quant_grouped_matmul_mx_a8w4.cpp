@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
 #include "blaze/gemm/block/block_mmad_qgmm_mx.h"
 #include "blaze/gemm/kernel/kernel_qgmm_mx.h"
 #include "data_utils.h"

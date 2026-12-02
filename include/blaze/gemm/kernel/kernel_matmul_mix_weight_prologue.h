@@ -70,7 +70,7 @@ private:
     template <typename Tp>
     __aicore__ inline static bool IsCacheLineAligned(uint64_t innerSize);
 
-    using L1Storage = typename BlockMmad::WeightL1Storage;
+    using L1Storage = typename BlockMmad::L1Storage;
     using BiasUbTensor = decltype(asc::te::make_tensor(
         asc::te::make_mem_ptr<asc::te::location::ub, BiasType>(uint64_t{}),
         asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(int64_t{}, int64_t{})));
@@ -191,8 +191,10 @@ __aicore__ inline BLAZE_MATMUL_MIX_WEIGHT_PROLOGUE_CLASS::KernelMatmulMixWeightP
       biasInOffset_(biasInBase_),
       biasOutOffset_(biasOutBase_),
       znOutputInterBufferStride_(VECTOR_ELEMENT_COUNT * mmadParams.ubBufferNum),
-      l1Storage_(static_cast<uint64_t>(asc::te::get<MNK_N>(mmadParams.l1TileShape)),
-                 static_cast<uint64_t>(asc::te::get<MNK_K>(mmadParams.l1TileShape)), mmadParams.l1BufferNum,
+      l1Storage_(static_cast<uint64_t>(asc::te::get<MNK_M>(mmadParams.l1TileShape)),
+                 static_cast<uint64_t>(asc::te::get<MNK_N>(mmadParams.l1TileShape)),
+                 static_cast<uint64_t>(asc::te::get<MNK_K>(mmadParams.l1TileShape)),
+                 static_cast<uint64_t>(asc::te::get<3>(mmadParams.l1TileShape)), mmadParams.l1BufferNum,
                  mmadParams.hasBias)
 {}
 

@@ -37,5 +37,6 @@
 #include "blaze/gemm/block/block_mmad_qbmm_mx_l0c_pingpong.h"
 #include "blaze/gemm/block/block_mmad_qgmm_mx.h"
 #include "blaze/gemm/block/block_mmad_weight_prologue_mx.h"
+#include "blaze/gemm/block/block_mmad_weight_prologue_mx_pipeline.h"
 #include "blaze/gemm/block/block_mmad_wqmm_mix_prologue_fixpipe_quant.h"
 #include "blaze/gemm/block/block_mmad_wqmm_mix_weight_prologue.h"

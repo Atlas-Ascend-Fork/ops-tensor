@@ -182,6 +182,31 @@ using GroupedMatmulWithWeightQuantMx = WeightQuantMxPolicy<KernelWqgmmMxMix, Wei
 
 enum class MxPipelineMode : uint32_t { ParameterDriven = 0U, Aligned = 2U, OperandTriple = 3U, WeightQuad = 4U };
 
+constexpr uint64_t MX_WEIGHT_DEFAULT_SCALE_WINDOW_K = 4096UL;
+constexpr uint64_t MX_WEIGHT_QUAD_SCALE_WINDOW_K = 1024UL;
+constexpr uint64_t MX_WEIGHT_MAX_K_TILE = 512UL;
+
+// Unlike the parameter-driven parent policy, this policy selects staged operand/weight reuse.
+// Pipeline denotes the Aligned, OperandTriple or WeightQuad loading/compute schedule.
+// Mode determines buffer counts; physical addresses are owned by BlockMmad.
+template <uint32_t Mode_, bool IsSingleMultiSingle_ = false>
+struct GroupedMatmulWithWeightQuantMxPipeline : GroupedMatmulWithWeightQuantMx {
+    static constexpr uint32_t MODE = Mode_;
+    static constexpr bool IS_SINGLE_MULTI_SINGLE = IsSingleMultiSingle_;
+    static constexpr bool IS_MX_PIPELINE = true;
+    static constexpr uint64_t WEIGHT_STAGES = Mode_ == static_cast<uint32_t>(MxPipelineMode::WeightQuad) ?
+                                                  QUADRUPLE_BUFFER_COUNT :
+                                                  (Mode_ == static_cast<uint32_t>(MxPipelineMode::OperandTriple) ?
+                                                       TRIPLE_BUFFER_COUNT :
+                                                       DOUBLE_BUFFER_COUNT);
+    static constexpr uint64_t SCALE_STAGES = Mode_ == static_cast<uint32_t>(MxPipelineMode::WeightQuad) ?
+                                                 QUADRUPLE_BUFFER_COUNT :
+                                                 DOUBLE_BUFFER_COUNT;
+    static constexpr uint64_t SCALE_WINDOW_K = Mode_ == static_cast<uint32_t>(MxPipelineMode::WeightQuad) ?
+                                                   MX_WEIGHT_QUAD_SCALE_WINDOW_K :
+                                                   MX_WEIGHT_DEFAULT_SCALE_WINDOW_K;
+};
+
 // Finalize routing uses dynamic K blocking with AIC ScaleB loads and a deferred AIV epilogue.
 using GroupedMatmulFinalizeRoutingWithWeightQuantMx = WeightQuantMxPolicy<
     KernelWqgmmMxMix, WeightPrologueMxKSchedule::DYNAMIC, WeightPrologueMxScaleBSource::AIC>;

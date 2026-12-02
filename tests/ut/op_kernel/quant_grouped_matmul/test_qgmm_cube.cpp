@@ -18,6 +18,7 @@
  * execution without comparing output values.
  */
 
+#include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
 #include <algorithm>
 #include <cstdint>
 #include <type_traits>

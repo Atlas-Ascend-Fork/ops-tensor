@@ -18,6 +18,7 @@
 #include "kernel_operator.h"
 #include "tensor_api/tensor.h"
 #include "blaze/epilogue/block/block_epilogue_finalize_routing.h"
+#include "blaze/gemm/block/block_scheduler_wqgmm_n_resplit.h"
 #include "blaze/gemm/block/block_mmad.h"
 #include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
 #include "blaze/gemm/kernel/kernel_universal.h"
