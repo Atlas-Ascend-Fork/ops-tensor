@@ -166,12 +166,6 @@ using MatmulWithWeightQuantMx = WeightQuantMxPolicy<KernelMixWithWeightPrologue,
  */
 struct MatmulWithWeightQuantPergroup {
     using ScheduleType = KernelMixWithWeightPergroupPrologue;
-    struct SyncProtocol {
-        static constexpr uint16_t MODE = 4U;
-        static constexpr uint16_t AIV_READY_FLAG = 1U;
-        static constexpr uint16_t AIC_FREE_FLAG = 2U;
-        static constexpr uint16_t FLAG_ID_MAX = 16U;
-    };
 };
 
 /**

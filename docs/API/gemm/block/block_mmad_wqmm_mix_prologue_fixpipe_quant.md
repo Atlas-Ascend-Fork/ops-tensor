@@ -20,10 +20,13 @@ Kernel 准备的 per-tile GM slice。转换后权重的 BL1 槽位也由本组�
 ### 架构和 policy
 
 仅支持 `__NPU_ARCH__ == 3510`（arch35），且只能与 `MatmulWithWeightQuantPergroup` 组合
-（`blaze/gemm/policy/dispatch_policy.h`）。该 policy 内嵌 `SyncProtocol`：跨核
-ready/free 标志使用 CrossCore flag（MODE=4，`AIV_READY_FLAG=1`、`AIC_FREE_FLAG=2`、
-影子 id 偏移 `FLAG_ID_MAX=16`），block 侧经 `using SyncProtocol = typename
-DispatchPolicy::SyncProtocol;` 透传。
+（`blaze/gemm/policy/dispatch_policy.h`）。跨核 ready/free 标志不经过 policy，全部取用
+公共接口 `blaze/gemm/utils/sync.h`：同步模式 `SYNC_MODE_INTRA=4`（块内 AIC 与单个 AIV
+之间的点对点握手）；ready 通道 `MIX_AIV_SYNC_AIC_FLAG=1`（AIV -> AIC，B 块已写入 L1）、
+free 通道 `MIX_AIC_SYNC_AIV_FLAG=0`（AIC -> AIV，B 块已读完）。当一个 AIC 同时与两个
+AIV 握手、或双 buffer 需要按槽位区分信号时，一条通道要用两路 flag id：第二路取原 id
+加 `MIX_FLAG_ID_MAX=16`，flag id 由此分成 0~15 与 16~31 两段。块侧与 Kernel 侧共用
+同名公共常量，无本地重复定义。
 
 ### 模板类型约束
 
@@ -41,9 +44,12 @@ DispatchPolicy::SyncProtocol;` 透传。
   AIC 每读完一个槽再发回一个 AIC_FREE；`EndSync` 结束前把最初多发出的那几个标志等
   回来。这样收尾时置位与等待次数刚好配平：AIC 一定读完了 AIV 写入的最后一批数据，
   也不会留下残留的标志位干扰下一次运行。
-- 跨核等待/通知按 `BL1Pingpong` 模式选择标志组：QUAD 等/发 BOTH（影子 id + 基础
-  id，各配对一个 AIV）；DOUBLE 按 slot 奇偶选 BASE_ONLY/OFFSET_ONLY；单 buffer 按
-  `vecCoreParallel` 区分单 AIV（BASE_ONLY）与双 AIV（BOTH）。
+- 跨核等待/通知用哪路 flag id 由 `BL1Pingpong` 模式决定（代码里对应 `WeightFlagSel`
+  的 BASE_ONLY / OFFSET_ONLY / BOTH 三种选择）：QUAD 时一个 AIC 配两个 AIV，基础 id 和
+  id+16 两路都要等/都要发，分别对应两个 AIV（BOTH）；DOUBLE 时按 BL1 槽位选，slot 0
+  用基础 id（BASE_ONLY）、slot 1 用 id+16（OFFSET_ONLY）；单 buffer 时看
+  `vecCoreParallel`：0 表示只有一个 AIV，只等/发基础 id（BASE_ONLY）；1 表示两个 AIV，
+  两路都等/发（BOTH）。
 - A 的 GM→L1/ L1→L0 / L0C→GM 搬运由本组件负责；intra-AIC 流水经
   `BufferManager` 的槽位锁保护。
 
@@ -76,9 +82,8 @@ struct Params {
 
 - `GetSharedMemPtr<WeightOperand>(slotId)`：纯地址查询，返回 BL1 槽相对 L1 起始的 byte
   偏移；`slotId` 与 AIV 侧使用相同映射且小于 `BL1Pingpong`。跨核 ready/free 标志与此
-  无关，由 SyncProtocol 单独管理。
+  无关，由 sync.h 公共同步常量统一管理。
 - `WeightOperand`：空的结构体标签（仅用于类型区分），当前共享数据只有 weight 一种。
-- `SyncProtocol`：见"架构和 policy"。
 
 它们是 Kernel prologue 与 BlockMmad 之间的内部协作契约，调用方通过 Kernel 使用，不应
 自行创建第二套 L1 地址或同步协议。

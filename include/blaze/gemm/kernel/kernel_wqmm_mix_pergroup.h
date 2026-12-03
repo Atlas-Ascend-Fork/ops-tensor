@@ -23,6 +23,7 @@
 #include "blaze/gemm/policy/dispatch_policy.h"
 #include "blaze/gemm/utils/common_utils.h"
 #include "blaze/gemm/utils/layout_utils.h"
+#include "blaze/gemm/utils/sync.h"
 #include "blaze/gemm/block/block_mmad_wqmm_mix_prologue_fixpipe_quant.h"
 #include "blaze/gemm/block/block_scheduler_wqmm_block_split.h"
 #include "blaze/gemm/utils/buffer_manager.h"
@@ -328,7 +329,6 @@ public:
     }
 
 private:
-    using SyncProtocol = typename BlockMmad::SyncProtocol;
     static constexpr uint64_t QUADRUPLE_BUFFER = 4;
     static constexpr uint64_t DOUBLE_BUFFER = 2;
     static constexpr uint64_t INT4_PACK_SHIFT = 1;
@@ -515,20 +515,14 @@ private:
         return vecScaleLen;
     }
 
-    __aicore__ inline void NotifyCube() { SetWeightFlag<SyncProtocol::AIV_READY_FLAG>(); }
-
-    __aicore__ inline void WaitForCube() { WaitWeightFlag<SyncProtocol::AIC_FREE_FLAG>(); }
-
-    template <uint64_t FLAG>
-    __aicore__ inline void WaitWeightFlag() const
+    __aicore__ inline void NotifyCube()
     {
-        AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE3>(FLAG);
+        Sync::NotifyCube<Sync::SYNC_MODE_INTRA, PIPE_MTE3>(Sync::MIX_AIV_SYNC_AIC_FLAG);
     }
 
-    template <uint64_t FLAG>
-    __aicore__ inline void SetWeightFlag() const
+    __aicore__ inline void WaitForCube()
     {
-        AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE3>(FLAG);
+        Sync::WaitForCube<Sync::SYNC_MODE_INTRA, PIPE_MTE3>(Sync::MIX_AIC_SYNC_AIV_FLAG);
     }
 
     // Streams the packed-FP4 weight block from the tile's GM slice into the padded UB slot:
