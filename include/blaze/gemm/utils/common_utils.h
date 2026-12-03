@@ -142,6 +142,12 @@ constexpr uint32_t MIX_CV_RATIO = 1U;
 constexpr uint32_t MIX_CV_RATIO = 2U;
 #endif
 
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
+constexpr int64_t ICACHE_PRELOAD_LEN = 6;
+#else
+constexpr int64_t ICACHE_PRELOAD_LEN = 2;
+#endif
+
 // (kernel_qbmm_mx_activation_quant.h).
 constexpr int64_t BLOCK_SIZE = 32;
 constexpr int64_t ALIGN_NUM_2 = 2;

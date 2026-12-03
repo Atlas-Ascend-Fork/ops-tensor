@@ -219,7 +219,7 @@ __aicore__ inline void BLAZE_STREAMK_CLASS::Init(Params const& params, BlockShap
     aivMte2Num_ = checkIsSkScene ? AscendC::GetTaskRation() : AscendC::BLOCK_CUBE;
     cGlobal_.SetGlobalBuffer(reinterpret_cast<__gm__ OutType*>(params.cGmAddr));
     workspaceGlobal_.SetGlobalBuffer(reinterpret_cast<__gm__ WorkspaceType*>(params.workspaceGmAddr));
-    AscendC::ICachePreLoad(NUM_TWO);
+    AscendC::ICachePreLoad(Blaze::Gemm::ICACHE_PRELOAD_LEN);
     if (!checkIsSkScene) {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(Blaze::Gemm::ZERO_FLAG);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(Blaze::Gemm::ZERO_FLAG);
