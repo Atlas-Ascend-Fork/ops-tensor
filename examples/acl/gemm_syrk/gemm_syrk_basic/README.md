@@ -14,7 +14,7 @@ C = alpha * (A @ A^T) + beta * C
 - **场景**: gemm_syrk_basic（单次搬运 syrk 组装，MIX 1 AIC : 2 AIV）
 - **算法特点**:
   - **单次搬运**：利用分形对偶性 `NZ(X)(m,k) ≡ ZN(X^T)(k,m)`（字节级相等），每个 A 行块每 k-chunk 仅一次 GM→L1 搬运，同一份 L1 镜像同时供给 L0A 与 L0B，总搬运量约为通用矩阵乘组合的一半；
-  - **计算减半**：仅遍历紧凑上三角槽位（`BlockSchedulerSyrkTriangular`），每槽位单条 Mmad 链产出 `C[i,j]`，AIV sub0 以 nz2nd fixpipe 写出 `(i,j)`、AIV sub1 以 nz2dn fixpipe（硬件转置）写出镜像 `(j,i)`，无 GM 回读、无软件转置；
+  - **计算减半**：仅遍历紧凑上三角槽位（`BlockSchedulerSyrkTriangular`），每槽位单条 Mmad 链产出 `C[i,j]`；本示例使用 `fill_mode=full`，AIV sub0 以 nz2nd fixpipe 写出 `(i,j)`、AIV sub1 以 nz2dn fixpipe（硬件转置）写出镜像 `(j,i)`，无 GM 回读、无软件转置；
   - **转置布局**：`trans=true` 时 A 以转置的 `[batch, k, m]` 布局存储，kernel 绑定 DNExt `(m, k)` GM 视图，计算 `C = alpha * (A^T @ A) + beta * C`。
 - **参考实现**: 基于 Blaze 框架 `blaze/gemm/kernel/kernel_matmul_syrk.h`（对应 ops-nn 仓 `matmul/gemm_syrk` 算子）
 

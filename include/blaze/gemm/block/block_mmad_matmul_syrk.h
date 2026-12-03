@@ -18,11 +18,13 @@
  * arrangement of X^T(k, m), so one L1 image feeds both cube inputs:
  *   - L0A <- aL1Buffer NZ view (curM, k0)
  *   - L0B <- bL1Buffer ZN view (k0, curN)   [aL1Buffer itself on the diagonal]
- * The mirrored tile (j, i) is NOT computed by a second Mmad chain: the
- * single L0C accumulator is fixpiped out twice -- once nz2nd into the (i, j)
- * ND image consumed by AIV sub-block 0, once nz2dn (hardware transposed,
- * DN-layout destination) into the (j, i) image consumed by sub-block 1 --
- * so each pair still costs a single Mmad chain (halved cube work).
+ * The mirrored tile (j, i) is NOT computed by a second Mmad chain. In full
+ * mode the single L0C accumulator is fixpiped out twice -- once nz2nd into
+ * the (i, j) ND image consumed by AIV sub-block 0, once nz2dn (hardware
+ * transposed, DN-layout destination) into the (j, i) image consumed by
+ * sub-block 1 -- so each pair still costs a single Mmad chain (halved cube
+ * work). In up/low mode a single DUAL_DST_SPLIT_M image is emitted instead
+ * and the two AIV sub-blocks split its rows over the same triangular tile.
  *
  * In-core sync follows the block_mmad_matmul_basic.h pattern: flat L1/L0
  * offset arrays and free-function Gemm::Lock and UnLock pairs on explicit
@@ -32,14 +34,17 @@
  * intermediate unlock/relock boundaries.
  *
  * Kernel-side usage contract (enforced by the host tiling):
- *   - mL1 <= min(baseM, baseN) and nL1 <= min(baseM, baseN): the epilogue's
- *     single-N-chunk rule and baseM row clamp hold for the (i, j) tile.
- *   - baseM * baseN * sizeof(float) <= L0C_SIZE / 4: UB hosts both fp32
- *     accumulator images plus both AIVs' staging regions.
+ *   - the block geometry collapses into ONE symmetric square size:
+ *     mL1 == nL1 == baseM == baseN == block, so the epilogue's single-N-chunk
+ *     rule and baseM row clamp hold for the (i, j) tile.
+ *   - block * block * sizeof(float) <= L0C_SIZE / 2 for full (one L0C slot),
+ *     and <= L0C_SIZE for up/low (single fixpipe image); UB hosts the fp32
+ *     accumulator image(s) plus both AIVs' staging regions.
  *   - no per-core tail splitting (a single tail block per axis).
- *   - single UB accumulator buffer (no ping-pong): the (i, j) accumulator
- *     fixpipe lands at UB offset 0, the (j, i) DN image right after it; both
- *     AIVs' ready/free handshakes serialize the reuse across slots.
+ *   - single UB accumulator buffer (no ping-pong): the (i, j) ND image and
+ *     the (j, i) DN image both land at UB offset 0, one per AIV sub-block
+ *     (fixpipe sub_block_id 0 / 1); both AIVs' ready/free handshakes
+ *     serialize the reuse across slots.
  */
 
 #pragma once
@@ -55,14 +60,23 @@ namespace Blaze {
 namespace Gemm {
 namespace Block {
 
-template <class AType_, class LayoutA_, class CType_, class LayoutC_, class BiasType_, class LayoutBias_>
-class BlockMmad<MatmulSyrk, AType_, LayoutA_, AType_, LayoutA_, CType_, LayoutC_, BiasType_, LayoutBias_> {
+template <uint8_t FillMode_, class AType_, class LayoutA_, class CType_, class LayoutC_, class BiasType_,
+          class LayoutBias_>
+class BlockMmad<MatmulSyrkFill<FillMode_>, AType_, LayoutA_, AType_, LayoutA_, CType_, LayoutC_, BiasType_,
+                LayoutBias_> {
 public:
+    // An illegal FillMode_ (outside FULL/UP/LOW) would fall into the kernel's
+    // FULL branch while SPLIT_M derives true: the split-M fixpipe halves the
+    // UB image rows but the full-mirror epilogue reads whole tiles, silently
+    // corrupting the output. Reject it at compile time.
+    static_assert(FillMode_ == SYRK_FILL_MODE_FULL || FillMode_ == SYRK_FILL_MODE_UP || FillMode_ == SYRK_FILL_MODE_LOW,
+                  "MatmulSyrkFill<FillMode_>: FillMode_ must be one of SYRK_FILL_MODE_FULL/UP/LOW (0/1/2)");
     using AType = AType_;
     using CType = CType_;
     using LayoutA = LayoutA_;
     using LayoutC = LayoutC_;
-    using DispatchPolicy = MatmulSyrk;
+    using DispatchPolicy = MatmulSyrkFill<FillMode_>;
+    static constexpr uint8_t FILL_MODE = FillMode_;
     using TupleShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
     using TileShape = asc::te::shape<int64_t, int64_t, int64_t>;
 
@@ -283,20 +297,48 @@ private:
     {
         asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_keep, 0};
         uint64_t tileNAlign = Blaze::Gemm::CeilAlign(tileN, static_cast<uint64_t>(asc::te::c0_element<CType>));
-        auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(curM, tileNAlign);
+        // DUAL_DST_SPLIT_M halves m_size between the two AIV UBs; the
+        // hardware rejects an odd m_size with AIC err 169 ("fixpipe
+        // instruction parameter is invalid"). Pad the odd tail-block M by
+        // one padding row on BOTH layouts (m_size = min(src, dst) rows) so
+        // the halves stay integral. The epilogue only reads the valid
+        // rows: its per-sub split ceil(curM/2) / ceil(curM/2)-1 already
+        // matches the padded halves, and curM+1 never leaves the L0C
+        // fractal block (curM+1 <= ceil16(curM) for every odd curM).
+        constexpr bool splitM = (FILL_MODE != SYRK_FILL_MODE_FULL);
+        const uint64_t fixpipeM = (splitM && (curM & 1UL) != 0UL) ? curM + 1UL : curM;
+        auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(fixpipeM, tileNAlign);
         auto ubTensor = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub>(tensorC.data().get()),
                                              layoutUB);
         auto copyL0C2UB = asc::te::make_copy(asc::te::copy_l0c_to_ub{});
         Gemm::LockFix(L0C_BUFFER_ID_BASE);
-        asc::te::copy(copyL0C2UB.with(fixpParams), ubTensor, tensorL0C);
+        // Triangle-restricted output (compile-time fill mode): "up"/"low"
+        // produce only the (i, j) ND image and split its rows across the two
+        // AIVs (dual-dst fixpipe). "low" computes the transposed tile up front
+        // (kernel-level A/B tile swap), so no NZ2DN fixpipe is needed. "full"
+        // keeps both images: the ND (i, j) and the NZ2DN (j, i) mirror.
+        if constexpr (splitM) {
+            auto copyL0C2UBSplitM = asc::te::make_copy(asc::te::copy_l0c_to_ub{},
+                                                       Blaze::Gemm::Tile::CopyL0C2UBTraitSplitM{});
+            fixpParams = {asc::te::unit_flag_mode::enable_update};
+            auto layoutL0CPadded = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(fixpipeM,
+                                                                                                        tileN);
+            auto tensorL0CPadded = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(0),
+                                                        layoutL0CPadded);
+            asc::te::copy(copyL0C2UBSplitM.with(fixpParams), ubTensor, tensorL0CPadded);
+        } else {
+            asc::te::copy(copyL0C2UB.with(fixpParams), ubTensor, tensorL0C);
+        }
         // L0C2UB NZ2DN: the same L0C accumulator fixpiped a second time with
         // the hardware transposed (DN-layout) destination for the (j, i)
         // mirror tile consumed by AIV sub-block 1.
-        uint64_t curMAlign = Blaze::Gemm::CeilAlign(curM, static_cast<uint64_t>(asc::te::c0_element<CType>));
-        auto layoutUBT = asc::te::make_frame_layout<asc::te::dn_ext_layout_ptn>(curMAlign, tileN);
-        auto ubTensorT = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, float>(0), layoutUBT);
-        asc::te::l0c_to_ub_params fixpParamsT{asc::te::unit_flag_mode::enable_update, 1};
-        asc::te::copy(copyL0C2UB.with(fixpParamsT), ubTensorT, tensorL0C);
+        if constexpr (FILL_MODE == SYRK_FILL_MODE_FULL) {
+            uint64_t curMAlign = Blaze::Gemm::CeilAlign(curM, static_cast<uint64_t>(asc::te::c0_element<CType>));
+            auto layoutUBT = asc::te::make_frame_layout<asc::te::dn_ext_layout_ptn>(curMAlign, tileN);
+            auto ubTensorT = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, float>(0), layoutUBT);
+            asc::te::l0c_to_ub_params fixpParamsT{asc::te::unit_flag_mode::enable_update, 1};
+            asc::te::copy(copyL0C2UB.with(fixpParamsT), ubTensorT, tensorL0C);
+        }
         Gemm::UnLockFix(L0C_BUFFER_ID_BASE);
     }
 

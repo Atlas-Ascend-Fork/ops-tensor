@@ -459,7 +459,7 @@ struct MatmulWithWeightAntiquant {
 };
 
 /**
- * @struct MatmulSyrk
+ * @struct MatmulSyrkFill
  * @brief Symmetric rank-k update (C = alpha * (A @ A^T) + beta * C) policy.
  *
  * The syrk block loads each A row-block from GM into L1 exactly once per
@@ -469,10 +469,20 @@ struct MatmulWithWeightAntiquant {
  * (CopyL12L0A) and a ZN view sources L0B (CopyL12L0B). Upper-triangle tile
  * pairs (i, j) / (j, i) share the two row-block fetches, halving the total
  * GM->L1 traffic versus a generic matmul composition.
+ *
+ * FillMode_ selects the output region at compile time (SYRK_FILL_MODE_*).
  */
-struct MatmulSyrk {
+template <uint8_t FillMode_ = SYRK_FILL_MODE_FULL>
+struct MatmulSyrkFill {
     using ScheduleType = KernelMmadSyrk;
+    static constexpr uint8_t FILL_MODE = FillMode_;
 };
+
+// Backward-compatible alias: legacy consumers name the policy as a bare,
+// non-template type (`BlockMmad<MatmulSyrk, ...>`), which keeps compiling
+// against the default (full) fill mode. New code that needs up/low passes
+// MatmulSyrkFill<FillMode_> explicitly.
+using MatmulSyrk = MatmulSyrkFill<SYRK_FILL_MODE_FULL>;
 
 } // namespace Gemm
 } // namespace Blaze
