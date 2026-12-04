@@ -132,8 +132,7 @@ void Execute(const ExecutionCase& c)
         uint64_t handoffs = mTiles * widths.size() * ((c.k + c.kb - 1) / c.kb);
         EXPECT_EQ(actual[lane + 1].sync.sets, handoffs);
         EXPECT_EQ(actual[lane + 1].sync.waits, handoffs);
-        EXPECT_EQ(actual[lane + 1].sync.normalizedSets, lane == 1 ? handoffs : 0);
-        EXPECT_EQ(actual[lane + 1].sync.normalizedWaits, lane == 1 ? handoffs : 0);
+        // Both AIV lanes must use the unmodified local base IDs in mode 4.
         EXPECT_EQ(actual[lane + 1].sync.unexpectedFlags, 0U);
         EXPECT_EQ(actual[lane + 1].stores, stores * mTiles);
         EXPECT_EQ(actual[lane + 1].loads, loads * mTiles);

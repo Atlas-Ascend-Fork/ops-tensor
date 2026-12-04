@@ -133,7 +133,6 @@ public:
     using AType = typename BlockMmad_::AType;
     using BType = typename BlockMmad_::BType;
     using Policy = typename BlockMmad_::DispatchPolicy;
-    using SyncProtocol = typename Policy::SyncProtocol;
     using Config = GroupedWeightAntiquantConfig<BlockMmad_>;
     using ParameterViews = typename Config::ParameterViews;
     static_assert(Policy::AIV_NUM == 1, "Grouped weight antiquant preprocessing requires MIX_AIC_1_1");
@@ -166,7 +165,7 @@ public:
             auto l1 = mm.GetWeightL1Tensor(bank, realK, n);
             ConvertInput(l1, realK, n);
             // Exactly one READY after all copies composing this BL1 segment.
-            Sync::NotifyCube<SyncProtocol::MODE, PIPE_MTE3>(SyncProtocol::AIV_READY_FLAG);
+            Sync::NotifyCube<Sync::SYNC_MODE_INTRA, PIPE_MTE3>(Sync::MIX_AIV_SYNC_AIC_FLAG);
         }
     }
 
@@ -206,7 +205,7 @@ private:
 
     __aicore__ inline void WaitFree() const
     {
-        Sync::WaitForCube<SyncProtocol::MODE, PIPE_MTE3>(SyncProtocol::AIC_FREE_FLAG);
+        Sync::WaitForCube<Sync::SYNC_MODE_INTRA, PIPE_MTE3>(Sync::MIX_AIC_SYNC_AIV_FLAG);
     }
 
     template <class TensorB_, class TensorScale_>

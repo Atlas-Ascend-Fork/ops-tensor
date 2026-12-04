@@ -17,11 +17,10 @@ struct CopyInstruction {
 };
 inline thread_local CopyInstruction* observedCopy = nullptr;
 // Active only on AIV while a weight-antiquant execution test is running.
-// tikicpulib selects the calling AIV's bank automatically; the device policy
-// encodes that selection explicitly in bit 4. The instruction wrapper removes
-// that bit before forwarding and records every real SDK handoff.
+// Mode 4 selects the AIV's bank automatically. Record the actual local IDs
+// without rewriting them before forwarding to the SDK.
 struct AntiquantSyncTrace {
-    uint64_t sets = 0, waits = 0, normalizedSets = 0, normalizedWaits = 0, unexpectedFlags = 0;
+    uint64_t sets = 0, waits = 0, unexpectedFlags = 0;
     uint64_t l1Copies = 0, l1CopiesAtFirstWait = 0;
 };
 inline thread_local AntiquantSyncTrace* antiquantSyncTrace = nullptr;

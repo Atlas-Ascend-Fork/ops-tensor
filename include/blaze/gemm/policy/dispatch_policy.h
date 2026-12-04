@@ -424,12 +424,6 @@ template <uint64_t AivNum_ = 2, uint32_t UbMte2InnerSize_ = 512, uint32_t UbMte2
           class KernelSchedule_ = KernelMmadAPrefetchBAntiquant>
 struct MatmulWithWeightAntiquant {
     using ScheduleType = KernelSchedule_;
-    struct SyncProtocol {
-        static constexpr uint16_t MODE = 4;
-        static constexpr uint16_t AIV_READY_FLAG = 9;
-        static constexpr uint16_t AIC_FREE_FLAG = 8;
-        static constexpr uint16_t FLAG_ID_MAX = 16;
-    };
 
     static constexpr uint64_t AIV_NUM = AivNum_;
     static constexpr uint32_t UB_MTE2_INNER_SIZE = UbMte2InnerSize_;

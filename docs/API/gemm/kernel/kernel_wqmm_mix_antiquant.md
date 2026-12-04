@@ -114,8 +114,10 @@ Kernel 通过 `!IsTrans<LayoutB>::value` 推导方向。N 轴分块起点为 `co
 ### AIV Prologue
 
 `KernelWqmmMixAntiquantPrologue` 封装权重前处理。其模板参数指定输入与权重类型、UB 行距与缓冲区数量、
-权重方向、反量化模式、同步协议和共享 L1 地址提供者，`AivNum_` 由调度策略传入。
+权重方向、反量化模式和共享 L1 地址提供者，`AivNum_` 由调度策略传入。
 `AntiquantScaleType_` 必须与 `XType_` 相同。
+核间同步通过 `blaze/gemm/utils/sync.h` 的 `Sync::WaitForCube/Sync::NotifyCube`，
+显式指定块内模式 `Sync::SYNC_MODE_INTRA` 和 `PIPE_MTE3`，并使用接口默认的方向通道 ID。
 
 单 AIV 处理整个权重分块。双 AIV 在 `TRANS_B=true` 时沿 N 轴分工，在 `TRANS_B=false` 时沿每个 L1 权重分块的 K 轴分工。
 两种配置均使用两个 L1 权重缓冲区，核间信号见 [BlockMmad 缓冲与同步](../block/block_mmad_wqmm_mix_weight_prologue.md#缓冲与同步)。
