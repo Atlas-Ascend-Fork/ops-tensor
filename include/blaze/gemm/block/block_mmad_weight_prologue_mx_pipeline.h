@@ -447,17 +447,11 @@ private:
                     tensorAL1.slice(
                         asc::te::make_coord(0, static_cast<int64_t>(kOffsetInAWindow + kL0Offset)),
                         asc::te::make_shape(static_cast<int64_t>(mL1Len_), static_cast<int64_t>(realL0KAligned))));
-                const auto copyWeight = [&]() __aicore__ {
-                    asc::te::copy(COPY_L1_TO_L0B_ATOM, tensorBL0,
-                                  tensorBL1.slice(asc::te::make_coord(static_cast<int64_t>(kL0Offset), 0),
-                                                  asc::te::make_shape(static_cast<int64_t>(realL0KAligned),
-                                                                      static_cast<int64_t>(nL1Len_))));
-                };
                 if (!TailWeightLockOnly || Align32(kL1Len) != Align64(kL1Len)) {
                     auto weightLock = weightSlot.LockMte1();
-                    copyWeight();
+                    CopyWeightL1ToL0(tensorBL0, tensorBL1, kL0Offset, realL0KAligned);
                 } else {
-                    copyWeight();
+                    CopyWeightL1ToL0(tensorBL0, tensorBL1, kL0Offset, realL0KAligned);
                 }
                 CopyScaleL1ToL0(tensorScaleAL1, tensorScaleBL1, kOffsetInScaleWindow + kL0Offset, realL0K, l0Offset);
                 if (needBias) {
@@ -468,6 +462,16 @@ private:
             ComputeMxMmad(mmadParams, tensorL0C, tensorAL0, tensorBL0, tensorBt, needBias, l0Slot, l0cSlot, btSlot);
             l0BufIdx_ ^= 1U;
         }
+    }
+
+    template <typename TensorBL0, typename TensorBL1>
+    __aicore__ inline void CopyWeightL1ToL0(const TensorBL0& tensorBL0, const TensorBL1& tensorBL1, uint64_t kL0Offset,
+                                            uint64_t realL0KAligned)
+    {
+        auto weightTile = tensorBL1.slice(
+            asc::te::make_coord(static_cast<int64_t>(kL0Offset), 0),
+            asc::te::make_shape(static_cast<int64_t>(realL0KAligned), static_cast<int64_t>(nL1Len_)));
+        asc::te::copy(COPY_L1_TO_L0B_ATOM, tensorBL0, weightTile);
     }
 
     __aicore__ inline asc::te::mmad_params MakeMmadParams(uint64_t kLoopIdx, uint64_t kL0Idx, uint64_t kL0Iter,
