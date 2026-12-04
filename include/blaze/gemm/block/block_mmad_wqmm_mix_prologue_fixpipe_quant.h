@@ -24,6 +24,7 @@
 #include "blaze/gemm/utils/buffer_manager.h"
 #include "blaze/gemm/utils/common_utils.h"
 #include "blaze/gemm/utils/layout_utils.h"
+#include "blaze/gemm/utils/sync.h"
 #include "tensor_api/tensor.h"
 
 namespace Blaze {
@@ -68,7 +69,6 @@ public:
     static constexpr uint64_t DOUBLE_BUFFER = 2;
     static constexpr uint64_t SINGLE_BUFFER = 1;
     static constexpr uint64_t QUADRUPLE_BUFFER = 4;
-    using SyncProtocol = typename DispatchPolicy::SyncProtocol;
 
     static constexpr int32_t IDX_1 = 1;
     static constexpr int32_t IDX_2 = 2;
@@ -267,57 +267,57 @@ private:
 
     // Which id(s) of the paired weight-flag group (FLAG, FLAG + FLAG_ID_MAX) a wait/set
     // operates on: BASE_ONLY = the base id (single AIV, or slot 0 of the BL1 double
-    // buffer), OFFSET_ONLY = the shadow id (slot 1), BOTH = both ids, one per paired AIV
-    // in the quad / K-split modes (signalled shadow first, legacy order).
+    // buffer), OFFSET_ONLY = the offset id (slot 1), BOTH = both ids, one per paired AIV
+    // in the quad / K-split modes (offset id signalled first, legacy order).
     enum class WeightFlagSel : uint8_t { BASE_ONLY, OFFSET_ONLY, BOTH };
 
-    template <uint64_t FLAG, WeightFlagSel SEL = WeightFlagSel::BOTH>
+    template <uint16_t FLAG, WeightFlagSel SEL = WeightFlagSel::BOTH>
     __aicore__ inline void WaitWeightFlag() const
     {
         if constexpr (SEL == WeightFlagSel::BASE_ONLY) {
-            AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG);
+            Sync::WaitForVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(FLAG);
         } else if constexpr (SEL == WeightFlagSel::OFFSET_ONLY) {
-            AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG + SyncProtocol::FLAG_ID_MAX);
+            Sync::WaitForVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(FLAG + Sync::MIX_FLAG_ID_MAX);
         } else {
-            AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG + SyncProtocol::FLAG_ID_MAX);
-            AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG);
+            Sync::WaitForVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(FLAG + Sync::MIX_FLAG_ID_MAX);
+            Sync::WaitForVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(FLAG);
         }
     }
 
-    template <uint64_t FLAG, WeightFlagSel SEL = WeightFlagSel::BOTH>
+    template <uint16_t FLAG, WeightFlagSel SEL = WeightFlagSel::BOTH>
     __aicore__ inline void SetWeightFlag() const
     {
         if constexpr (SEL == WeightFlagSel::BASE_ONLY) {
-            AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG);
+            Sync::NotifyVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(FLAG);
         } else if constexpr (SEL == WeightFlagSel::OFFSET_ONLY) {
-            AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG + SyncProtocol::FLAG_ID_MAX);
+            Sync::NotifyVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(FLAG + Sync::MIX_FLAG_ID_MAX);
         } else {
-            AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG + SyncProtocol::FLAG_ID_MAX);
-            AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG);
+            Sync::NotifyVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(FLAG + Sync::MIX_FLAG_ID_MAX);
+            Sync::NotifyVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(FLAG);
         }
     }
 
     __aicore__ inline void WaitForVector(uint64_t bL1BufIdx)
     {
         if (likely(params_.BL1Pingpong == QUADRUPLE_BUFFER)) {
-            WaitWeightFlag<SyncProtocol::AIV_READY_FLAG>();
+            WaitWeightFlag<Sync::MIX_AIV_SYNC_AIC_FLAG>();
             return;
         }
 
         if (unlikely((params_.BL1Pingpong == 1) && (params_.vecCoreParallel == 0))) {
-            WaitWeightFlag<SyncProtocol::AIV_READY_FLAG, WeightFlagSel::BASE_ONLY>();
+            WaitWeightFlag<Sync::MIX_AIV_SYNC_AIC_FLAG, WeightFlagSel::BASE_ONLY>();
             return;
         }
         if (unlikely((params_.BL1Pingpong == 1) && (params_.vecCoreParallel == 1))) {
-            WaitWeightFlag<SyncProtocol::AIV_READY_FLAG>();
+            WaitWeightFlag<Sync::MIX_AIV_SYNC_AIC_FLAG>();
             return;
         }
 
         if (likely(params_.BL1Pingpong == DOUBLE_BUFFER)) {
             if (bL1BufIdx == 1) {
-                WaitWeightFlag<SyncProtocol::AIV_READY_FLAG, WeightFlagSel::OFFSET_ONLY>();
+                WaitWeightFlag<Sync::MIX_AIV_SYNC_AIC_FLAG, WeightFlagSel::OFFSET_ONLY>();
             } else {
-                WaitWeightFlag<SyncProtocol::AIV_READY_FLAG, WeightFlagSel::BASE_ONLY>();
+                WaitWeightFlag<Sync::MIX_AIV_SYNC_AIC_FLAG, WeightFlagSel::BASE_ONLY>();
             }
         }
     }
@@ -325,25 +325,25 @@ private:
     __aicore__ inline void NotifyVector(uint64_t bL1BufIdx)
     {
         if (likely(params_.BL1Pingpong == QUADRUPLE_BUFFER)) {
-            SetWeightFlag<SyncProtocol::AIC_FREE_FLAG>();
+            SetWeightFlag<Sync::MIX_AIC_SYNC_AIV_FLAG>();
             return;
         }
 
         if (unlikely((params_.BL1Pingpong == 1) && (params_.vecCoreParallel == 0))) {
-            SetWeightFlag<SyncProtocol::AIC_FREE_FLAG, WeightFlagSel::BASE_ONLY>();
+            SetWeightFlag<Sync::MIX_AIC_SYNC_AIV_FLAG, WeightFlagSel::BASE_ONLY>();
             return;
         }
 
         if (unlikely((params_.BL1Pingpong == 1) && (params_.vecCoreParallel == 1))) {
-            SetWeightFlag<SyncProtocol::AIC_FREE_FLAG>();
+            SetWeightFlag<Sync::MIX_AIC_SYNC_AIV_FLAG>();
             return;
         }
 
         if (likely(params_.BL1Pingpong == DOUBLE_BUFFER)) {
             if (bL1BufIdx == IDX_1) {
-                SetWeightFlag<SyncProtocol::AIC_FREE_FLAG, WeightFlagSel::OFFSET_ONLY>();
+                SetWeightFlag<Sync::MIX_AIC_SYNC_AIV_FLAG, WeightFlagSel::OFFSET_ONLY>();
             } else {
-                SetWeightFlag<SyncProtocol::AIC_FREE_FLAG, WeightFlagSel::BASE_ONLY>();
+                SetWeightFlag<Sync::MIX_AIC_SYNC_AIV_FLAG, WeightFlagSel::BASE_ONLY>();
             }
         }
     }
