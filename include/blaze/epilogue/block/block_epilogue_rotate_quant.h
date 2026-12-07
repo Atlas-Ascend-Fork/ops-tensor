@@ -566,7 +566,12 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
         const uint32_t base = level0_.workspaceBase;
         const bool validWorkspace = base % 32 == 0 &&
                                     static_cast<uint64_t>(base) + NORMALIZED_WORKSPACE_BYTES <= AscendC::TOTAL_UB_SIZE;
-        ASCENDC_ASSERT(validWorkspace, { KERNEL_LOG(KERNEL_ERROR, "Invalid normalized MX workspace"); });
+        ASCENDC_ASSERT(validWorkspace, {
+            KERNEL_LOG(
+                KERNEL_ERROR,
+                "Invalid normalized MX workspace: base %u must be 32-aligned and base + %lu must be within UB %lu",
+                base, static_cast<uint64_t>(NORMALIZED_WORKSPACE_BYTES), static_cast<uint64_t>(AscendC::TOTAL_UB_SIZE));
+        });
         ubBaseOffset_ = base;
         ConfigureMx(params.mx);
     } else {
@@ -577,7 +582,14 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
         const bool validInput = params.ubDB == 1 || params.ubDB == 2;
 #endif
         const bool validWorkspace = validInput && WorkspaceBytes(0) <= slotBytes;
-        ASCENDC_ASSERT(validWorkspace, { KERNEL_LOG(KERNEL_ERROR, "Invalid RotateQuant epilogue workspace"); });
+        ASCENDC_ASSERT(validWorkspace, {
+            KERNEL_LOG(
+                KERNEL_ERROR,
+                "Invalid RotateQuant epilogue workspace: ubDB %u, splitM %d, workspace bytes %lu, slot bytes %lu, "
+                "ubDB must be 1 or 2 and workspace bytes must not exceed slot bytes",
+                params.ubDB, params.splitM ? 1 : 0, static_cast<uint64_t>(WorkspaceBytes(0)),
+                static_cast<uint64_t>(slotBytes));
+        });
         SetWorkspace(0, 0);
         ConfigureMx(params);
     }
@@ -657,7 +669,13 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     const bool validWorkspace = blkM > 0 && k > 0 &&
                                 static_cast<uint64_t>(blkM) * static_cast<uint64_t>(k) <= MN_SIZE &&
                                 WorkspaceBytes(static_cast<uint32_t>(blkM)) <= ubSlotBytes_;
-    ASCENDC_ASSERT(validWorkspace, { KERNEL_LOG(KERNEL_ERROR, "RotateQuant epilogue tile exceeds its workspace"); });
+    ASCENDC_ASSERT(validWorkspace, {
+        KERNEL_LOG(KERNEL_ERROR,
+                   "RotateQuant epilogue tile exceeds its workspace: blkM %ld, k %ld, blkM * k must be within %d, "
+                   "workspace bytes %lu must be within slot bytes %lu",
+                   blkM, k, MN_SIZE, static_cast<uint64_t>(WorkspaceBytes(static_cast<uint32_t>(blkM))),
+                   static_cast<uint64_t>(ubSlotBytes_));
+    });
     uint32_t mnSize = blkM * k;
     uint64_t yOffset = offset * static_cast<uint64_t>(k);
     ComputeMxQuant(mnSize);
