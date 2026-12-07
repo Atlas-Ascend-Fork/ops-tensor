@@ -55,7 +55,6 @@ public:
 
 private:
     static constexpr uint64_t DATA_BLOCK = 32;
-    static constexpr uint32_t CV_RATIO = 2;
 #ifdef __NPU_ARCH__
     static constexpr AscendC::Reg::CastTrait CAST_IN_ZERO = {
         AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
@@ -146,10 +145,9 @@ __aicore__ inline void BlockEpiloguePerTokenScale<OutType, FixpipeType>::Init(co
 
     const uint64_t inputPitch = static_cast<uint64_t>(AlignElements<FixpipeType>(baseN_));
     const uint64_t outputPitch = static_cast<uint64_t>(AlignElements<OutType>(baseN_));
-    // One cube core is paired with two vector subblocks. Each subblock only
-    // materializes half of the M tile in UB, so reserving baseM rows here both
-    // wastes UB and makes a 256 x 256 tile exceed the A5 UB budget.
-    const uint64_t vectorBaseM = static_cast<uint64_t>(Blaze::Gemm::CeilDiv(baseM_, static_cast<int64_t>(CV_RATIO)));
+    // Use the architecture's AIC:AIV ratio for both UB sizing and row partitioning.
+    const uint64_t vectorBaseM = static_cast<uint64_t>(
+        Blaze::Gemm::CeilDiv(baseM_, static_cast<int64_t>(Blaze::Gemm::MIX_CV_RATIO)));
     inputOffset_ = 0;
     outputOffset_ = AlignBytes<FixpipeType>(vectorBaseM * inputPitch);
     perTokenOffset_ = outputOffset_ + AlignBytes<OutType>(vectorBaseM * outputPitch);
@@ -162,12 +160,12 @@ __aicore__ inline void BlockEpiloguePerTokenScale<OutType, FixpipeType>::operato
     int64_t singleM, int64_t singleN, int64_t perTokenOffset, int64_t offsetOffset, int64_t rowSumOffset,
     int64_t outOffset, uint64_t workspaceOffset)
 {
-    const int64_t firstHalfM = Blaze::Gemm::CeilDiv(singleM, static_cast<int64_t>(CV_RATIO));
-    const int64_t mOffset = AscendC::GetSubBlockIdx() * firstHalfM;
-    const int64_t m = AscendC::GetSubBlockIdx() == 0 ? firstHalfM : singleM - firstHalfM;
-    if (m <= 0) {
+    const int64_t rowsPerVector = Blaze::Gemm::CeilDiv(singleM, static_cast<int64_t>(Blaze::Gemm::MIX_CV_RATIO));
+    const int64_t mOffset = static_cast<int64_t>(asc_get_sub_block_id()) * rowsPerVector;
+    if (mOffset >= singleM) {
         return;
     }
+    const int64_t m = Blaze::Gemm::Min(rowsPerVector, singleM - mOffset);
 
     CopyInputs(m, singleN, perTokenOffset + mOffset, offsetOffset, rowSumOffset + mOffset,
                workspaceOffset + mOffset * singleN);

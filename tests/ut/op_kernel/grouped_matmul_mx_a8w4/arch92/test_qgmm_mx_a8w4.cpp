@@ -18,6 +18,7 @@
 #include "kernel_ut_runner.h"
 #include "tikicpulib.h"
 #include "quant_grouped_matmul/quant_grouped_matmul_mx.h"
+#include "quant_grouped_matmul/gmm_fixpipe_quant.h"
 
 namespace QgmmMxA8W4Test {
 constexpr uint32_t BLOCK_NUM = 1U;
@@ -187,3 +188,52 @@ TEST(QgmmMxA8W4KernelTest, LengthGroupsBfloat16BiasAndL0cDoubleBuffer)
 TEST(QgmmMxA8W4KernelTest, OffsetGroupsFloatBias) { QgmmMxA8W4Test::RunCase<float>({1, 15}, 80, 128, true, 0, 2); }
 
 TEST(QgmmMxA8W4KernelTest, ShortKTailReusesL0A) { QgmmMxA8W4Test::RunCase<float>({16}, 32, 258, false, 1, 1); }
+
+TEST(GmmFixpipeQuantAscend960Test, PerGroupNzSingleAivSmoke)
+{
+    ASSERT_EQ(Blaze::Gemm::MIX_CV_RATIO, 1U);
+    using QgmmMxA8W4Test::GmBuffer;
+    constexpr int64_t M = 7;
+    constexpr int64_t N = 16;
+    constexpr int64_t K = 512;
+    constexpr uint32_t BASE_M = 16U;
+    constexpr uint32_t QUANT_GROUP_SIZE = 256U;
+    constexpr size_t NZ_WEIGHT_BYTES = K * 32;
+    constexpr size_t SCALE_COUNT = (K / QUANT_GROUP_SIZE) * N;
+    GmBuffer a(M * K), b(NZ_WEIGHT_BYTES), scale(SCALE_COUNT * sizeof(uint64_t));
+    GmBuffer perToken(M * sizeof(float)), workspace(BASE_M * N * sizeof(half)), out(M * N * sizeof(half));
+    GmBuffer groupList(sizeof(int64_t)), tiling(sizeof(GMMFixpipeUT::TilingData));
+    for (const GmBuffer* buffer : {&a, &b, &scale, &perToken, &workspace, &out, &groupList, &tiling}) {
+        ASSERT_NE(buffer->Get(), nullptr);
+    }
+
+    std::fill_n(a.Get(), M * K, 1U);
+    std::fill_n(b.Get(), NZ_WEIGHT_BYTES, 1U);
+    std::fill_n(reinterpret_cast<uint64_t*>(scale.Get()), SCALE_COUNT, 0x000040003F800000ULL);
+    std::fill_n(reinterpret_cast<float*>(perToken.Get()), M, 0.25F);
+    std::fill_n(workspace.Get(), BASE_M * N * sizeof(half), 0U);
+    *reinterpret_cast<int64_t*>(groupList.Get()) = M;
+    *reinterpret_cast<GMMFixpipeUT::TilingData*>(tiling.Get()) = {
+        1U,
+        M,
+        N,
+        K,
+        BASE_M,
+        N,
+        128U,
+        QUANT_GROUP_SIZE,
+        static_cast<uint32_t>(Blaze::Gemm::QuantMode::PERGROUP_MODE),
+        QUANT_GROUP_SIZE,
+        QUANT_GROUP_SIZE,
+        2U,
+        1U,
+        1U,
+        0U};
+
+    AscendC::SetKernelMode(KernelMode::MIX_AIC_1_1);
+    auto entry = gmm_fixpipe_quant_kernel_entry<half, asc::te::nz_layout_ptn>;
+    const bool ok = KERNEL_RUN_KF(entry, 1U, a.Get(), b.Get(), scale.Get(), perToken.Get(), nullptr, nullptr,
+                                  workspace.Get(), out.Get(), groupList.Get(), tiling.Get());
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+    ASSERT_TRUE(ok);
+}

@@ -49,4 +49,6 @@ offset 非空： y[m,n] =
 转换为 OutType 并写回输出
 ```
 
-组件按每个 Cube 核对应的两个 Vector 子核拆分 M 轴任务，每个 Vector 子核只处理自己负责的行。
+组件根据 `Blaze::Gemm::MIX_CV_RATIO` 沿 M 轴划分 Vector 子核任务。该常量在 `__NPU_ARCH__` 为 `9201` 或 `9202` 时取 1，其余编译分支取 2。比例为 1 时，单个 Vector 子核处理当前块的全部行；比例为 2 时，两个 Vector 子核分别处理各自的行分片。
+
+每个 Vector 子核的 UB 按 `ceil(baseM / MIX_CV_RATIO)` 行预留，执行时按 `ceil(singleM / MIX_CV_RATIO)` 划分当前块，并根据实际剩余行数处理尾块。调用者应保证 Kernel 启动方式及 host tiling 的 UB 预算与该比例一致。
