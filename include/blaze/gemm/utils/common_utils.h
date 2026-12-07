@@ -18,6 +18,7 @@
 #include "kernel_basic_intf.h"
 #include "std/algorithm.h"
 #include "tensor_api/utils/utils.h"
+#include "tensor_api/tensor.h"
 // 引入 sync.h 使 host 边 PIPE_FIX 兜底宏先于下方 Deprecated 模板默认实参生效
 #include "blaze/gemm/utils/sync.h"
 
@@ -282,6 +283,20 @@ __aicore__ inline T CeilAlign(T a, T b)
         return a;
     }
     return (a + b - 1) / b * b;
+}
+
+// Fixpipe L0C->UB row pitch: the acc staging pitch unified to the element granularity for the
+// fp32-acc + non-fp32-x1 add/mul flow (output dtype == x1 dtype on this dispatch matrix), the
+// acc dtype's natural c0 granularity otherwise.
+template <class AccT, class ATypeT, uint64_t FusedOpType>
+__aicore__ inline uint64_t GetFixpipeRowPitch(uint64_t tileN)
+{
+    constexpr uint64_t ubPitchGran = (AscendC::IsSameType<AccT, float>::value &&
+                                      !AscendC::IsSameType<ATypeT, float>::value &&
+                                      (FusedOpType == OP_TYPE_ADD || FusedOpType == OP_TYPE_MUL)) ?
+                                         static_cast<uint64_t>(asc::te::c0_element<ATypeT>) :
+                                         static_cast<uint64_t>(asc::te::c0_element<AccT>);
+    return CeilAlign(tileN, ubPitchGran);
 }
 
 __aicore__ inline constexpr uint64_t Align64(uint64_t x) { return (x + ALIGN_MASK_64) & ~ALIGN_MASK_64; }

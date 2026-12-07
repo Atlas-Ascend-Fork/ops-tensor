@@ -460,12 +460,6 @@ TEST_F(FusedMatMulTest, Test_FP16_Mul_OTF_HighPerf_NN)
                   false, false>({17, 19, 23, 16});
 }
 
-TEST_F(FusedMatMulTest, Test_BF16_Add_1V2_HighPerf_TT)
-{
-    RunAddMulCase<bfloat16_t, Blaze::Gemm::OP_TYPE_ADD, Blaze::Gemm::ND_ALIG_1V2_FIXPIPE,
-                  Blaze::Gemm::NONE_FULL_LOAD_MODE, false, true, true>({17, 33, 23, 32});
-}
-
 // ----------------- add/mul full-load paths: al1 (A full-load) / bl1 (B full-load) ------------------
 TEST_F(FusedMatMulTest, Test_FP16_Add_AFullLoad_HighPrecise_NN)
 {

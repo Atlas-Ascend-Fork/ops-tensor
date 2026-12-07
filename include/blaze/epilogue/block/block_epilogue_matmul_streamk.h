@@ -116,48 +116,8 @@ private:
     static constexpr uint16_t FUSION_X3_EVENT = 0;
     static constexpr uint16_t FUSION_OUTPUT_EVENT = 1;
     static constexpr uint16_t FUSION_BUFFER_REUSE_EVENT = 2;
-#ifdef __NPU_ARCH__
-    static constexpr AscendC::Reg::CastTrait FUSION_B16_TO_FP32_ZERO = {
-        AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
-        AscendC::RoundMode::UNKNOWN};
-    static constexpr AscendC::Reg::CastTrait FUSION_B16_TO_FP32_ONE = {
-        AscendC::Reg::RegLayout::ONE, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
-        AscendC::RoundMode::UNKNOWN};
-    static constexpr AscendC::Reg::CastTrait FUSION_FP32_TO_B16 = {
-        AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
-        AscendC::RoundMode::CAST_RINT};
-#endif // __NPU_ARCH__
-    // Fusion compute domain: OutType (same-domain, high-performance mode) or FP32 (high-precision mode).
-    using FusionAccType = typename AscendC::Std::conditional<FusionSameDomain_, OutType, float>::type;
     static constexpr bool FUSION_IS_MUL = DispatchPolicy::FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_MUL;
 
-    // UB staging layout for the fusion vf kernel: acc/x3/output share one packed view
-    // (the output reuses the x3 buffer in place).
-    struct FusedElemwiseVfParams {
-        __ubuf__ FusionAccType* accAddr{nullptr};
-        __ubuf__ OutType* x3Addr{nullptr};
-        __ubuf__ OutType* outAddr{nullptr};
-        uint32_t rowsThisStage{0};
-        uint32_t curN{0};
-        uint32_t accPitch{0};
-        uint32_t elemPitch{0};
-        uint32_t vlAcc{0};
-        uint32_t vfLoops{0};
-    };
-
-    // In-place FP32 -> OutType acc cast params (streamK same-domain mode).
-    struct CastAccVfParams {
-        __ubuf__ float* srcAddr{nullptr};
-        __ubuf__ OutType* dstAddr{nullptr};
-        uint32_t totalElems{0};
-        uint32_t vlF32{0};
-        uint32_t vfLoops{0};
-    };
-
-    template <typename VfParams>
-    static __simd_vf__ inline void FusedElemwiseVf(const VfParams params);
-    template <typename VfParams>
-    static __simd_vf__ inline void CastAccFp32ToOutVf(const VfParams params);
     __aicore__ inline void FuseAndOut();
     __aicore__ inline void CopyX3Stage(uint64_t accBytes, int64_t rows, int64_t nValid, uint64_t elemPitch,
                                        int64_t gmElemOffset);
@@ -373,77 +333,6 @@ BLAZE_STREAMK_CLASS_TEMPLATE
 __aicore__ inline void BLAZE_STREAMK_CLASS::operator()() { Run(); }
 
 BLAZE_STREAMK_CLASS_TEMPLATE
-template <typename VfParams>
-__simd_vf__ inline void BLAZE_STREAMK_CLASS::FusedElemwiseVf(const VfParams params)
-{
-    for (uint32_t row = 0; row < params.rowsThisStage; ++row) {
-        __ubuf__ FusionAccType* accRow = params.accAddr + row * params.accPitch;
-        __ubuf__ OutType* x3Row = params.x3Addr + row * params.elemPitch;
-        __ubuf__ OutType* outRow = params.outAddr + row * params.elemPitch;
-        for (uint32_t i = 0; i < params.vfLoops; ++i) {
-            const uint32_t col = i * params.vlAcc;
-            const uint32_t remain = params.curN - col;
-            uint32_t valid = remain < params.vlAcc ? remain : params.vlAcc;
-            AscendC::Reg::MaskReg allB16 = AscendC::Reg::CreateMask<OutType, AscendC::Reg::MaskPattern::ALL>();
-            AscendC::Reg::MaskReg maskF32 = AscendC::Reg::UpdateMask<float>(valid);
-            AscendC::Reg::RegTensor<float> accF;
-            AscendC::Reg::RegTensor<OutType> accPacked;
-            AscendC::Reg::RegTensor<float> accZero;
-            AscendC::Reg::RegTensor<float> accOne;
-            AscendC::Reg::RegTensor<OutType> x3Packed;
-            AscendC::Reg::RegTensor<float> x3Zero;
-            AscendC::Reg::RegTensor<float> x3One;
-            AscendC::Reg::RegTensor<float> outAcc;
-            AscendC::Reg::RegTensor<OutType> outElem;
-            if constexpr (AscendC::IsSameType<FusionAccType, float>::value) {
-                AscendC::Reg::DataCopy(accF, accRow + col);
-            } else {
-                AscendC::Reg::DataCopy(accPacked, accRow + col);
-                AscendC::Reg::Cast<float, OutType, FUSION_B16_TO_FP32_ZERO>(accZero, accPacked, maskF32);
-                AscendC::Reg::Cast<float, OutType, FUSION_B16_TO_FP32_ONE>(accOne, accPacked, allB16);
-                AscendC::Reg::Interleave(accF, accOne, accZero, accOne);
-            }
-            if constexpr (AscendC::IsSameType<OutType, float>::value) {
-                AscendC::Reg::DataCopy(x3Zero, x3Row + col);
-            } else {
-                AscendC::Reg::DataCopy(x3Packed, x3Row + col);
-                AscendC::Reg::Cast<float, OutType, FUSION_B16_TO_FP32_ZERO>(x3Zero, x3Packed, maskF32);
-                AscendC::Reg::Cast<float, OutType, FUSION_B16_TO_FP32_ONE>(x3One, x3Packed, allB16);
-                AscendC::Reg::Interleave(x3Zero, x3One, x3Zero, x3One);
-            }
-            if constexpr (FUSION_IS_MUL) {
-                AscendC::Reg::Mul(outAcc, accF, x3Zero, maskF32);
-            } else {
-                AscendC::Reg::Add(outAcc, accF, x3Zero, maskF32);
-            }
-            if constexpr (AscendC::IsSameType<OutType, float>::value) {
-                AscendC::Reg::DataCopy<OutType, AscendC::Reg::StoreDist::DIST_NORM_B32>(outRow + col, outAcc, maskF32);
-            } else {
-                AscendC::Reg::Cast<OutType, float, FUSION_FP32_TO_B16>(outElem, outAcc, maskF32);
-                AscendC::Reg::DataCopy<OutType, AscendC::Reg::StoreDist::DIST_PACK_B32>(outRow + col, outElem, maskF32);
-            }
-        }
-    }
-}
-
-BLAZE_STREAMK_CLASS_TEMPLATE
-template <typename VfParams>
-__simd_vf__ inline void BLAZE_STREAMK_CLASS::CastAccFp32ToOutVf(const VfParams params)
-{
-    for (uint32_t ci = 0; ci < params.vfLoops; ++ci) {
-        const uint32_t remain = params.totalElems - ci * params.vlF32;
-        uint32_t valid = remain < params.vlF32 ? remain : params.vlF32;
-        AscendC::Reg::MaskReg maskF32 = AscendC::Reg::UpdateMask<float>(valid);
-        AscendC::Reg::RegTensor<float> accF;
-        AscendC::Reg::RegTensor<OutType> accE;
-        AscendC::Reg::DataCopy(accF, params.srcAddr + ci * params.vlF32);
-        AscendC::Reg::Cast<OutType, float, FUSION_FP32_TO_B16>(accE, accF, maskF32);
-        AscendC::Reg::DataCopy<OutType, AscendC::Reg::StoreDist::DIST_PACK_B32>(params.dstAddr + ci * params.vlF32,
-                                                                                accE, maskF32);
-    }
-}
-
-BLAZE_STREAMK_CLASS_TEMPLATE
 __aicore__ inline void BLAZE_STREAMK_CLASS::FuseAndOut()
 {
     const uint64_t rows = copyGm2UbParams_.mBurst;
@@ -456,44 +345,54 @@ __aicore__ inline void BLAZE_STREAMK_CLASS::FuseAndOut()
                                                          static_cast<uint64_t>(FUSION_DATA_BLOCK / sizeof(OutType)));
     const uint64_t accBytes = kCnt * rows * alignedPitch * sizeof(float);
     const uint64_t elemAlign = alignedPitch;
-    const uint64_t stageRowBytes = elemAlign * sizeof(OutType);
+    // Mixed-dtype fusion (B16 output, FP32 compute domain): each staging row gains an extra
+    // FP32 x3 unpack block next to the OutType x3/out block.
+    constexpr bool K_MIXED_DTYPE = !FusionSameDomain_ && !AscendC::IsSameType<OutType, float>::value;
+    const uint64_t stageRowBytes = elemAlign * (sizeof(OutType) + (K_MIXED_DTYPE ? sizeof(float) : 0UL));
     if (accBytes >= AscendC::TOTAL_UB_SIZE || stageRowBytes > AscendC::TOTAL_UB_SIZE - accBytes) {
         return;
     }
     const int64_t stageRows = static_cast<int64_t>(Blaze::Gemm::Max(
         static_cast<uint64_t>(1), Blaze::Gemm::Min(rows, (AscendC::TOTAL_UB_SIZE - accBytes) / stageRowBytes)));
     AscendC::LocalTensor<float> ubAcc{AscendC::TPosition::VECIN, 0, AscendC::TOTAL_UB_SIZE / sizeof(float)};
-    const uint64_t wsSrcGap = aivParams_.curAlignedNInAiv - nValid;
+    // One 2D DataCopyPad per image: source rows are pitched curAlignedNInAiv*4B (ws layout,
+    // srcGap in bytes); destination rows land at the alignedPitch*4B acc staging pitch
+    // (dstGap in 32B blocks), so each image forms one flat FP32 region for the K-reduction.
+    const uint32_t wsBlockBytes = static_cast<uint32_t>(nValid * sizeof(float));
+    const uint32_t wsSrcGapBytes = static_cast<uint32_t>((aivParams_.curAlignedNInAiv - nValid) * sizeof(float));
+    const uint32_t wsDstGapBlocks = static_cast<uint32_t>(
+        (alignedPitch * sizeof(float) -
+         Blaze::Gemm::CeilAlign(static_cast<uint64_t>(wsBlockBytes), static_cast<uint64_t>(FUSION_DATA_BLOCK))) /
+        FUSION_DATA_BLOCK);
     for (uint64_t img = 0; img < kCnt; ++img) {
-        for (uint64_t row = 0; row < rows; ++row) {
-            AscendC::DataCopyExtParams wsRowParams{1, static_cast<uint32_t>(nValid * sizeof(float)),
-                                                   static_cast<uint32_t>(wsSrcGap * sizeof(float)), 0, 0};
-            AscendC::DataCopyPad<float>(
-                ubAcc[(img * rows + row) * alignedPitch],
-                workspaceGlobal_[copyGm2UbParams_.offsetWorkspaceGM + img * baseM_ * alignBaseN_ +
-                                 row * aivParams_.curAlignedNInAiv],
-                wsRowParams, {false, 0, 0, 0});
-        }
+        AscendC::DataCopyExtParams wsImgParams{static_cast<uint16_t>(rows), wsBlockBytes, wsSrcGapBytes, wsDstGapBlocks,
+                                               0};
+        AscendC::DataCopyPad<float>(ubAcc[img * rows * alignedPitch],
+                                    workspaceGlobal_[copyGm2UbParams_.offsetWorkspaceGM + img * baseM_ * alignBaseN_],
+                                    wsImgParams, {false, 0, 0, 0});
     }
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(Blaze::Gemm::ZERO_FLAG);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(Blaze::Gemm::ZERO_FLAG);
+    // One flat add per image. Padding lanes fold garbage into garbage and are never copied out,
+    // so no lane masking or zeroing is needed here.
     for (uint64_t img = 1; img < kCnt; ++img) {
-        for (uint64_t row = 0; row < rows; ++row) {
-            AscendC::Add(ubAcc[row * alignedPitch], ubAcc[row * alignedPitch], ubAcc[(img * rows + row) * alignedPitch],
-                         nValid);
-        }
+        AscendC::Add(ubAcc[0], ubAcc[0], ubAcc[img * rows * alignedPitch], rows * alignedPitch);
     }
     AscendC::PipeBarrier<PIPE_ALL>();
     if constexpr (FusionSameDomain_ && !AscendC::IsSameType<OutType, float>::value) {
-        CastAccVfParams castParams{};
-        castParams.srcAddr = reinterpret_cast<__ubuf__ float*>(ubAcc.GetPhyAddr());
-        castParams.dstAddr = reinterpret_cast<__ubuf__ OutType*>(ubAcc.GetPhyAddr());
-        castParams.totalElems = static_cast<uint32_t>(rows * alignedPitch);
-        castParams.vlF32 = AscendC::GetVecLen() / sizeof(float);
-        castParams.vfLoops = (castParams.totalElems + castParams.vlF32 - 1U) / castParams.vlF32;
-        asc_vf_call<CastAccFp32ToOutVf<CastAccVfParams>>(castParams);
+        // Same-domain mode: cast the reduced accumulator to OutType in place so the stage loop
+        // below fuses with single flat B16 ops. In-place narrowing is safe: each vector
+        // instruction fully reads its vl*4B source before writing the vl*2B result.
+        AscendC::LocalTensor<OutType> ubOut{AscendC::TPosition::VECIN, 0, AscendC::TOTAL_UB_SIZE / sizeof(OutType)};
+        AscendC::Cast(ubOut, ubAcc, AscendC::RoundMode::CAST_RINT, static_cast<uint32_t>(rows * alignedPitch));
         AscendC::PipeBarrier<PIPE_V>();
     }
+    // Mixed-dtype staging geometry, prepared once before the stage loop (loop invariants):
+    // the x3 block occupies [accBytes, accBytes + x3StageBytes) and the FP32 unpack block
+    // follows it. Both stay at fixed positions across stages; only the acc view walks with
+    // stageOffset.
+    const uint64_t x3StageBytes = stageRows * elemAlign * sizeof(OutType);
+    const uint64_t x3f32Off = (accBytes + x3StageBytes) / sizeof(float);
     for (int64_t stageOffset = 0; stageOffset < static_cast<int64_t>(rows); stageOffset += stageRows) {
         const int64_t rowsThisStage = Blaze::Gemm::Min(stageRows, static_cast<int64_t>(rows) - stageOffset);
         const int64_t gmElemOffset = copyUb2GmParams_.offsetCGm + stageOffset * n_;
@@ -501,21 +400,44 @@ __aicore__ inline void BLAZE_STREAMK_CLASS::FuseAndOut()
         CopyX3Stage(accBytes, rowsThisStage, nValid, elemAlign, gmElemOffset);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(FUSION_X3_EVENT);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(FUSION_X3_EVENT);
-        auto accAddr = reinterpret_cast<__ubuf__ FusionAccType*>(ubAcc.GetPhyAddr()) + stageOffset * alignedPitch;
-        auto x3Addr = reinterpret_cast<__ubuf__ OutType*>(reinterpret_cast<uintptr_t>(ubAcc.GetPhyAddr()) + accBytes);
-        FusedElemwiseVfParams vfParams{accAddr,
-                                       x3Addr,
-                                       x3Addr,
-                                       static_cast<uint32_t>(rowsThisStage),
-                                       static_cast<uint32_t>(nValid),
-                                       static_cast<uint32_t>(alignedPitch),
-                                       static_cast<uint32_t>(elemAlign),
-                                       AscendC::GetVecLen() / sizeof(float),
-                                       static_cast<uint32_t>(Blaze::Gemm::CeilDiv(
-                                           nValid, static_cast<uint64_t>(AscendC::GetVecLen() / sizeof(float))))};
-        asc_vf_call<FusedElemwiseVf<FusedElemwiseVfParams>>(vfParams);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(FUSION_OUTPUT_EVENT);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(FUSION_OUTPUT_EVENT);
+        // Fusion segment, two variants. Staging views are always taken at the staging base
+        // WITHOUT stageOffset: every stage overwrites the same position, only the acc view walks.
+        if constexpr (AscendC::IsSameType<OutType, float>::value || FusionSameDomain_) {
+            // Fusion in the OutType domain: one flat mul/add overwrites x3 in place (the x3
+            // block doubles as out). The acc is already in the OutType domain here -- natively
+            // for FP32 output, or via the in-place pre-cast above for same-domain B16.
+            AscendC::LocalTensor<OutType> ubOut{AscendC::TPosition::VECIN, 0, AscendC::TOTAL_UB_SIZE / sizeof(OutType)};
+            const int64_t accOff = stageOffset * static_cast<int64_t>(alignedPitch);
+            const int64_t x3Off = static_cast<int64_t>(accBytes / sizeof(OutType));
+            const int64_t fuseCount = rowsThisStage * static_cast<int64_t>(elemAlign);
+            if constexpr (FUSION_IS_MUL) {
+                AscendC::Mul(ubOut[x3Off], ubOut[x3Off], ubOut[accOff], fuseCount);
+            } else {
+                AscendC::Add(ubOut[x3Off], ubOut[x3Off], ubOut[accOff], fuseCount);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(FUSION_OUTPUT_EVENT);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(FUSION_OUTPUT_EVENT);
+        } else {
+            // Mixed dtype (FP32 compute domain, B16 output): three tensor-level flat passes --
+            // Cast-unpack x3 to the FP32 staging block (CAST_NONE, lossless), one flat FP32
+            // mul/add with the acc stage view, Cast-pack with a single CAST_RINT rounding.
+            // Padding lanes carry garbage through all passes and are never copied out.
+            auto x3Stage = ubAcc[accBytes / sizeof(float)].template ReinterpretCast<OutType>();
+            auto x3F32Stage = ubAcc[x3f32Off];
+            auto accStage = ubAcc[static_cast<uint64_t>(stageOffset) * alignedPitch];
+            const uint64_t fuseCount = static_cast<uint64_t>(rowsThisStage) * alignedPitch;
+            AscendC::Cast(x3F32Stage, x3Stage, AscendC::RoundMode::CAST_NONE, static_cast<uint32_t>(fuseCount));
+            AscendC::PipeBarrier<PIPE_V>();
+            if constexpr (FUSION_IS_MUL) {
+                AscendC::Mul(x3F32Stage, x3F32Stage, accStage, fuseCount);
+            } else {
+                AscendC::Add(x3F32Stage, x3F32Stage, accStage, fuseCount);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(x3Stage, x3F32Stage, AscendC::RoundMode::CAST_RINT, static_cast<uint32_t>(fuseCount));
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(FUSION_OUTPUT_EVENT);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(FUSION_OUTPUT_EVENT);
+        }
         CopyOutStage(accBytes, rowsThisStage, nValid, elemAlign, gmElemOffset);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(FUSION_BUFFER_REUSE_EVENT);
     }

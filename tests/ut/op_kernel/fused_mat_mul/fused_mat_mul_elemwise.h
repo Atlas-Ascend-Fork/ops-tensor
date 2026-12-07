@@ -38,17 +38,12 @@ namespace FusedMatMulUT {
 // HighPrecise=true (inner_precise = 0) keeps the accumulator in FP32 and fuses in the FP32 domain;
 // HighPrecise=false (inner_precise = 1) fuses in the element domain
 // (legacy MatMulMixWithoutQueActKernel MmOutTypeSelector semantics).
-// The 1V2 remap (none full-load) keeps a FP32 accumulator (B16 acc + DUAL_DST_SPLIT_M device gap,
-// splitM pairs two AIVs) while the fusion domain still follows HighPrecise: the matmul result is
-// rounded back to ElementType before fusing with x3 (legacy B16-accumulator semantics).
 template <typename ElementType, uint64_t FusedOpType, uint64_t L0C2OutMode, uint64_t FullLoadMode, bool HighPrecise,
           bool TransA, bool TransB>
 __aicore__ inline void FusedMatMulAddMulWrapper(GM_ADDR x1GM, GM_ADDR x2GM, GM_ADDR biasGM, GM_ADDR x3GM, GM_ADDR yGM,
                                                 GM_ADDR workspaceGM, const MatMulV3BasicTilingData& tiling)
 {
-    static constexpr bool kRemapTo1V2 = (FullLoadMode == Blaze::Gemm::NONE_FULL_LOAD_MODE) &&
-                                        (L0C2OutMode == Blaze::Gemm::ND_ALIG_1V2_FIXPIPE);
-    using AccType = AscendC::Std::conditional_t<HighPrecise || kRemapTo1V2, float, ElementType>;
+    using AccType = AscendC::Std::conditional_t<HighPrecise, float, ElementType>;
     using LayoutA = AscendC::Std::conditional_t<TransA, asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn>;
     using LayoutB = AscendC::Std::conditional_t<TransB, asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn>;
     using Layout = asc::te::nd_ext_layout_ptn;

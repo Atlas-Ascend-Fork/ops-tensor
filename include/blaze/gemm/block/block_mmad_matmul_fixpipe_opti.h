@@ -83,6 +83,8 @@ public:
         uint64_t splitM{0};
         uint8_t ubDB{1};
         uint64_t rowStride{0};
+        // Unconsumed legacy Params slot: the row pitch is derived in-band by GetFixpipeRowPitch;
+        // the field is kept for positional initializers that still provide it.
         uint32_t ubPitchGran{0};
     };
 
@@ -113,7 +115,6 @@ public:
         l1Stages_ = params.l1Stages;
         splitM_ = params.splitM;
         ubDB_ = params.ubDB;
-        ubPitchGran_ = params.ubPitchGran;
         enableL0cPingPong_ = params.l0cStages > 1;
         l0PingPong_ = 0;
         abL1LoopCnt_ = 0;
@@ -369,7 +370,8 @@ private:
     {
         using TensorUbType = asc::te::get_attribute_element_type<typename TensorUB::element_type*>;
         asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_update};
-        uint64_t tileNAlign = GetFixpipeRowPitch<TensorUB>(tileN);
+        uint64_t tileNAlign = Blaze::Gemm::GetFixpipeRowPitch<TensorUbType, AType, DispatchPolicy::FUSED_OP_TYPE>(
+            tileN);
         auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(
             Blaze::Gemm::CeilAlign(curM, SPLIT_M_ALIGN), tileNAlign);
         constexpr int64_t totalUbElems = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE / sizeof(TensorUbType));
@@ -435,15 +437,6 @@ private:
 private:
     static constexpr uint64_t SPLIT_M_ALIGN = 2;
 
-    template <typename TensorUB>
-    __aicore__ inline uint64_t GetFixpipeRowPitch(uint64_t tileN) const
-    {
-        using TensorUbType = asc::te::get_attribute_element_type<typename TensorUB::element_type*>;
-        const uint64_t pitchGran = ubPitchGran_ == 0 ? static_cast<uint64_t>(asc::te::c0_element<TensorUbType>) :
-                                                       static_cast<uint64_t>(ubPitchGran_);
-        return Blaze::Gemm::CeilAlign(tileN, pitchGran);
-    }
-
     uint64_t mL1_{1};
     uint64_t nL1_{1};
     uint64_t kL1_{1};
@@ -457,7 +450,6 @@ private:
     uint64_t l0PingPong_{0};
     uint64_t l0cPingPong_{0};
     uint64_t ubDB_{0};
-    uint32_t ubPitchGran_{0};
     bool isBias_{false};
     bool enableL0cPingPong_{false};
     bool splitM_{false};

@@ -338,7 +338,8 @@ private:
                                              uint16_t slotIdx)
     {
         asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_update};
-        uint64_t tileNAlign = Blaze::Gemm::CeilAlign(tileN, static_cast<uint64_t>(asc::te::c0_element<CType>));
+        // The double-buffer slots below stay fixed at half-UB boundaries, unaffected by the row pitch.
+        uint64_t tileNAlign = Blaze::Gemm::GetFixpipeRowPitch<CType, AType, FUSED_OP_TYPE>(tileN);
         auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(
             Blaze::Gemm::CeilAlign(curM, SPLIT_M_ALIGN), tileNAlign);
         constexpr int64_t ubHalfElems = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE / sizeof(CType) /
