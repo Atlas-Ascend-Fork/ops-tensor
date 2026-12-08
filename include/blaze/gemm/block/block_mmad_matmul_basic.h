@@ -138,62 +138,122 @@ public:
                                       TupleShape& blockShape, __gm__ uint64_t* gmScalePtr = nullptr,
                                       uint64_t splitKIdx = 0)
     {
-        // split-K 语义：多个 operator() 调用在 L0C 上跨调用累加，最后一段触发一次 fixpipe 搬出。
-        // splitKIdx == 0 时负责清零 L0C 并累加 bias，splitKIdx == splitKNum_-1 时触发 CopyL0CToGM。
         const bool isFirstSplitK = splitKIdx == 0;
         const bool isLastSplitK = splitKIdx == splitKNum_ - 1;
-        static constexpr uint64_t HALF_L0C_SIZE = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
-
-        // m0 == m1 && n0 == n1
         uint64_t curM = Blaze::Gemm::Min(asc::te::get<MNK_M>(blockShape), static_cast<int64_t>(mL1_));
         uint64_t curN = Blaze::Gemm::Min(asc::te::get<MNK_N>(blockShape), static_cast<int64_t>(nL1_));
-        uint64_t oriK = asc::te::get<MNK_K>(blockShape); // 非全载blockShape的K维度固定返回原始K
+        uint64_t oriK = asc::te::get<MNK_K>(blockShape);
 
         gmScalePtr_ = gmScalePtr;
         curNOut_ = static_cast<uint64_t>(curN);
-
         kL1Iter_ = Blaze::Gemm::CeilDiv(oriK, kL1_);
+
+        if (curM <= baseM_ && curN <= baseN_) {
+            MatmulSingleSegment(gmA, gmB, gmBias, gmC, curM, curN, oriK, isFirstSplitK, isLastSplitK);
+        } else {
+            MatmulMultiSegment(gmA, gmB, gmBias, gmC, curM, curN, oriK, isFirstSplitK, isLastSplitK);
+        }
+    }
+
+private:
+    // 单段快速路径（mL1 ≤ baseM && nL1 ≤ baseN）——pre-l0cdb 直线流程：
+    // 无段循环、tensorL0C 仅构造一次、fixpipe 在末尾
+    template <typename TensorA, typename TensorB, typename TensorBias, typename TensorC>
+    __aicore__ inline void MatmulSingleSegment(TensorA& gmA, TensorB& gmB, TensorBias& gmBias, TensorC& gmC,
+                                               uint64_t curM, uint64_t curN, uint64_t oriK, bool isFirstSplitK,
+                                               bool isLastSplitK)
+    {
+        static constexpr uint64_t HALF_L0C_SIZE = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
+        uint64_t l0cOffset = HALF_L0C_SIZE * (l0cPingPong_ & 0x1);
+        auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(curM, curN);
+        auto tensorL0C = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(l0cOffset),
+                                              layoutL0C);
+
         for (uint64_t iter0 = 0; iter0 < kL1Iter_; ++iter0) {
             auto curKL1 = (iter0 + 1 == kL1Iter_) ? (oriK - kL1_ * iter0) : kL1_;
             uint64_t l1BufId = abL1LoopCnt_ & (l1Stages_ - 1);
             uint64_t btBufId = abL1LoopCnt_ & 0x1;
 
-            // GM->L1
             TripleShape l1Shape{curM, curN, static_cast<int64_t>(curKL1)};
             auto l1TensorTuple = CopyL1FromGM(gmA, gmB, gmBias, l1Shape, l1BufId, iter0, isFirstSplitK);
             auto tensorAL1 = asc::te::get<0>(l1TensorTuple);
             auto tensorBL1 = asc::te::get<1>(l1TensorTuple);
             auto tensorBiasL1 = asc::te::get<2>(l1TensorTuple);
 
-            uint64_t mL0Iter = Blaze::Gemm::CeilDiv(curM, baseM_);
-            uint64_t nL0Iter = Blaze::Gemm::CeilDiv(curN, baseN_);
-            uint64_t kL0Iter = Blaze::Gemm::CeilDiv(curKL1, baseK_);
-            for (uint64_t iterM = 0; iterM < mL0Iter; iterM++) {
-                for (uint64_t iterN = 0; iterN < nL0Iter; iterN++) {
-                    uint64_t curM0 = Blaze::Gemm::Min(baseM_, curM - iterM * baseM_);
-                    uint64_t curN0 = Blaze::Gemm::Min(baseN_, curN - iterN * baseN_);
-                    uint64_t l0cOffset = HALF_L0C_SIZE * ((l0cPingPong_ + iterM + iterN) & 0x1);
+            for (uint64_t kIdx = 0; kIdx < curKL1; kIdx += baseK_) {
+                uint64_t curK0 = (kIdx + baseK_ < curKL1) ? baseK_ : (curKL1 - kIdx);
+                uint16_t l0BufferId = l0PingPong_ & 0x1;
+
+                TripleShape l0Shape{curM, curN, static_cast<int64_t>(curK0)};
+                bool needBias = NeedProcessBias(iter0, kIdx, isFirstSplitK);
+                auto l0TensorTuple = CopyL0FromL1(tensorAL1, tensorBL1, tensorBiasL1, l0Shape, l0BufferId, kIdx, 0, 0,
+                                                  needBias, l1BufId, btBufId);
+                auto tensorAL0 = asc::te::get<0>(l0TensorTuple);
+                auto tensorBL0 = asc::te::get<1>(l0TensorTuple);
+                auto tensorBiasL0 = asc::te::get<2>(l0TensorTuple);
+
+                bool initCmatrix = iter0 == 0 && kIdx == 0 && isFirstSplitK && !needBias;
+                bool isFinalAccumulation = (iter0 + 1 == kL1Iter_ && kIdx + baseK_ >= curKL1) && isLastSplitK;
+                asc::te::unit_flag_mode unitFlag = (isFinalAccumulation ? asc::te::unit_flag_mode::enable_update :
+                                                                          asc::te::unit_flag_mode::enable_keep);
+                {
+                    Gemm::LockM(l0BufferId + L0_BUFFER_ID_BASE);
+                    Compute(tensorAL0, tensorBL0, tensorBiasL0, tensorL0C, l0Shape, needBias, unitFlag, initCmatrix);
+                    Gemm::UnLockM(l0BufferId + L0_BUFFER_ID_BASE);
+                }
+                l0PingPong_++;
+            }
+            abL1LoopCnt_++;
+        }
+        if (isLastSplitK) {
+            CopyL0CToGM(gmC, tensorL0C);
+            if (enableL0cPingPong_) {
+                l0cPingPong_++;
+            }
+        }
+    }
+
+    // 多段路径（l0cdb 步进版）——mIdx/nIdx 段循环 + 段级奇偶 + 每段 fixpipe
+    template <typename TensorA, typename TensorB, typename TensorBias, typename TensorC>
+    __aicore__ inline void MatmulMultiSegment(TensorA& gmA, TensorB& gmB, TensorBias& gmBias, TensorC& gmC,
+                                              uint64_t curM, uint64_t curN, uint64_t oriK, bool isFirstSplitK,
+                                              bool isLastSplitK)
+    {
+        static constexpr uint64_t HALF_L0C_SIZE = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
+
+        for (uint64_t iter0 = 0; iter0 < kL1Iter_; ++iter0) {
+            auto curKL1 = (iter0 + 1 == kL1Iter_) ? (oriK - kL1_ * iter0) : kL1_;
+            uint64_t l1BufId = abL1LoopCnt_ & (l1Stages_ - 1);
+            uint64_t btBufId = abL1LoopCnt_ & 0x1;
+
+            TripleShape l1Shape{curM, curN, static_cast<int64_t>(curKL1)};
+            auto l1TensorTuple = CopyL1FromGM(gmA, gmB, gmBias, l1Shape, l1BufId, iter0, isFirstSplitK);
+            auto tensorAL1 = asc::te::get<0>(l1TensorTuple);
+            auto tensorBL1 = asc::te::get<1>(l1TensorTuple);
+            auto tensorBiasL1 = asc::te::get<2>(l1TensorTuple);
+
+            for (uint64_t mIdx = 0; mIdx < curM; mIdx += baseM_) {
+                for (uint64_t nIdx = 0; nIdx < curN; nIdx += baseN_) {
+                    uint64_t curM0 = Blaze::Gemm::Min(baseM_, curM - mIdx);
+                    uint64_t curN0 = Blaze::Gemm::Min(baseN_, curN - nIdx);
+                    uint64_t l0cOffset = HALF_L0C_SIZE * ((l0cPingPong_ + mIdx / baseM_ + nIdx / baseN_) & 0x1);
                     auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(curM0, curN0);
                     auto tensorL0C = asc::te::make_tensor(
                         asc::te::make_mem_ptr<asc::te::location::l0c, float>(l0cOffset), layoutL0C);
-                    for (uint64_t iter1 = 0; iter1 < kL0Iter; ++iter1) {
-                        uint64_t curK0 = (iter1 + 1 == kL0Iter) ? (curKL1 - iter1 * baseK_) : baseK_;
+                    for (uint64_t kIdx = 0; kIdx < curKL1; kIdx += baseK_) {
+                        uint64_t curK0 = (kIdx + baseK_ < curKL1) ? baseK_ : (curKL1 - kIdx);
                         uint16_t l0BufferId = l0PingPong_ & 0x1;
 
-                        // A L1->L0
                         TripleShape l0Shape{curM0, curN0, static_cast<int64_t>(curK0)};
-                        bool needBias = NeedProcessBias(iter0, iter1, isFirstSplitK);
-                        auto l0TensorTuple = CopyL0FromL1(tensorAL1, tensorBL1, tensorBiasL1, l0Shape, l0BufferId,
-                                                          baseK_ * iter1, iterM * baseM_, iterN * baseN_, needBias,
-                                                          l1BufId, btBufId);
+                        bool needBias = NeedProcessBias(iter0, kIdx, isFirstSplitK);
+                        auto l0TensorTuple = CopyL0FromL1(tensorAL1, tensorBL1, tensorBiasL1, l0Shape, l0BufferId, kIdx,
+                                                          mIdx, nIdx, needBias, l1BufId, btBufId);
                         auto tensorAL0 = asc::te::get<0>(l0TensorTuple);
                         auto tensorBL0 = asc::te::get<1>(l0TensorTuple);
                         auto tensorBiasL0 = asc::te::get<2>(l0TensorTuple);
 
-                        // 只有首个 split 清零 L0C（bias 场景由 bias 表初始化，不清零）
-                        bool initCmatrix = iter0 == 0 && iter1 == 0 && isFirstSplitK && !needBias;
-                        // 只有最后一个 split 的最后一拍才 update 单元标志
-                        bool isFinalAccumulation = (iter0 + 1 == kL1Iter_ && iter1 + 1 == kL0Iter) && isLastSplitK;
+                        bool initCmatrix = iter0 == 0 && kIdx == 0 && isFirstSplitK && !needBias;
+                        bool isFinalAccumulation = (iter0 + 1 == kL1Iter_ && kIdx + baseK_ >= curKL1) && isLastSplitK;
                         asc::te::unit_flag_mode unitFlag = (isFinalAccumulation ?
                                                                 asc::te::unit_flag_mode::enable_update :
                                                                 asc::te::unit_flag_mode::enable_keep);
@@ -205,9 +265,8 @@ public:
                         }
                         l0PingPong_++;
 
-                        if (iter0 + 1 == kL1Iter_ && iter1 + 1 == kL0Iter && isLastSplitK) {
-                            // 数据搬出到GM
-                            auto gmTileC = gmC.slice(asc::te::make_coord(iterM * baseM_, iterN * baseN_),
+                        if (iter0 + 1 == kL1Iter_ && kIdx + baseK_ >= curKL1 && isLastSplitK) {
+                            auto gmTileC = gmC.slice(asc::te::make_coord(mIdx, nIdx),
                                                      asc::te::make_shape(curM0, curN0));
                             CopyL0CToGM(gmTileC, tensorL0C);
                         }
@@ -221,7 +280,6 @@ public:
         }
     }
 
-private:
     __aicore__ inline bool NeedProcessBias(uint64_t kIter0, uint64_t kIter1, bool isFirstSplitK)
     {
         // bias 只在首个 split 的首次 K 迭代累加，避免跨 split 重复加 bias
