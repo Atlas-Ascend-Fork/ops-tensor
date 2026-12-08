@@ -47,7 +47,7 @@ ops-tensor/
 | QuantBatchMatMul（QBMM） | 量化批量矩阵乘运算 | Cube（per-tensor/per-channel）/ MX / MIX（A8W8）/ StreamK | ✅ 已实现 |
 | WeightQuantBatchMatmulMX | 权重量化批量矩阵乘（weight-only，介于全量化与非量化矩阵乘之间） | Weight Prologue（SWAT） | ✅ 已实现 |
 | GroupedMatmul（GMM） | 分组矩阵乘运算 | Fixpipe Quant | ✅ 已实现 |
-| QuantGroupedMatmul（QGMM） | 量化分组矩阵乘运算 | MX / Swiglu MX | ✅ 已实现 |
+| QuantGroupedMatmul（QGMM） | 量化分组矩阵乘运算 | MX / Swiglu MX / [SwiGLU A8W4 WeightNZ](./examples/acl/grouped_matmul/quant_grouped_matmul_swiglu_quant_a8w4_wnz/README.md) | ✅ 已实现 |
 
 各算子可运行的完整示例见 [examples/](./examples/) 目录。
 

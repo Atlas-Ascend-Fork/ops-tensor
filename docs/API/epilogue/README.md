@@ -12,6 +12,8 @@
 | [block_epilogue_empty](./block/block_epilogue_empty.md) | 空后处理组件，用于不支持后处理的 Kernel |
 | [block_epilogue_streamk](./block/block_epilogue_matmul_streamk.md) | StreamK 后处理组件，支持 workspace 汇聚、类型转换、ReLU |
 | [block_epilogue_dequant](./block/block_epilogue_dequant.md) | MIX 模板 dequant 向量后处理，AIV 侧 int32→fp32 × scale + bias → bf16/fp16/fp32 |
+| [block_epilogue_dequant_swiglu](./block/block_epilogue_dequant_swiglu.md) | 双路 INT32 按 K 组反量化累加 + FP32 SwiGLU 激活 |
+| [block_epilogue_per_token_quant](./block/block_epilogue_per_token_quant.md) | FP32 逐行 absmax 归约 + 动态 INT8 量化 |
 | [block_epilogue_qbmm_pertensor_streamk](./block/block_epilogue_qbmm_pertensor_streamk.md) | QBMM per-tensor StreamK 专用后处理，归约 raw partial 后应用 scale/bias |
 | [block_epilogue_per_token_scale](./block/block_epilogue_per_token_scale.md) | 应用 per-token scale 和可选 row-sum offset 修正 |
 | [block_epilogue_finalize_routing](./block/block_epilogue_finalize_routing.md) | GroupedMatmulFinalizeRouting 通用后处理，支持 MX 全量化、pertoken 全量化和 MX A8W4 |
@@ -60,6 +62,8 @@ BlockEpilogue
 | BlockEpilogueEmpty | 无（空实现） | 无 | 不支持 | 无 | 不支持 | Basic Kernel |
 | BlockEpilogueMatmulStreamK | workspace 汇聚、Add、Cast、ReLU | AIV 核 | 支持 | 支持 float → half/bf16 | 可选支持 | StreamK Kernel |
 | BlockEpilogueDequant | dequant：int32→fp32 × x2Scale [× x1Scale] + bias | AIV 核 | 不支持 | 支持 fp32 → bf16/fp16/fp32 | 不支持 | QBMM MIX Kernel |
+| BlockEpilogueDequantSwiglu | 双路 int32 逐 K 组反量化累加 + tokenScale + SwiGLU | AIV 核 | 支持（写 FP32 S） | int32 → fp32 | SwiGLU | QGMM INT SwiGLU MIX Kernel |
+| BlockEpiloguePerTokenQuant | 完整行 absmax 归约 + 动态 per-token 量化 | AIV 核 | 支持（读 FP32 S） | fp32 → half → int8 + fp32 scale | 不支持 | QGMM INT SwiGLU MIX Kernel |
 | BlockEpilogueQbmmPertensorStreamK | workspace 归约 + dequant + bias | AIV 核 | 支持 | 支持 int32/fp32 → bf16/fp16/fp32 | 不支持 | QBMM per-tensor StreamK |
 | BlockEpilogueFmmWithScaleAdd | alpha × (x1@x2) + beta × x3 | AIV 核 | 不支持 | 支持 fp32 → bf16/fp16 | 不支持 | FusedMatMul scale_add Kernel |
 | BlockEpilogueMatmulWithSigmoid | sigmoid(x1@x2 + bias) | AIV 核 | 不支持 | 支持 fp32 → bf16/fp16 | 不支持 | FusedMatMul sigmoid Kernel |

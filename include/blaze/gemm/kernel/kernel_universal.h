@@ -53,6 +53,7 @@
 #include "blaze/gemm/kernel/kernel_qgmm_mx.h"
 #include "blaze/gemm/kernel/kernel_qgmm_mx_activation_quant.h"
 #include "blaze/gemm/kernel/kernel_qgmm_mx_mix_finalize_routing.h"
+#include "blaze/gemm/kernel/kernel_qgmm_swiglu_mix.h"
 #include "blaze/gemm/kernel/kernel_qgmm_swiglu_mx.h"
 #include "blaze/gemm/kernel/kernel_tbmm_basic.h"
 #include "blaze/gemm/kernel/kernel_tqbmm.h"

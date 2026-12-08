@@ -57,6 +57,7 @@ struct KernelMixWithWeightPrologue {};             // Mix matmul with AIV weight
 struct KernelMixWithWeightPergroupPrologue {};     // Mix matmul with AIV per-group weight dequant preprocessing
 struct KernelWqgmmMxMix {};                        // Grouped MX mix kernel with AIV weight preprocessing
 struct KernelGmmSwiGluMixMx {};                    // MIX AIC+AIV schedule for GroupedMatmul + SwiGLU + MX quant
+struct KernelGmmSwiGluMix {};                      // INT8 grouped matmul, weighted SwiGLU and whole-row INT8 quant
 struct KernelMatmulEmuSplitWeight {};              // Double bf16 matmul to simulate fp32 (AIC+AIV)
 struct KernelMmadWithScaleMxMix {};                // Multi-block with Mx scale, epilogue after block mmad
 struct KernelQgmmMxMixFinalizeRouting {};          // MIX AIC+AIV schedule for GroupedMatmulFinalizeRouting MX
