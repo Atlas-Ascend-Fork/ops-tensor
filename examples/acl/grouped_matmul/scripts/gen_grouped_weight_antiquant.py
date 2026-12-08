@@ -11,9 +11,14 @@
 """Deterministic finite-input accuracy examples; golden is derived from serialized input bytes."""
 
 import argparse
+import tempfile
 from pathlib import Path
 import numpy as np
 import ml_dtypes
+
+INT4_BITS = 4
+INT4_MASK = (1 << INT4_BITS) - 1
+INT4_SIGN_BIT = 1 << (INT4_BITS - 1)
 
 OUTPUT_DTYPES = {"float16": np.float16, "bfloat16": ml_dtypes.bfloat16}
 
@@ -25,9 +30,28 @@ def weight_dtype(name):
         return hifloat8
     return {
         "int8": np.int8,
+        "int4": np.int8,
         "float8_e4m3fn": ml_dtypes.float8_e4m3fn,
         "float8_e5m2": ml_dtypes.float8_e5m2,
     }[name]
+
+
+def pack_int4(values):
+    values = np.asarray(values)
+    if values.shape[-1] % 2 or np.any(values < -8) or np.any(values > 7):
+        raise ValueError(
+            "INT4 requires an even physical inner dimension and values in [-8, 7]"
+        )
+    # Adjacent physical elements share one byte, with the first in the low nibble.
+    bits = values.astype(np.uint8) & INT4_MASK
+    return bits[..., ::2] | (bits[..., 1::2] << INT4_BITS)
+
+
+def unpack_int4(packed, shape):
+    packed = np.asarray(packed, dtype=np.uint8)
+    bits = np.stack((packed & INT4_MASK, packed >> INT4_BITS), axis=-1).reshape(shape)
+    # Flip and subtract the INT4 sign bit to sign-extend each nibble.
+    return ((bits.astype(np.int16) ^ INT4_SIGN_BIT) - INT4_SIGN_BIT).astype(np.int8)
 
 
 def cast_weight(weight, name, out_dtype):
@@ -60,15 +84,60 @@ def parse_groups(text, groups, total_m, list_type):
     return values, counts
 
 
-def generate(args):
-    if min(args.groups, args.m, args.n, args.k) <= 0 or args.groups > 1024:
+def parse_dimensions(m, n, k, groups=None):
+    """Scalar M/N/K select one tensor; equal-length lists select tensor lists."""
+    values, modes = [], []
+    for value in (m, n, k):
+        text = str(value).strip()
+        listed = ";" in text or text.startswith("[")
+        if text.startswith("[") and text.endswith("]"):
+            text = text[1:-1]
+        tokens = text.split(";")
+        if any(
+            not token.strip().isascii() or not token.strip().isdecimal()
+            for token in tokens
+        ):
+            raise ValueError(
+                "M/N/K require nonnegative integers separated by semicolons"
+            )
+        values.append([int(token) for token in tokens])
+        modes.append(listed)
+    if any(modes) and not all(modes):
+        raise ValueError("M/N/K must all be scalars or all be lists")
+    ms, ns, ks = values
+    if (
+        len(ms) != len(ns)
+        or len(ms) != len(ks)
+        or (all(modes) and groups is not None and len(ms) != groups)
+    ):
+        raise ValueError("M/N/K lists must have E entries")
+    if (
+        (groups is not None and not 0 < groups <= 1024)
+        or len(ms) > 1024
+        or sum(ms) > 1048576
+        or any(not 0 < x <= 4096 for x in ns + ks)
+    ):
         raise ValueError("invalid E/M/N/K")
-    if args.offset and args.weight_dtype != "int8":
-        raise ValueError("offset requires int8 weight")
+    shapes = list(zip(ms, ks, ns)) if all(modes) else None
+    return shapes, (sum(ms), max(ns), max(ks))
+
+
+def generate(args):
+    shapes, dimensions = parse_dimensions(args.m, args.n, args.k, args.groups)
+    args = argparse.Namespace(**vars(args))
+    args.m, args.n, args.k = dimensions
+    if shapes is not None:
+        return generate_tensor_list(args, shapes)
+    if min(args.groups, args.n, args.k) <= 0 or args.m < 0 or args.groups > 1024:
+        raise ValueError("invalid E/M/N/K")
+    if args.offset and args.weight_dtype not in ("int8", "int4"):
+        raise ValueError("offset requires integer weight")
     if args.bias_dtype not in ("none", args.x_dtype) and not (
         args.x_dtype == "bfloat16" and args.bias_dtype == "float32"
     ):
         raise ValueError("unsupported bias dtype")
+    if args.weight_dtype == "int4" and (args.k if args.trans else args.n) % 2:
+        raise ValueError("INT4 physical inner dimension must be even")
     out_dtype = OUTPUT_DTYPES[args.x_dtype]
     wdtype = weight_dtype(args.weight_dtype)
     bdtype = np.float32 if args.bias_dtype == "float32" else out_dtype
@@ -79,7 +148,9 @@ def generate(args):
     shape = (args.groups, args.k, args.n)
     x = rng.uniform(-0.5, 0.5, (args.m, args.k)).astype(out_dtype)
     raw_weight = (
-        rng.integers(-16, 17, shape)
+        rng.integers(-8, 8, shape)
+        if args.weight_dtype == "int4"
+        else rng.integers(-16, 17, shape)
         if args.weight_dtype == "int8"
         else rng.uniform(-4, 4, shape)
     )
@@ -88,9 +159,12 @@ def generate(args):
     offset = rng.uniform(-0.5, 0.5, (args.groups, args.n)).astype(out_dtype)
     bias = rng.uniform(-0.125, 0.125, (args.groups, args.n)).astype(bdtype)
     x.tofile(directory / "x.bin")
-    np.ascontiguousarray(weight.transpose(0, 2, 1) if args.trans else weight).tofile(
-        directory / "weight.bin"
+    physical_weight = np.ascontiguousarray(
+        weight.transpose(0, 2, 1) if args.trans else weight
     )
+    (
+        pack_int4(physical_weight) if args.weight_dtype == "int4" else physical_weight
+    ).tofile(directory / "weight.bin")
     scale.tofile(directory / "scale.bin")
     if args.offset:
         offset.tofile(directory / "offset.bin")
@@ -100,7 +174,14 @@ def generate(args):
     # Read the actual H2D bytes back, including physical NT storage; transpose exactly once.
     x = np.fromfile(directory / "x.bin", dtype=out_dtype).reshape(args.m, args.k)
     physical_shape = (args.groups, args.n, args.k) if args.trans else shape
-    weight = np.fromfile(directory / "weight.bin", dtype=wdtype).reshape(physical_shape)
+    if args.weight_dtype == "int4":
+        weight = unpack_int4(
+            np.fromfile(directory / "weight.bin", dtype=np.uint8), physical_shape
+        )
+    else:
+        weight = np.fromfile(directory / "weight.bin", dtype=wdtype).reshape(
+            physical_shape
+        )
     weight = weight.transpose(0, 2, 1) if args.trans else weight
     scale = np.fromfile(directory / "scale.bin", dtype=out_dtype).reshape(
         args.groups, args.n
@@ -135,14 +216,41 @@ def generate(args):
     y.tofile(directory / "golden_y.bin")
 
 
+def generate_tensor_list(args, shapes):
+    # Payload files concatenate independently shaped tensors in group order.
+    directory = Path(args.output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    names = ["x", "weight", "scale", "golden_weight", "golden_y"]
+    if args.offset:
+        names.append("offset")
+    if args.bias_dtype != "none":
+        names.append("bias")
+    payloads = {name: bytearray() for name in names}
+    with tempfile.TemporaryDirectory() as temp:
+        for i, (m, k, n) in enumerate(shapes):
+            child = argparse.Namespace(**vars(args))
+            child.groups, child.m, child.k, child.n = 1, m, k, n
+            child.group_list = str(m)
+            child.seed = args.seed + i
+            child.output_dir = str(Path(temp) / str(i))
+            generate(child)
+            for name in names:
+                payloads[name].extend(
+                    (Path(child.output_dir) / (name + ".bin")).read_bytes()
+                )
+    for name, payload in payloads.items():
+        (directory / (name + ".bin")).write_bytes(payload)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for key in ("groups", "m", "n", "k"):
-        p.add_argument("--" + key, type=int, required=True)
+    p.add_argument("--groups", type=int, required=True)
+    for key in ("m", "n", "k"):
+        p.add_argument("--" + key, required=True)
     p.add_argument("--x-dtype", choices=tuple(OUTPUT_DTYPES), required=True)
     p.add_argument(
         "--weight-dtype",
-        choices=("int8", "float8_e4m3fn", "float8_e5m2", "hifloat8"),
+        choices=("int4", "int8", "float8_e4m3fn", "float8_e5m2", "hifloat8"),
         required=True,
     )
     p.add_argument(

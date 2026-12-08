@@ -10,7 +10,7 @@
 
 /*!
  * \file block_mmad_wqmm_mix_weight_prologue.h
- * \brief AIC-side BlockMmad specialization for multiplication with dequantized 8-bit weights.
+ * \brief AIC-side BlockMmad specialization for multiplication with dequantized INT4/8-bit weights.
  *
  * The AIV prologue dequantizes weight into shared L1 buffers. This block loads x and optional bias,
  * copies inputs from L1 to L0, computes MMAD, and writes y through Fixpipe. Cross-core flags coordinate
@@ -61,8 +61,10 @@ public:
                   "WQMM Blaze requires FP16/BF16 A");
     static_assert(AscendC::Std::is_same_v<CType, half> || AscendC::Std::is_same_v<CType, bfloat16_t>,
                   "WQMM Blaze requires FP16/BF16 C");
-    static_assert(AscendC::Std::is_same_v<BType, int8_t> || AscendC::Std::is_same_v<BType, float8_e4m3_t> ||
-                      AscendC::Std::is_same_v<BType, hifloat8_t> ||
+    static_assert(AscendC::Std::is_same_v<BType, int8_t> ||
+                      (AscendC::Std::is_same_v<KernelSchedule_, KernelWqgmmMixAntiquant> &&
+                       AscendC::Std::is_same_v<BType, int4b_t>) ||
+                      AscendC::Std::is_same_v<BType, float8_e4m3_t> || AscendC::Std::is_same_v<BType, hifloat8_t> ||
                       (AscendC::Std::is_same_v<KernelSchedule_, KernelWqgmmMixAntiquant> &&
                        AscendC::Std::is_same_v<BType, float8_e5m2_t>),
                   "Unsupported weight dtype for the weight antiquant kernel schedule");
@@ -147,6 +149,14 @@ public:
     {
         mL1Size_ = static_cast<uint64_t>(asc::te::get<MNK_M>(actualShape));
         nL1Size_ = static_cast<uint64_t>(asc::te::get<MNK_N>(actualShape));
+        if constexpr (AscendC::Std::is_same_v<KernelSchedule_, KernelWqgmmMixAntiquant>) {
+            const uint64_t k = static_cast<uint64_t>(asc::te::size<1>(tensorA.layout()));
+            if (kSize_ != k) {
+                kSize_ = k;
+                kTileCount_ = CeilDiv(kSize_, kL1Size_);
+                aTilesPerBank_ = CeilDiv(kTileCount_, DOUBLE_BUFFER_COUNT);
+            }
+        }
         if (aFullLoad_) {
             const bool interleaved = CanInterleaveFullA();
             const auto& aSlot0 = aL1Slots_[0U];

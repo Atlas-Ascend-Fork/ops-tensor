@@ -14,18 +14,21 @@
  *        Antiquant selects the quantization mode, weight/output types, physical weight
  *        orientation and optional offset at compile time. Current capabilities:
  *        - Per-channel scale: one parameter per output channel N, shared along K.
- *          Weight types: INT8, FP8 E4M3/E5M2 and HiFloat8; output, scale and enabled
- *          offset use XType_ (half or bfloat16_t). W4 and other modes are not implemented.
+ *          Weight types: packed INT4, INT8, FP8 E4M3/E5M2 and HiFloat8; output, scale and enabled
+ *          offset use XType_ (half or bfloat16_t). Other quantization modes are not implemented.
  *        - Cast weight to XType_, optionally Add offset, then Mul scale. Add and Mul
  *          round independently in XType_; they are not a fused FP32 affine operation.
  *          INT8/HiFloat8 -> BF16 uses a half intermediate; E4M3/E5M2 uses FP32 intermediates.
- *          HasOffset_ controls the Tile calculation; the GMM caller permits offset only for INT8.
+ *          HasOffset_ controls the Tile calculation; the GMM caller permits offset for INT4 and INT8.
  *        - TransB_=false: physical [K,N] input (NN), N-contiguous, padded NZ output.
  *          TransB_=true: physical [N,K] input (NT), K-contiguous, padded ZN output.
  *          Both Tensor views use logical (K,N) coordinates; no extra GM transpose is performed.
- *        - W8 converts two 128-lane registers per outer iteration. OuterSize_ defaults
+ *        - INT4 packs two signed weights per byte, low nibble first. InputInnerSize_
+ *          is measured in bytes for INT4. The Reg adapter unpacks before Cast/Add/Mul.
+ *          INT4 processes full registers for each valid outer row, matching the W8 convention.
+ *        - W8/W4 convert two 128-lane registers per outer iteration. OuterSize_ defaults
  *          to 128: the full VF tile is 128x256 (NN) or 256x128 (NT). InputInnerSize_
- *          is the input row pitch in weight elements, independent of the valid tail.
+ *          is the input row pitch in storage elements (packed bytes for W4), independent of the valid tail.
  *          Output groups have one padding row; their pitch comes from AntiquantTileConfig.
  *        - The caller supplies UB Tensor views covering full-width VF accesses and the
  *          padded output layout. outerSize limits K rows (NN) or N rows (NT); the inner
@@ -44,6 +47,7 @@
 
 namespace Blaze::Gemm::Tile {
 constexpr int32_t ANTIQUANT_DEFAULT_OUTER_SIZE = 128;
+constexpr int32_t INT4_ELEMENTS_PER_BYTE = 2;
 
 template <class WeightType_>
 constexpr bool IS_ANTIQUANT_W8 = AscendC::Std::is_same_v<WeightType_, int8_t> ||
@@ -73,9 +77,27 @@ struct AntiquantTileConfig<TransB_, OuterSize_, QuantMode::PERCHANNEL_MODE, Weig
     static constexpr int32_t SECOND_REG_OFFSET = (OuterSize_ + OUTPUT_PADDING_ROWS) * F16_LANES;
 };
 
+// Packed storage is expressed in bytes; TILE_K/TILE_N remain logical elements.
+template <bool TransB_, int32_t OuterSize_>
+struct AntiquantTileConfig<TransB_, OuterSize_, QuantMode::PERCHANNEL_MODE, int4b_t, void>
+    : AntiquantTileConfig<TransB_, OuterSize_, QuantMode::PERCHANNEL_MODE, int8_t> {
+    using Base = AntiquantTileConfig<TransB_, OuterSize_, QuantMode::PERCHANNEL_MODE, int8_t>;
+    static constexpr int32_t PACKED_INNER_BYTES = Base::INNER_SIZE / INT4_ELEMENTS_PER_BYTE;
+};
+
+template <bool TransB_, QuantMode Mode_, class WeightType_>
+constexpr uint32_t GetAntiquantInputInnerSize()
+{
+    using Config = AntiquantTileConfig<TransB_, ANTIQUANT_DEFAULT_OUTER_SIZE, Mode_, WeightType_>;
+    if constexpr (AscendC::Std::is_same_v<WeightType_, int4b_t>) {
+        return Config::PACKED_INNER_BYTES;
+    } else {
+        return Config::INNER_SIZE;
+    }
+}
+
 template <QuantMode Mode_, class XType_, class WeightType_, bool TransB_, bool HasOffset_,
-          uint32_t InputInnerSize_ = AntiquantTileConfig<TransB_, ANTIQUANT_DEFAULT_OUTER_SIZE, Mode_,
-                                                         WeightType_>::INNER_SIZE,
+          uint32_t InputInnerSize_ = GetAntiquantInputInnerSize<TransB_, Mode_, WeightType_>(),
           int32_t OuterSize_ = ANTIQUANT_DEFAULT_OUTER_SIZE>
 class Antiquant;
 
@@ -110,7 +132,7 @@ protected:
                                                        RegTensor<DtypeIn_>& weightLowBitVreg, RegNS::MaskReg& maskAll)
     {
         if constexpr (AscendC::IsSameType<DtypeIn_, int4x2_t>::value) {
-            static_assert(Blaze::Gemm::always_false_v<DtypeIn_>, "int4 not supported in Blaze CastLowBitToF16");
+            RegNS::Cast<DtypeOut_, DtypeIn_, S8_TO_FP16_TRAIT_ODD>(weightF16Vreg, weightLowBitVreg, maskAll);
         } else if constexpr (AscendC::IsSameType<DtypeIn_, float8_e4m3_t>::value ||
                              AscendC::IsSameType<DtypeIn_, float8_e5m2_t>::value) {
             RegTensor<float> weightF32Vreg0, weightF32Vreg1;
@@ -167,7 +189,9 @@ protected:
         __ubuf__ DtypeOut_* antiQuantScaleBasePhyAddr, __ubuf__ DtypeOut_* antiQuantOffsetBasePhyAddr, uint16_t ubLoopN)
     {
         static constexpr RegNS::LoadDist LD_DIST_SCALE = RegNS::LoadDist::DIST_BRC_B16;
-        static constexpr RegNS::LoadDist LD_DIST_W = RegNS::LoadDist::DIST_UNPACK_B8;
+        static constexpr RegNS::LoadDist LD_DIST_W = AscendC::IsSameType<DtypeIn_, int4x2_t>::value ?
+                                                         RegNS::LoadDist::DIST_UNPACK4_B8 :
+                                                         RegNS::LoadDist::DIST_UNPACK_B8;
         RegTensor<DtypeOut_> antiQuantScaleVreg;
         RegTensor<DtypeOut_> antiQuantOffsetVreg;
 
@@ -176,7 +200,9 @@ protected:
         RegTensor<DtypeOut_> weightF16Vreg0;
         RegTensor<DtypeOut_> weightF16Vreg1;
 
-        RegNS::MaskReg maskCast = RegNS::CreateMask<DtypeIn_, RegNS::MaskPattern::ALL>();
+        RegNS::MaskReg maskCast = RegNS::CreateMask<
+            AscendC::Std::conditional_t<AscendC::IsSameType<DtypeIn_, int4x2_t>::value, uint8_t, DtypeIn_>,
+            RegNS::MaskPattern::ALL>();
         RegNS::MaskReg maskAll = RegNS::CreateMask<DtypeOut_, RegNS::MaskPattern::ALL>();
 
         for (uint16_t ubLoopNIdx = 0; ubLoopNIdx < ubLoopN; ubLoopNIdx++) {
@@ -207,7 +233,9 @@ protected:
         __ubuf__ DtypeOut_* antiQuantScaleBasePhyAddr, __ubuf__ DtypeOut_* antiQuantOffsetBasePhyAddr, uint16_t ubLoopK)
     {
         static constexpr RegNS::LoadDist LD_DIST_SCALE = RegNS::LoadDist::DIST_NORM;
-        static constexpr RegNS::LoadDist LD_DIST_W = RegNS::LoadDist::DIST_UNPACK_B8;
+        static constexpr RegNS::LoadDist LD_DIST_W = AscendC::IsSameType<DtypeIn_, int4x2_t>::value ?
+                                                         RegNS::LoadDist::DIST_UNPACK4_B8 :
+                                                         RegNS::LoadDist::DIST_UNPACK_B8;
         RegTensor<DtypeOut_> antiQuantScaleVreg0;
         RegTensor<DtypeOut_> antiQuantScaleVreg1;
         RegTensor<DtypeOut_> antiQuantOffsetVreg0;
@@ -217,7 +245,9 @@ protected:
         RegTensor<DtypeOut_> weightF16Vreg0;
         RegTensor<DtypeOut_> weightF16Vreg1;
 
-        RegNS::MaskReg maskCast = RegNS::CreateMask<DtypeIn_, RegNS::MaskPattern::ALL>();
+        RegNS::MaskReg maskCast = RegNS::CreateMask<
+            AscendC::Std::conditional_t<AscendC::IsSameType<DtypeIn_, int4x2_t>::value, uint8_t, DtypeIn_>,
+            RegNS::MaskPattern::ALL>();
         RegNS::MaskReg maskAll = RegNS::CreateMask<DtypeOut_, RegNS::MaskPattern::ALL>();
         constexpr uint64_t REG_ELEM = VECTOR_REG_SIZE<DtypeOut_>;
         if constexpr (HasOffset_) {
@@ -259,6 +289,8 @@ protected:
     {
         if constexpr (Mode_ == QuantMode::PERCHANNEL_MODE && IS_ANTIQUANT_W8<WeightType_>) {
             RunW8PerChannel(dst, src, scale, offset, outerSize);
+        } else if constexpr (Mode_ == QuantMode::PERCHANNEL_MODE && AscendC::Std::is_same_v<WeightType_, int4b_t>) {
+            RunW4PerChannel(dst, src, scale, offset, outerSize);
         } else {
             static_assert(Blaze::Gemm::always_false_v<WeightType_>, "Antiquant VF adapter is not implemented");
         }
@@ -289,6 +321,35 @@ private:
                                                   HasOffset_>>(out, out + Config::SECOND_REG_OFFSET, in,
                                                                in + Config::SECOND_INPUT_OFFSET, scale.data().get(),
                                                                offset.data().get(), outerSize);
+        }
+    }
+
+    template <class DstTensor_, class SrcTensor_, class Param_>
+    __aicore__ inline void RunW4PerChannel(const DstTensor_& dst, const SrcTensor_& src, const Param_& scale,
+                                           const Param_& offset, uint16_t outerSize) const
+    {
+        using SrcType = asc::te::get_attribute_element_type<typename SrcTensor_::element_type*>;
+        static_assert(AscendC::Std::is_same_v<SrcType, uint8_t>, "Packed INT4 input requires uint8_t storage");
+        static_assert(InputInnerSize_ >= Config::PACKED_INNER_BYTES,
+                      "Packed INT4 input row stride in bytes must cover the conversion width");
+        static_assert(OuterSize_ > 0, "Antiquant outer size must be positive");
+        static_assert(VECTOR_REG_SIZE<XType_> == Config::F16_LANES,
+                      "VF lane count must match the configured half-width conversion segment");
+        constexpr uint64_t OUTPUT_GROUP_STRIDE_BLOCKS = Config::OUTPUT_GROUP_PITCH / BLOCK_CUBE;
+        auto out = dst.data().get();
+        auto in = reinterpret_cast<__ubuf__ int4x2_t*>(src.data().get());
+        // Each input register consumes 128 logical weights stored in 64 packed bytes.
+        constexpr uint32_t SECOND_INPUT_OFFSET = Config::SECOND_INPUT_OFFSET / INT4_ELEMENTS_PER_BYTE;
+        if constexpr (TransB_) {
+            asc_vf_call<
+                AntiquantPerChannelNdNkVf<InputInnerSize_, XType_, int4x2_t, OUTPUT_GROUP_STRIDE_BLOCKS, HasOffset_>>(
+                out, out + Config::SECOND_REG_OFFSET, in, in + SECOND_INPUT_OFFSET, scale.data().get(),
+                offset.data().get(), outerSize);
+        } else {
+            asc_vf_call<
+                AntiquantPerChannelNdKnVf<InputInnerSize_, XType_, int4x2_t, OUTPUT_GROUP_STRIDE_BLOCKS, HasOffset_>>(
+                out, out + Config::SECOND_REG_OFFSET, in, in + SECOND_INPUT_OFFSET, scale.data().get(),
+                offset.data().get(), outerSize);
         }
     }
 };

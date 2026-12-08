@@ -14,6 +14,7 @@ import argparse
 from pathlib import Path
 import numpy as np
 import ml_dtypes
+from gen_grouped_weight_antiquant import parse_dimensions
 
 
 OUTPUT_DTYPES = {
@@ -57,12 +58,17 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("golden")
     p.add_argument("actual")
-    p.add_argument("--m", type=int, required=True)
-    p.add_argument("--n", type=int, required=True)
+    p.add_argument("--m", required=True)
+    p.add_argument("--n", required=True)
+    p.add_argument("--k", default="1")
+    p.add_argument("--groups", type=int)
     p.add_argument("--dtype", choices=tuple(OUTPUT_DTYPES), required=True)
     p.add_argument("--atol", type=float, required=True)
     p.add_argument("--rtol", type=float, required=True)
     args = p.parse_args()
+    shapes, (args.m, args.n, _) = parse_dimensions(args.m, args.n, args.k, args.groups)
+    if shapes is not None:
+        args.m, args.n = 1, sum(m * n for m, _, n in shapes)
     verify(args.golden, args.actual, args.m, args.n, args.dtype, args.atol, args.rtol)
 
 

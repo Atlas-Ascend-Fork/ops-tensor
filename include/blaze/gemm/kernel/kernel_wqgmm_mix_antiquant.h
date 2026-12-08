@@ -68,22 +68,32 @@ struct GroupedWeightAntiquantConfig {
 
 #if defined(__NPU_ARCH__)
 template <class BlockMmad_>
-struct GroupedWeightAntiquantConfig<BlockMmad_, QuantMode::PERCHANNEL_MODE,
-                                    AscendC::Std::enable_if_t<Tile::IS_ANTIQUANT_W8<typename BlockMmad_::BType>>> {
+struct GroupedWeightAntiquantConfig<
+    BlockMmad_, QuantMode::PERCHANNEL_MODE,
+    AscendC::Std::enable_if_t<Tile::IS_ANTIQUANT_W8<typename BlockMmad_::BType> ||
+                              AscendC::Std::is_same_v<typename BlockMmad_::BType, int4b_t>>> {
     using AType = typename BlockMmad_::AType;
     using BType = typename BlockMmad_::BType;
+    static constexpr bool PACKED_INT4 = AscendC::Std::is_same_v<BType, int4b_t>;
+    // Tensor views address packed INT4 weights in bytes.
     using Policy = typename BlockMmad_::DispatchPolicy;
     using ParameterViews = GroupedAntiquantParameterViews<QuantMode::PERCHANNEL_MODE>;
-    static_assert(!Policy::HAS_ANTIQUANT_OFFSET || AscendC::Std::is_same_v<BType, int8_t>, "FP8 offset is unsupported");
+    static_assert(!Policy::HAS_ANTIQUANT_OFFSET || PACKED_INT4 || AscendC::Std::is_same_v<BType, int8_t>,
+                  "FP8 offset is unsupported");
     static constexpr bool TRANS_B = !IsTrans<typename BlockMmad_::LayoutB>::value;
+    static constexpr int64_t WEIGHT_ELEMENTS_PER_BYTE = PACKED_INT4 ? Tile::INT4_ELEMENTS_PER_BYTE : 1;
+    static constexpr int64_t K_DIVISOR = TRANS_B ? WEIGHT_ELEMENTS_PER_BYTE : 1;
+    static constexpr int64_t N_DIVISOR = TRANS_B ? 1 : WEIGHT_ELEMENTS_PER_BYTE;
     static constexpr int64_t INPUT_K = 256;
     static constexpr int64_t INPUT_N = 256;
     static constexpr int32_t VF_OUTER_SIZE = Tile::ANTIQUANT_DEFAULT_OUTER_SIZE;
     using VfConfig = Tile::AntiquantTileConfig<TRANS_B, VF_OUTER_SIZE, Policy::ANTIQUANT_TYPE, BType>;
     static constexpr int64_t VF_K = VfConfig::TILE_K;
     static constexpr int64_t VF_N = VfConfig::TILE_N;
-    static constexpr uint32_t INPUT_INNER_SIZE = TRANS_B ? INPUT_K : INPUT_N;
-    static constexpr uint64_t INPUT_BYTES = INPUT_K * INPUT_N * sizeof(BType);
+    static constexpr uint32_t INPUT_INNER_SIZE = (TRANS_B ? INPUT_K : INPUT_N) / WEIGHT_ELEMENTS_PER_BYTE;
+    static constexpr uint64_t INPUT_BYTES = INPUT_K * INPUT_N *
+                                            sizeof(AscendC::Std::conditional_t<PACKED_INT4, uint8_t, BType>) /
+                                            WEIGHT_ELEMENTS_PER_BYTE;
     static constexpr uint64_t SCALE_BYTES = ParameterViews::PARAM_ROWS * INPUT_N * sizeof(AType);
     static constexpr uint64_t OFFSET_BYTES = SCALE_BYTES;
     static constexpr uint64_t INPUT_SLOT_BYTES = INPUT_BYTES + SCALE_BYTES + OFFSET_BYTES;
@@ -93,7 +103,8 @@ struct GroupedWeightAntiquantConfig<BlockMmad_, QuantMode::PERCHANNEL_MODE,
     static constexpr uint64_t BUFFER_ALIGNMENT_BYTES = 32UL;
     static_assert(INPUT_K % VF_K == 0 && INPUT_N % VF_N == 0, "Full VF input views must fit each UB input slot");
     static_assert(VF_K % BLOCK_CUBE == 0 && VF_N % BLOCK_CUBE == 0, "BL1 fragment starts must preserve C0 alignment");
-    static_assert(INPUT_INNER_SIZE >= VfConfig::INNER_SIZE, "VF reads require the full contiguous input width");
+    static_assert(INPUT_INNER_SIZE * WEIGHT_ELEMENTS_PER_BYTE >= VfConfig::INNER_SIZE,
+                  "VF reads require the full contiguous input width");
     static_assert(INPUT_BYTES % BUFFER_ALIGNMENT_BYTES == 0 && SCALE_BYTES % BUFFER_ALIGNMENT_BYTES == 0 &&
                       OFFSET_BYTES % BUFFER_ALIGNMENT_BYTES == 0 && OUTPUT_SLOT_BYTES % BUFFER_ALIGNMENT_BYTES == 0,
                   "UB weight, parameters and output slots must be 32-byte aligned");
@@ -102,12 +113,12 @@ struct GroupedWeightAntiquantConfig<BlockMmad_, QuantMode::PERCHANNEL_MODE,
 
     __aicore__ static inline auto MakeWeightLayout(int64_t groups, int64_t k, int64_t n)
     {
-        return asc::te::make_frame_layout<InputPattern>(groups, k, n);
+        return asc::te::make_frame_layout<InputPattern>(groups, k / K_DIVISOR, n / N_DIVISOR);
     }
 
     __aicore__ static inline auto MakeInputLayout()
     {
-        return asc::te::make_frame_layout<InputPattern>(INPUT_K, INPUT_N);
+        return asc::te::make_frame_layout<InputPattern>(INPUT_K / K_DIVISOR, INPUT_N / N_DIVISOR);
     }
 
     __aicore__ static inline auto MakeOutputLayout()
@@ -185,8 +196,11 @@ private:
 
     __aicore__ inline auto MakeInput(uint32_t bank) const
     {
-        return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, BType>(inputSlots_[bank].Addr()),
-                                    Config::MakeInputLayout());
+        return asc::te::make_tensor(
+            asc::te::make_mem_ptr<asc::te::location::ub,
+                                  AscendC::Std::conditional_t<Config::PACKED_INT4, uint8_t, BType>>(
+                inputSlots_[bank].Addr()),
+            Config::MakeInputLayout());
     }
 
     __aicore__ inline auto MakeScale(uint32_t bank) const
@@ -216,8 +230,9 @@ private:
         auto input = MakeInput(bank);
         auto lock = inputSlots_[bank].LockMte2();
         const auto copy = asc::te::make_copy(asc::te::copy_gm_to_ub{});
-        asc::te::copy(copy, input.slice(asc::te::make_coord(0L, 0L), asc::te::make_shape(k, n)),
-                      weight.slice(asc::te::make_coord(kStart, 0L), asc::te::make_shape(k, n)));
+        const auto shape = asc::te::make_shape(k / Config::K_DIVISOR, n / Config::N_DIVISOR);
+        asc::te::copy(copy, input.slice(asc::te::make_coord(0L, 0L), shape),
+                      weight.slice(asc::te::make_coord(kStart / Config::K_DIVISOR, 0L), shape));
         if constexpr (Policy::ANTIQUANT_TYPE == QuantMode::PERCHANNEL_MODE) {
             // Refill both slots at the start of every output task; subsequent K segments reuse them.
             if (taskSegment >= UB_BUFFER_COUNT) {
@@ -248,7 +263,8 @@ private:
                 const int64_t tileK = Min(VF_K, k - ki);
                 const int64_t tileN = Min(VF_N, n - ni);
                 // Describe the full register-width access, not only the valid tail.
-                auto src = input.slice(asc::te::make_coord(ki, ni), asc::te::make_shape(VF_K, VF_N));
+                auto src = input.slice(asc::te::make_coord(ki / Config::K_DIVISOR, ni / Config::N_DIVISOR),
+                                       asc::te::make_shape(VF_K / Config::K_DIVISOR, VF_N / Config::N_DIVISOR));
                 auto scaleTile = ParameterViews::SelectTile(scale, ki, ni, VF_K, VF_N);
                 auto offsetTile = ParameterViews::SelectTile(offset, ki, ni, VF_K, VF_N);
                 auto dst = l1.slice(asc::te::make_coord(ki, ni), asc::te::make_shape(tileK, tileN));
@@ -310,8 +326,10 @@ public:
     // L0 K is positive and at most 64; KaL1 == KbL1 == 4 * L0 K <= 256, baseN <= 256.
     // Base tiles follow the documented 16-element alignment and bias-dependent M limits.
     // Required TensorList descriptors and their data, plus groupList, cover the declared shapes.
-    // Enabled bias/offset have valid storage; group counts are nonnegative and sum to M.
-    // Launch MIX_AIC_1_1 on the target platform with at least 259 KiB of available UB.
+    // Enabled bias/offset have valid storage; single-tensor group counts are nonnegative and sum to M.
+    // Multi-tensor x/y descriptors have rank 2, each group has positive K, and groupList is unused.
+    // Nonpositive group dimensions are skipped before weight/Cube work; their output is untouched.
+    // Launch MIX_AIC_1_1 with enough UB for the selected AntiquantConfig buffers.
     struct Params {
         ProblemShape problemShape;
         typename BlockMmad::Params mmParams;
@@ -325,30 +343,45 @@ public:
         GM_ADDR y{nullptr};
         uint32_t groupNum{0};
         uint32_t groupListType{GROUP_LIST_CUMSUM};
+        bool singleTensor{true};
     };
 
     __aicore__ inline void operator()(const Params& params)
     {
-        const int64_t m = asc::te::get<MNK_M>(params.problemShape);
-        const int64_t n = asc::te::get<MNK_N>(params.problemShape);
-        const int64_t k = asc::te::get<MNK_K>(params.problemShape);
-        if (m <= 0 || n <= 0 || k <= 0 || params.groupNum == 0) {
+        const int64_t m = params.singleTensor ? asc::te::get<MNK_M>(params.problemShape) : 0;
+        const int64_t n = params.singleTensor ? asc::te::get<MNK_N>(params.problemShape) : 0;
+        const int64_t k = params.singleTensor ? asc::te::get<MNK_K>(params.problemShape) : 0;
+        if (params.groupNum == 0 || (params.singleTensor && (m <= 0 || n <= 0 || k <= 0))) {
             return;
         }
+        if (!params.singleTensor) {
+            if (params.x == nullptr || params.y == nullptr) {
+                return;
+            }
+        }
         const int64_t groups = params.groupNum;
-        // List/GM_ADDR parsing ends here. Batch and block selection below use Tensor views only.
-        auto x = MakeListTensor<AType>(params.x, asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(m, k));
-        auto weight = MakeListTensor<BType>(params.weight, AntiquantConfig::MakeWeightLayout(groups, k, n));
+        // Single-tensor views are reused across experts; multi-tensor views are filled per group below.
+        auto x = MakeListTensor<AType>(params.singleTensor ? params.x : nullptr,
+                                       asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(m, k));
+        auto weight = MakeListTensor<AscendC::Std::conditional_t<AntiquantConfig::PACKED_INT4, uint8_t, BType>>(
+            params.singleTensor ? params.weight : nullptr, AntiquantConfig::MakeWeightLayout(groups, k, n));
         auto paramLayout = ParameterViews::MakeGmLayout(groups, k, n);
-        auto scale = MakeListTensor<AType>(params.scale, paramLayout);
-        auto offset = MakeListTensor<AType>(DispatchPolicy::HAS_ANTIQUANT_OFFSET ? params.offset : params.scale,
-                                            paramLayout);
-        auto bias = MakeListTensor<BiasType>(params.bias,
+        auto scale = MakeListTensor<AType>(params.singleTensor ? params.scale : nullptr, paramLayout);
+        auto offset = MakeListTensor<AType>(
+            params.singleTensor ? (DispatchPolicy::HAS_ANTIQUANT_OFFSET ? params.offset : params.scale) : nullptr,
+            paramLayout);
+        auto bias = MakeListTensor<BiasType>(params.singleTensor ? params.bias : nullptr,
                                              asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(groups, n));
-        auto y = MakeListTensor<AType>(params.y, asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(m, n));
+        auto y = MakeListTensor<AType>(params.singleTensor ? params.y : nullptr,
+                                       asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(m, n));
         auto groupList = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::gm>(reinterpret_cast<__gm__ int64_t*>(params.groupList)),
             asc::te::make_layout(asc::te::make_shape(groups)));
+        TensorListProblemShapes problemShapes;
+        if (!params.singleTensor) {
+            problemShapes.x.Init(reinterpret_cast<__gm__ void*>(params.x));
+            problemShapes.y.Init(reinterpret_cast<__gm__ void*>(params.y));
+        }
 
         BlockMmad mm;
         mm.Init(params.mmParams);
@@ -358,16 +391,43 @@ public:
         scheduler.SetTailAlign(1, BLOCK_CUBE);
         int64_t groupStart = 0;
         for (int64_t group = 0; group < groups; ++group) {
-            const int64_t value = groupList[group];
-            const int64_t groupM = params.groupListType == GROUP_LIST_CUMSUM ? value - groupStart : value;
-            if (groupM == 0) {
+            ProblemShape problem;
+            if (params.singleTensor) {
+                const int64_t value = groupList[group];
+                const int64_t groupM = params.groupListType == GROUP_LIST_CUMSUM ? value - groupStart : value;
+                problem = ProblemShape{groupM, n, k, 1};
+            } else {
+                problem = problemShapes.Get(group);
+            }
+            const int64_t groupM = asc::te::get<MNK_M>(problem);
+            const int64_t groupK = asc::te::get<MNK_K>(problem);
+            const int64_t groupN = asc::te::get<MNK_N>(problem);
+            if (groupM <= 0 || groupN <= 0 || groupK <= 0) {
                 continue;
             }
-            scheduler.UpdateNextProblem(ProblemShape{groupM, n, k, 1});
+            const int64_t expertIndex = params.singleTensor ? group : 0;
+            const int64_t rowStart = params.singleTensor ? groupStart : 0;
+            if (!params.singleTensor) {
+                x = MakeListTensor<AType>(
+                    params.x, asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(groupM, groupK), group);
+                weight = MakeListTensor<AscendC::Std::conditional_t<AntiquantConfig::PACKED_INT4, uint8_t, BType>>(
+                    params.weight, AntiquantConfig::MakeWeightLayout(1L, groupK, groupN), group);
+                paramLayout = ParameterViews::MakeGmLayout(1L, groupK, groupN);
+                scale = MakeListTensor<AType>(params.scale, paramLayout, group);
+                offset = MakeListTensor<AType>(DispatchPolicy::HAS_ANTIQUANT_OFFSET ? params.offset : params.scale,
+                                               paramLayout, group);
+                bias = MakeListTensor<BiasType>(
+                    params.bias, asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1L, groupN), group);
+                y = MakeListTensor<AType>(
+                    params.y, asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(groupM, groupN), group);
+            }
+            auto groupWeight = asc::te::squeeze<0>(
+                weight.slice(asc::te::make_coord(expertIndex, asc::te::make_coord(0L, 0L)),
+                             asc::te::make_shape(1L, asc::te::make_shape(groupK / AntiquantConfig::K_DIVISOR,
+                                                                         groupN / AntiquantConfig::N_DIVISOR))));
+            scheduler.UpdateNextProblem(problem);
             scheduler.UpdateTailTile(1, 1);
             scheduler.UpdateTailTile();
-            auto groupWeight = asc::te::squeeze<0>(weight.slice(asc::te::make_coord(group, asc::te::make_coord(0L, 0L)),
-                                                                asc::te::make_shape(1L, asc::te::make_shape(k, n))));
             typename BlockScheduler::BlockInfo block;
             while (scheduler.GetNextBlock(block)) {
                 const int64_t bm = asc::te::get<MNK_M>(block.blockShape);
@@ -375,19 +435,21 @@ public:
                 if (bm == 0 || bn == 0) {
                     continue;
                 }
-                const int64_t mi = groupStart + asc::te::get<MNK_M>(block.blockCoord);
+                const int64_t mi = rowStart + asc::te::get<MNK_M>(block.blockCoord);
                 const int64_t ni = asc::te::get<MNK_N>(block.blockCoord);
                 if ASCEND_IS_AIV {
-                    auto wTile = groupWeight.slice(asc::te::make_coord(0L, ni), asc::te::make_shape(k, bn));
-                    auto sTile = ParameterViews::SelectTask(scale, group, ni, k, bn);
-                    auto oTile = ParameterViews::SelectTask(offset, group, ni, k, bn);
-                    prologue(mm, wTile, sTile, oTile, k, bn,
+                    auto wTile = groupWeight.slice(
+                        asc::te::make_coord(0L, ni / AntiquantConfig::N_DIVISOR),
+                        asc::te::make_shape(groupK / AntiquantConfig::K_DIVISOR, bn / AntiquantConfig::N_DIVISOR));
+                    auto sTile = ParameterViews::SelectTask(scale, expertIndex, ni, groupK, bn);
+                    auto oTile = ParameterViews::SelectTask(offset, expertIndex, ni, groupK, bn);
+                    prologue(mm, wTile, sTile, oTile, groupK, bn,
                              asc::te::get<BlockMmad::L1_KB_INDEX>(params.mmParams.l1TileShape));
                 } else {
-                    auto aTile = x.slice(asc::te::make_coord(mi, 0L), asc::te::make_shape(bm, k));
+                    auto aTile = x.slice(asc::te::make_coord(mi, 0L), asc::te::make_shape(bm, groupK));
                     auto cTile = y.slice(asc::te::make_coord(mi, ni), asc::te::make_shape(bm, bn));
                     if (params.mmParams.hasBias) {
-                        auto bTile = bias.slice(asc::te::make_coord(group, ni), asc::te::make_shape(1L, bn));
+                        auto bTile = bias.slice(asc::te::make_coord(expertIndex, ni), asc::te::make_shape(1L, bn));
                         mm(aTile, bTile, cTile, block.blockShape);
                     } else {
                         // The absent-bias Tensor is only a placeholder: never offset or read it.
@@ -395,7 +457,9 @@ public:
                     }
                 }
             }
-            groupStart += groupM;
+            if (params.singleTensor) {
+                groupStart += groupM;
+            }
         }
         if ASCEND_IS_AIV {
             prologue.Drain();
@@ -403,13 +467,39 @@ public:
     }
 
 private:
+    static constexpr uint32_t MATRIX_RANK = 2;
+    static constexpr uint32_t SHAPE_BUF_SIZE = 8;
+
+    struct TensorListProblemShapes {
+        AscendC::ListTensorDesc x;
+        AscendC::ListTensorDesc y;
+        __aicore__ inline ProblemShape Get(uint32_t group)
+        {
+            // Use the same shape buffer size as kernel_grouped_matmul.h.
+            uint64_t shape[SHAPE_BUF_SIZE];
+            AscendC::TensorDesc<int32_t> desc;
+            desc.SetShapeAddr(shape);
+            x.GetDesc(desc, group);
+            if (desc.GetDim() != MATRIX_RANK) {
+                return ProblemShape{0, 0, 0, 1};
+            }
+            const int64_t m = desc.GetShape(0);
+            const int64_t k = desc.GetShape(1);
+            y.GetDesc(desc, group);
+            if (desc.GetDim() != MATRIX_RANK || m != static_cast<int64_t>(desc.GetShape(0))) {
+                return ProblemShape{0, 0, 0, 1};
+            }
+            return ProblemShape{m, static_cast<int64_t>(desc.GetShape(1)), k, 1};
+        }
+    };
+
     template <class T_, class Layout_>
-    __aicore__ inline auto MakeListTensor(GM_ADDR list, const Layout_& layout) const
+    __aicore__ inline auto MakeListTensor(GM_ADDR list, const Layout_& layout, uint32_t index = 0) const
     {
         __gm__ T_* ptr = nullptr;
         if (list != nullptr) {
             AscendC::ListTensorDesc desc(reinterpret_cast<__gm__ void*>(list));
-            ptr = desc.GetDataPtr<T_>(0);
+            ptr = desc.GetDataPtr<T_>(index);
         }
         return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(ptr), layout);
     }

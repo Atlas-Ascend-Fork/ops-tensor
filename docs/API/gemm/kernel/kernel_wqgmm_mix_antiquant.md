@@ -8,6 +8,9 @@
 
 在 Ascend 960 上，每个矩阵计算核 AIC 配对一个向量计算核 AIV。AIV 将权重反量化为 FP16 或 BF16，AIC 执行矩阵乘加（MMAD）并写出结果。
 
+本文中，“单单单”指 `singleTensor=true`，x、weight、y 各由一个 Tensor 承载；
+“多多多”指 `singleTensor=false`，x、weight、y 各使用包含 E 个条目的 TensorList，每个条目对应一组。
+
 ### 维度与计算公式
 
 | 符号 | 含义 |
@@ -15,8 +18,8 @@
 | `E` | 专家数，即分组数 |
 | `M` | 输入的总行数，也是输出的总行数 |
 | `M_e` | 第 e 个专家处理的行数，所有 `M_e` 之和为 M |
-| `K` | 输入通道数，也是矩阵乘的累加维度；所有专家相同 |
-| `N` | 输出通道数；所有专家相同 |
+| `K` | 输入通道数，也是矩阵乘的累加维度。单单单各专家相同，多多多使用各组的 K_e |
+| `N` | 输出通道数。单单单各专家相同，多多多使用各组的 N_e |
 
 令 `A` 为 x 的数据类型，`Round_A` 表示舍入到该类型。对第 e 个专家：
 
@@ -32,14 +35,17 @@ y_e     = Cast_A(Matmul_FP32(x_e, w2) + bias[e,:])
 
 ## 输入与输出
 
-输入和输出均使用 ND 格式，即按下表维度顺序连续存储的普通数组。x、weight、y 各由一个 Tensor 承载，weight 的专家维包含在这个 Tensor 内。
+输入和输出均使用 ND 格式，即按下表维度顺序连续存储的普通数组。`singleTensor=true` 时，x、weight、y 各由一个 Tensor 承载，weight 的专家维包含在这个 Tensor 内。
+`singleTensor=false` 时，各 TensorList 包含 E 个条目，每组 x/y 为二维 `[M_e,K_e]`、`[M_e,N_e]`，
+weight 为 `[K_e,N_e]` 或 `[N_e,K_e]`，scale/offset/bias 为 `[N_e]`。各组 M/K/N 可以不同。
+两种模式共用任务调度、反量化和矩阵乘流程。多多多从 x/y 描述符读取各组逻辑尺寸。
 
 | 参数 | 类型 | 连续存储形状 | 含义 |
 | --- | --- | --- | --- |
 | x | FP16 / BF16 | `[M,K]` | 各专家的输入行连续拼接 |
-| weight | INT8 / FP8 E4M3FN / FP8 E5M2 / HiFloat8 | `[E,K,N]` 或 `[E,N,K]` | 每个专家一份权重，方向见下表 |
+| weight | INT4 / INT8 / FP8 E4M3FN / FP8 E5M2 / HiFloat8 | `[E,K,N]` 或 `[E,N,K]` | 每个专家一份权重，方向见下表 |
 | scale | 与 x 相同 | `[E,N]` | 每专家、每输出通道一个缩放系数 |
-| offset | 与 x 相同 | `[E,N]` | 可选，仅 INT8 权重使用，先加偏移再乘 scale |
+| offset | 与 x 相同 | `[E,N]` | 可选，INT4/INT8 权重使用，先加偏移再乘 scale |
 | bias | FP16 x 配 FP16；BF16 x 配 BF16 或 FP32 | `[E,N]` | 可选，沿该专家的输入行广播 |
 | groupList | INT64 | `[E]` | 描述各专家的输入行数 |
 | y | 与 x 相同 | `[M,N]` | 按输入行顺序拼接的输出 |
@@ -65,6 +71,11 @@ BlockMmad 的 `LayoutB` 以 `(N,K)` 坐标描述权重，与上述数学坐标�
 
 layout 决定对已有存储的访问方式，Kernel 不另做一次 GM 权重转置。
 
+INT4 每字节打包两个有符号权重，第一个元素占低 4 位，第二个占高 4 位。
+例如 `0xE3` 解包得到 `[3,-2]`。NN 沿 N 打包，物理字节形状为 `[E,K,N/2]`，N 必须为偶数。
+NT 沿 K 打包，物理字节形状为 `[E,N,K/2]`，K 必须为偶数。描述符中的形状使用逻辑元素数。
+多多多的每个条目按同一约定独立打包。
+
 ### groupList 的两种表示
 
 `groupListType=1` 使用每组行数（count）；`groupListType=0` 使用累计行数（cumsum）。例如三个专家分别处理 2、0、3 行：
@@ -73,6 +84,9 @@ layout 决定对已有存储的访问方式，Kernel 不另做一次 GM 权重�
 | --- | --- | --- |
 | 1：count | `[2,0,3]` | 专家 0 处理行 0–1；专家 1 为空；专家 2 处理行 2–4 |
 | 0：cumsum | `[2,2,5]` | 与上一行相同 |
+
+上述 groupList 约定用于 `singleTensor=true`。
+多多多使用各条目描述符中的 M，`groupList` 可以为 nullptr，`groupListType` 不参与分段计算。
 
 count 的和、cumsum 的最后一项均等于 M。cumsum 非递减，count 非负。空专家不产生计算任务，后续专家仍使用自己的 weight、scale 和 bias。
 
@@ -98,15 +112,21 @@ Kernel 是 `GemmUniversal` 在 `KernelWqgmmMixAntiquant` 调度类型下的特�
 | problemShape | `ProblemShape` | `(M,N,K,1)`，第四项固定为 1；专家数由 groupNum 单独传入 |
 | mmParams | `BlockMmad::Params` | 完整 K、bias 开关，以及 L1/L0 的分块尺寸，详见 BlockMmad 文档 |
 | schedulerParams | `BlockScheduler::Params` | `{baseM,baseN}`，与 mmParams 的 M/N 基本块一致 |
-| x、weight、scale、y | `GM_ADDR` | 各自的单元素 TensorList 描述符地址；描述符中的元素指向上表的完整 Tensor |
-| offset、bias | `GM_ADDR` | 各自的单元素 TensorList 描述符地址；未启用时填 nullptr |
-| groupList | `GM_ADDR` | INT64 数组的直接地址 |
+| x、weight、scale、y | `GM_ADDR` | 单单单为单元素 TensorList 描述符，多多多为 E 条目描述符。条目指向对应的数据区 |
+| offset、bias | `GM_ADDR` | 启用时列表结构与当前模式一致，未启用时填 nullptr |
+| groupList | `GM_ADDR` | 单单单使用 INT64 数组的直接地址，多多多可填 nullptr |
 | groupNum | `uint32_t` | 专家数 E |
-| groupListType | `uint32_t` | 0 为累计行数，1 为每组行数 |
+| groupListType | `uint32_t` | 单单单使用，0 为累计行数，1 为每组行数 |
+| singleTensor | `bool` | 默认 true，使用单单单布局。false 使用 E 条目 TensorList，多多多共用同一执行流程 |
 
-TensorList 的长度为 1，和专家数 E 是两个不同概念。例如 weight 的一个列表元素指向完整 `[E,K,N]` 或 `[E,N,K]` 数组。Kernel 解析描述符后立即构造 Tensor，专家和矩阵子块通过 `slice` 切片选取，随后用 `squeeze` 移除长度为 1 的专家维。
+单单单模式下 TensorList 的长度为 1，和专家数 E 是两个不同概念。例如 weight 的一个列表元素指向完整 `[E,K,N]` 或 `[E,N,K]` 数组。Kernel 解析描述符后立即构造 Tensor，专家和矩阵子块通过 `slice` 切片选取，随后用 `squeeze` 移除长度为 1 的专家维。
 
 ### 调用契约
+
+多多多要求所有必需列表及启用的可选列表至少包含 E 个条目，x/y 描述符的公共 rank 均为 2。
+Kernel 在 `GetDesc` 读取形状之前检查 x/y 描述符非空且 rank 为 2；列表实际覆盖 E 个条目由调用方保证。
+各组 M 应非负，N、K 应为正数。M=0 的空组不发出任务；N<=0 或 K<=0 仅作为防御路径跳过，不属于受支持的输入配置，输出保持原值。
+多多多的 `mmParams` 和调度基本块按各组最大尺寸配置，每组执行前更新当前 K 的分块参数。
 
 调用方在启动 Kernel 前完成参数构造与合法性检查。非空计算的 `M、N、K、E` 均为正，`problemShape` 为 `(M,N,K,1)`。分块参数描述最大基本块，尾块的有效尺寸由调度器和 K 循环取得。
 
@@ -116,10 +136,10 @@ TensorList 的长度为 1，和专家数 E 是两个不同概念。例如 weight
 | L0 基本块 | `l0TileShape=(baseM,baseN,kL0)`；无 bias 时 baseM=256，有 bias 时 baseM=240；`baseN=min(256,Align16(N))`，`kL0=min(64,Align16(K))`。Align16 表示向上补齐为 16 的倍数。 |
 | L1 分段 | `l1TileShape=(baseM,baseN,kL1,kL1)`，其中 `kL1=4*kL0`，Ka 与 Kb 相等。kL0、kL1 均非零，kL1 最大 256；该配置使用共享 BlockMmad 的分段加载路径。 |
 | 调度参数 | `schedulerParams=(baseM,baseN)`，与 L1/L0 基本块的 M/N 一致；调度所得每个块均位于对应专家的有效输出域内。 |
-| 必需地址 | x、weight、scale、y 为有效的单元素 TensorList 描述符地址，描述符中的元素地址有效；groupList 为至少 E 个 INT64 的直接设备地址。各数据区覆盖“输入与输出”表所列 shape/dtype，地址满足对应类型和搬运接口的对齐要求。 |
+| 必需地址 | 单单单的 x、weight、scale、y 为有效的单元素 TensorList 描述符地址，描述符中的元素地址有效；groupList 为至少 E 个 INT64 的直接设备地址。各数据区覆盖“输入与输出”表所列 shape/dtype，地址满足对应类型和搬运接口的对齐要求。 |
 | 可选参数 | `mmParams.hasBias=true` 时 bias 的描述符及数据有效；`Policy::HAS_ANTIQUANT_OFFSET=true` 时 offset 的描述符及数据有效。未启用时相应地址可为 nullptr。 |
 | 分组内容 | `groupListType` 只能为 0 或 1；count 非负且总和为 M，cumsum 非负、非递减且最后一项为 M。空专家占用一个列表位置，对应 weight/scale/bias 的专家索引保持不变。 |
-| 启动与资源 | 使用 `KERNEL_TYPE_MIX_AIC_1_1`、`AIV_NUM=1`，在入口初始化 SoC 状态；启动核数不超过平台可用 AIC 数。当前目标为 `NPU_ARCH=9201`，每 AIV 可用 UB 为 376 KiB，前处理固定分区占 259 KiB。L1 为 512 KiB，L0A/L0B 各 64 KiB，L0C 为 256 KiB；同一次调用中的其他组件不得覆盖已分配区域。 |
+| 启动与资源 | 使用 `KERNEL_TYPE_MIX_AIC_1_1`、`AIV_NUM=1`，在入口初始化 SoC 状态；启动核数不超过平台可用 AIC 数。当前目标为 `NPU_ARCH=9201`，每 AIV 可用 UB 为 376 KiB，W8 前处理分区占 265216 字节，W4 占 199680 字节。L1 为 512 KiB，L0A/L0B 各 64 KiB，L0C 为 256 KiB；同一次调用中的其他组件不得覆盖已分配区域。 |
 | 存储生命周期 | 输入、TensorList 描述符、groupList 和输出存储保持有效，直至承载本次 Kernel 的 stream 执行完成。 |
 
 K 一致性保证两侧产生相同数量、相同有效 K 范围的 BL1 段，使 READY/FREE 通知一一对应。正的 kL0/kL1 保证 BlockMmad 的分块除法及循环步长有效；baseN、kL1 的上限使一个 L1 权重段能够放入 256×256 的 UB 输入槽。Kernel 直接使用这些参数，不为非法 Params 或 device groupList 内容生成运行时诊断。
@@ -193,19 +213,28 @@ GM 为片外存储；UB 为 Vector 使用的片上缓冲区；AL1、BL1 分别�
 
 `MatmulWithWeightAntiquant` 的第四、第五、第六个参数分别为量化模式、offset 开关和 Kernel 调度类型。GMM 显式选择 `PERCHANNEL_MODE`、`KernelWqgmmMixAntiquant`，并设置 `AIV_NUM=1`。Kernel、前处理和 BlockMmad 检查单 AIV 约束，设备入口使用 `KERNEL_TYPE_MIX_AIC_1_1`。
 
-`GroupedWeightAntiquantConfig` 根据量化模式和 weight 类型选择前处理配置，集中描述 GM/UB weight 布局、输入容量、转换块尺寸、输出布局和参数空间。当前特化处理 INT8、FP8 E4M3/E5M2、HiFloat8 的逐通道反量化，并将输入连续维跨度与外层尺寸显式传给 `Antiquant` Tile。配置复用 Tile 层的 `IS_ANTIQUANT_W8` 类型判断，计算各区域大小，并检查 32 B 对齐和转换子块的 C0 对齐。UT 根据输出区起点、槽数和输出槽大小计算 UB 总占用，核对 265,216 B（259 KiB）的预算。
+`GroupedWeightAntiquantConfig` 根据量化模式和 weight 类型选择前处理配置，集中描述 GM/UB weight 布局、输入容量、转换块尺寸、输出布局和参数空间。当前特化处理 INT4、INT8、FP8 E4M3/E5M2、HiFloat8 的逐通道反量化，并将输入连续维跨度与外层尺寸显式传给 `Antiquant` Tile。配置复用 Tile 层的 `IS_ANTIQUANT_W8` 类型判断并兼容 INT4，计算各区域大小，并检查 32 B 对齐和转换子块的 C0 对齐。UT 根据输出区起点、槽数和输出槽大小计算 UB 总占用，核对 W8 的 265,216 B（259 KiB）和 W4 的 199,680 B（195 KiB）预算。
 
 `ANTIQUANT_DEFAULT_OUTER_SIZE` 定义默认 VF 外层长度 128，由 Tile 模板默认参数和 GMM 配置共同引用；它与表示寄存器容量的 `F16_LANES` 分别定义。
 
-`AntiquantTileConfig<TransB,OuterSize,Mode,WeightType>` 同时供 Kernel 和 Tile 使用，按量化模式、weight 类型和方向选择转换块及输出布局参数。`AntiquantTileBase` 直接按量化模式和 weight 类型在编译期分派，配置与分派共用 W8 类型判断 `IS_ANTIQUANT_W8`；W8 逐通道适配 `RunW8PerChannel` 将完整 Tensor 视图转换为 VF 指令参数，输入第二寄存器起点与输出寄存器起点分别由配置描述。`AntiquantImplBase` 保存 Cast、可选 Add、Mul 和写回函数。
+`AntiquantTileConfig<TransB,OuterSize,Mode,WeightType>` 同时供 Kernel 和 Tile 使用，按量化模式、weight 类型和方向选择转换块及输出布局参数。`AntiquantTileBase` 直接按量化模式和 weight 类型在编译期分派，配置与分派共用 W8 类型判断 `IS_ANTIQUANT_W8`；W8 逐通道适配 `RunW8PerChannel` 将完整 Tensor 视图转换为 VF 指令参数，输入第二寄存器起点与输出寄存器起点分别由配置描述。`AntiquantImplBase` 保存 Cast、可选 Add、Mul 和写回函数。W4 同样使用 `AscendC::Reg`，
+VF 内沿用 `VECTOR_REG_SIZE<T>` 获取向量元素数，NdNk/NdKn 分别处理权重转置和不转置的布局。
+`F16_LANES` 沿用固定值 128，`INNER_SIZE` 由 `REG_COUNT * F16_LANES` 得到 256；设备侧校验该布局与实际 VF 宽度一致。
 
-扩展 W4 时，可增加对应的配置特化、Tile 适配分支和独立 VF，并在 GMM 配置及参数视图中定义打包输入和量化参数布局。通用 Tensor 入口与模式分派可复用，W8 的寄存器取址约定只用于 W8 适配。当前 W4 和未实现量化模式在编译期拒绝。
+W4/W8 共用 `GroupedWeightAntiquantConfig`、生产消费流水线及输出布局。
+Config 沿用 `BType` 表示逻辑权重类型；INT4 的 Tensor 视图使用 uint8_t 表示压缩字节。
+`WEIGHT_ELEMENTS_PER_BYTE` 用于把逻辑 K/N 和切片坐标转换成压缩字节坐标。
+W4 与 W8 复用 NdNk/NdKn VF，按输入类型选择加载与 Cast；W4 使用 `int4x2_t` 和 `DIST_UNPACK4_B8`，由调用处传入压缩行跨度及两个输入起点。scale/offset、Add/Mul 和写回逻辑共用，原 VF 签名不变。
+W4 与 W8 的 VF 均接收有效外层长度，NN 为 K 行，NT 为 N 行，行内按完整寄存器宽度反量化。
+UB 分配覆盖完整寄存器访问及 padding 布局。`CopyPaddedUBToL1` 按有效 K/N 选择子视图后进行分块搬运，
+矩阵乘使用各段有效 K 长度，结果搬出使用有效输出尺寸。
+其他量化模式在编译期拒绝。
 
 `GroupedAntiquantParameterViews` 管理 scale/offset 的 Tensor 视图：从 `[E,N]` 中选择当前专家和输出通道，再选取输入段及转换子块所需参数。逐通道参数沿 K 不变；bias 独立使用 `[E,N]` 布局。专家和子块通过 Tensor slice 表达，物理地址仅在入口解析及缓冲区分配时使用。
 
 `GroupedWeightAntiquant` 负责预取、输入/输出槽轮转、转换调用与 BL1 通信。一个 BL1 段对应一个 UB 输入块，单次 weight MTE2 搬入该段有效权重。每个输出任务的第 0、1 个 K 段分别向当前输入槽装入 scale/offset；后续 K 段复用本槽参数，单段任务只装入一份。任务内段序号从 0 开始，全局输入槽计数跨任务和专家延续。下一任务重新加载其使用的参数槽。当前 Tile 执行独立 Cast、可选 Add 和 Mul。
 
-前处理以 `Policy::ANTIQUANT_TYPE == QuantMode::PERCHANNEL_MODE` 选择任务内参数复用，其他量化模式按段搬入参数。weight 和所需参数的搬运都在输入槽 MTE2 锁内，Vector 持有输入槽锁直至该块全部转换完成。参数复用不跳过 weight copy、锁或 BL1 握手；不维护缓存键和有效标记，UB 布局及 259 KiB 预算保持一致。
+前处理以 `Policy::ANTIQUANT_TYPE == QuantMode::PERCHANNEL_MODE` 选择任务内参数复用，其他量化模式按段搬入参数。weight 和所需参数的搬运都在输入槽 MTE2 锁内，Vector 持有输入槽锁直至该块全部转换完成。参数复用不跳过 weight copy、锁或 BL1 握手；不维护缓存键和有效标记，同一权重类型的 UB 布局和预算保持一致。
 
 
 ### 分块与 UB 布局

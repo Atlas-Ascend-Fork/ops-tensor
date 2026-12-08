@@ -11,6 +11,9 @@ AIV Prologue 将量化权重 `weight` 转换为输入 `x` 的类型并写入共�
 每次调用处理一个 M/N 分块，内部完成完整 K 轴的 FP32 累加。计算接口不接收 weight Tensor，
 而是等待 Prologue 提供对应的 L1 权重分块，并在读取完成后通知 AIV 可以复用缓冲区。
 
+本文中，GroupedMatmul“多多多”指配套 Kernel 的 `singleTensor=false` 模式，
+x、weight、y 各使用包含 E 个条目的 TensorList，每个条目对应一组。
+
 ## 使用限制
 
 - 使用 `MatmulWithWeightAntiquant` 策略。默认调度类型服务于 DAV_3510 的 WQMM；
@@ -19,7 +22,7 @@ AIV Prologue 将量化权重 `weight` 转换为输入 `x` 的类型并写入共�
 - 输入 `x` 和输出 `y` 的类型支持 FP16、BF16；量化权重支持 INT8、FP8 E4M3、HiFloat8。
   反量化参数类型必须与 `x` 相同。配套 Kernel 的类型组合及布局限制见
   [WQMM Kernel 支持范围](../kernel/kernel_wqmm_mix_antiquant.md#支持范围)。
-  GroupedMatmul 另支持 FP8 E5M2，x/y 同类型且为不转置 ND，bias 为 x 的类型或 BF16 x 配 FP32 bias；
+  GroupedMatmul 另支持 INT4、FP8 E5M2，x/y 同类型且为不转置 ND，bias 为 x 的类型或 BF16 x 配 FP32 bias；
   完整组合见 [GroupedMatmul Kernel](../kernel/kernel_wqgmm_mix_antiquant.md#输入与输出)。
 - 必须配合 AIV Prologue 使用，双方按相同的 M/N 分块顺序及 K 分块配置处理数据。
   缺少对应的权重就绪信号时，AIC 无法完成计算。
@@ -56,7 +59,7 @@ struct Params {
 | `l1TileShape` | `(baseM,baseN,KaL1,KbL1)`，后两项分别为输入和权重的 L1 K 分块配置，单位为元素 |
 | `l0TileShape` | `(baseM,baseN,baseK)`，L0 分块配置，单位为元素 |
 | `hasBias` | 是否读取并叠加 `bias`，默认 `false` |
-| `kSize` | 完整 K 轴长度，单位为元素；调用前须设置为实际长度 |
+| `kSize` | 初始化 K 轴长度，单位为元素；GroupedMatmul 多多多在每组调用时按当前 A 切片的 K 更新分块 |
 
 BlockMmad 本身不读取上述三个 GM 地址字段，实际搬运地址来自 `operator()` 传入的 Tensor。
 通过配套 Kernel 调用时，由 Kernel 读取这些字段并构造、切分 Tensor。
@@ -126,7 +129,7 @@ __aicore__ inline void operator()(
 | `tensorC` | 当前输出 `y` 的 GM 切片，形状为 `(tileM,tileN)` |
 | `actualShape` | `(tileM,tileN)`，表示当前分块的真实有效长度，单位为元素 |
 
-Tensor 的切片范围必须与 `actualShape` 和初始化参数中的 `kSize` 一致。
+Tensor 的 M/N 切片范围必须与 `actualShape` 一致。K 分块按当前 A 切片的完整 K 长度计算，GroupedMatmul 多多多各组可使用不同 K；其余固定 K 调用应与初始化 `kSize` 一致。
 未启用偏置时仍需传入符合接口类型要求的 `tensorBias`。
 
 ## 调用流程

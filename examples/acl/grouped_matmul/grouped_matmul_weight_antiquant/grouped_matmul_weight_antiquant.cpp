@@ -33,8 +33,9 @@
     } while (0)
 
 namespace {
-constexpr uint64_t TENSOR_LIST_HEADER_WORDS = 3;
-constexpr uint64_t TENSOR_LIST_SHAPE_SENTINEL = 0xFFFFFFFFULL;
+constexpr size_t LIST_HEADER_WORDS = 1;
+constexpr size_t TENSOR_HEADER_WORDS = 1;
+constexpr uint32_t LIST_COUNT_SHIFT = 32;
 constexpr int64_t CUBE_ALIGN = 16;
 constexpr int64_t MAX_BASE_N = 256;
 constexpr int64_t MAX_BASE_K = 64;
@@ -49,6 +50,7 @@ struct ExampleTiling {
     uint32_t groups{0};
     uint32_t listType{0};
     bool hasBias{false};
+    bool singleTensor{true};
 };
 
 struct CaseConfig {
@@ -61,6 +63,7 @@ struct CaseConfig {
     uint32_t cores{0};
     std::string dataDir;
     std::string output;
+    std::vector<int64_t> dimensions;
 };
 
 std::vector<uint8_t> ReadBinary(const std::string& path, size_t expectedSize)
@@ -220,23 +223,89 @@ private:
     size_t size_{0U};
 };
 
-DeviceBuffer MakeSingleTensorList(const DeviceBuffer& payload)
+DeviceBuffer MakeTensorList(const DeviceBuffer& payload, const std::vector<size_t>& sizes,
+                            const std::vector<std::vector<uint64_t>>& shapes)
 {
-    const std::array<uint64_t, TENSOR_LIST_HEADER_WORDS + 1> descriptor{TENSOR_LIST_HEADER_WORDS * sizeof(uint64_t),
-                                                                        uint64_t{1} << 32, TENSOR_LIST_SHAPE_SENTINEL,
-                                                                        reinterpret_cast<uint64_t>(payload.Get())};
-    DeviceBuffer list(sizeof(descriptor));
-    list.CopyFromHost(descriptor.data(), sizeof(descriptor));
+    if (sizes.empty() || sizes.size() != shapes.size() || shapes.front().empty()) {
+        throw std::invalid_argument("tensor list shape/pointer count mismatch");
+    }
+    const size_t dim = shapes.front().size();
+    // SDK ListTensorDesc stores rank in the low word and entry count in the high word.
+    const size_t pointerStart = LIST_HEADER_WORDS + sizes.size() * (TENSOR_HEADER_WORDS + dim);
+    std::vector<uint64_t> descriptor(pointerStart + sizes.size());
+    descriptor[0] = pointerStart * sizeof(uint64_t);
+    size_t offset = 0;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (shapes[i].size() != dim) {
+            throw std::invalid_argument("tensor list descriptor ranks differ");
+        }
+        const size_t start = LIST_HEADER_WORDS + i * (TENSOR_HEADER_WORDS + dim);
+        descriptor[start] = dim | (i == 0 ? static_cast<uint64_t>(sizes.size()) << LIST_COUNT_SHIFT : 0);
+        std::copy(shapes[i].begin(), shapes[i].end(), descriptor.begin() + start + TENSOR_HEADER_WORDS);
+        descriptor[pointerStart + i] = reinterpret_cast<uint64_t>(payload.Get() + offset);
+        offset += sizes[i];
+    }
+    DeviceBuffer list(descriptor.size() * sizeof(uint64_t));
+    list.CopyFromHost(descriptor.data(), descriptor.size() * sizeof(uint64_t));
     return list;
+}
+
+std::vector<int64_t> ParseDimension(std::string text, bool& isList)
+{
+    const auto firstChar = text.find_first_not_of(" \t\r\n");
+    if (firstChar != std::string::npos) {
+        text = text.substr(firstChar, text.find_last_not_of(" \t\r\n") - firstChar + 1);
+    }
+    isList = text.find(';') != std::string::npos || (!text.empty() && text.front() == '[');
+    if (text.size() >= 2 && text.front() == '[' && text.back() == ']') {
+        text = text.substr(1, text.size() - 2);
+    }
+    std::vector<int64_t> values;
+    size_t start = 0;
+    do {
+        const size_t end = text.find(';', start);
+        const auto token = text.substr(start, end == std::string::npos ? end : end - start);
+        const auto first = token.find_first_not_of(" \t\r\n");
+        const auto last = token.find_last_not_of(" \t\r\n");
+        if (first == std::string::npos ||
+            token.substr(first, last - first + 1).find_first_not_of("0123456789") != std::string::npos) {
+            throw std::invalid_argument("M/N/K require nonnegative integers separated by semicolons");
+        }
+        values.push_back(std::stoll(token));
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    } while (true);
+    return values;
 }
 
 CaseConfig ParseConfig(char** argv)
 {
     CaseConfig c{};
     const int64_t groups = std::stoll(argv[1]);
-    c.tiling.m = std::stoll(argv[2]);
-    c.tiling.n = std::stoll(argv[3]);
-    c.tiling.k = std::stoll(argv[4]);
+    bool mList = false, nList = false, kList = false;
+    const auto ms = ParseDimension(argv[2], mList);
+    const auto ns = ParseDimension(argv[3], nList);
+    const auto ks = ParseDimension(argv[4], kList);
+    if (mList != nList || mList != kList || ms.size() != ns.size() || ms.size() != ks.size() ||
+        (mList && (groups <= 0 || static_cast<uint64_t>(groups) != ms.size()))) {
+        throw std::invalid_argument("M/N/K must all be scalars or E-entry lists");
+    }
+    c.tiling.singleTensor = !mList;
+    for (size_t i = 0; i < ms.size(); ++i) {
+        if (ms[i] > 1048576 || ns[i] <= 0 || ns[i] > 4096 || ks[i] <= 0 || ks[i] > 4096) {
+            throw std::invalid_argument("invalid tensor dimensions");
+        }
+        c.tiling.m += ms[i];
+        c.tiling.n = std::max(c.tiling.n, ns[i]);
+        c.tiling.k = std::max(c.tiling.k, ks[i]);
+    }
+    if (mList) {
+        c.dimensions.insert(c.dimensions.end(), ms.begin(), ms.end());
+        c.dimensions.insert(c.dimensions.end(), ks.begin(), ks.end());
+        c.dimensions.insert(c.dimensions.end(), ns.begin(), ns.end());
+    }
     c.xDtype = argv[5];
     c.weightDtype = argv[6];
     const int trans = std::stoi(argv[7]);
@@ -247,15 +316,20 @@ CaseConfig ParseConfig(char** argv)
     c.dataDir = argv[12];
     c.output = argv[13];
     const bool validX = c.xDtype == "float16" || c.xDtype == "bfloat16";
-    const bool validW = c.weightDtype == "int8" || c.weightDtype == "float8_e4m3fn" || c.weightDtype == "float8_e5m2" ||
-                        c.weightDtype == "hifloat8";
+    const bool validW = c.weightDtype == "int4" || c.weightDtype == "int8" || c.weightDtype == "float8_e4m3fn" ||
+                        c.weightDtype == "float8_e5m2" || c.weightDtype == "hifloat8";
     const bool validBias = c.biasDtype == "none" || c.biasDtype == c.xDtype ||
                            (c.xDtype == "bfloat16" && c.biasDtype == "float32");
     if (groups <= 0 || groups > 1024 || c.tiling.m <= 0 || c.tiling.n <= 0 || c.tiling.k <= 0 || c.tiling.m > 1048576 ||
         c.tiling.n > 4096 || c.tiling.k > 4096 || !validX || !validW || !validBias || trans < 0 || trans > 1 ||
-        offset < 0 || offset > 1 || (offset && c.weightDtype != "int8") || listType < 0 || listType > 1 || cores <= 0 ||
-        cores > 32) {
+        offset < 0 || offset > 1 || (offset && c.weightDtype != "int8" && c.weightDtype != "int4") || listType < 0 ||
+        listType > 1 || cores <= 0 || cores > 32) {
         throw std::invalid_argument("invalid grouped weight antiquant example configuration");
+    }
+    for (size_t i = 0; i < ms.size(); ++i) {
+        if (c.weightDtype == "int4" && (trans ? ks[i] : ns[i]) % 2 != 0) {
+            throw std::invalid_argument("INT4 physical inner dimension must be even");
+        }
     }
     c.tiling.groups = static_cast<uint32_t>(groups);
     c.tiling.listType = static_cast<uint32_t>(listType);
@@ -312,7 +386,7 @@ __global__ __aicore__ void GroupedWeightAntiquantKernel(GM_ADDR x, GM_ADDR weigh
     params.mmParams.l1TileShape = {baseM, baseN, baseK * STEP_K, baseK * STEP_K};
     params.mmParams.l0TileShape = {baseM, baseN, baseK};
     params.schedulerParams = {static_cast<int32_t>(baseM), static_cast<int32_t>(baseN)};
-    // These are single-entry TensorList descriptors, except groups (a plain INT64 Tensor).
+    // TensorList descriptors contain one entry or one entry per group.
     // The public Kernel owns the one-time typed pointer -> Tensor boundary adaptation.
     params.x = x;
     params.weight = weight;
@@ -323,6 +397,7 @@ __global__ __aicore__ void GroupedWeightAntiquantKernel(GM_ADDR x, GM_ADDR weigh
     params.groupList = groups;
     params.groupNum = tiling.groups;
     params.groupListType = tiling.listType;
+    params.singleTensor = tiling.singleTensor;
     Kernel{}(params);
 }
 
@@ -330,25 +405,59 @@ template <class XType_, class WType_, class BiasType_, bool TransB_, bool HasOff
 void RunTyped(const CaseConfig& c)
 {
     const size_t m = c.tiling.m, n = c.tiling.n, k = c.tiling.k, e = c.tiling.groups;
-    DeviceBuffer x(m * k * sizeof(XType_)), weight(e * k * n * sizeof(WType_));
-    DeviceBuffer scale(e * n * sizeof(XType_)), offset(e * n * sizeof(XType_));
-    DeviceBuffer bias(e * n * sizeof(BiasType_)), y(m * n * sizeof(XType_));
-    DeviceBuffer groups(e * sizeof(int64_t));
-    x.CopyFromFile(c.dataDir + "/x.bin", m * k * sizeof(XType_));
-    weight.CopyFromFile(c.dataDir + "/weight.bin", e * k * n * sizeof(WType_));
-    scale.CopyFromFile(c.dataDir + "/scale.bin", e * n * sizeof(XType_));
+    constexpr bool PACKED_W4 = AscendC::Std::is_same_v<WType_, int4b_t>;
+    const auto& dims = c.dimensions;
+    std::vector<size_t> xs, ws, ps, bs, ys;
+    std::vector<std::vector<uint64_t>> xShapes, wShapes, paramShapes, yShapes;
+    const size_t entries = c.tiling.singleTensor ? 1 : e;
+    for (size_t i = 0; i < entries; ++i) {
+        const size_t mi = c.tiling.singleTensor ? m : dims[i];
+        const size_t ki = c.tiling.singleTensor ? k : dims[e + i];
+        const size_t ni = c.tiling.singleTensor ? n : dims[2 * e + i];
+        const size_t experts = c.tiling.singleTensor ? e : 1;
+        xs.push_back(mi * ki * sizeof(XType_));
+        ws.push_back(PACKED_W4 ? experts * ki * ni / 2 : experts * ki * ni * sizeof(WType_));
+        ps.push_back(experts * ni * sizeof(XType_));
+        bs.push_back(experts * ni * sizeof(BiasType_));
+        ys.push_back(mi * ni * sizeof(XType_));
+        xShapes.push_back({mi, ki});
+        yShapes.push_back({mi, ni});
+        // Shape metadata uses logical elements; only allocation sizes use packed bytes.
+        std::vector<uint64_t> weightShape = TransB_ ? std::vector<uint64_t>{ni, ki} : std::vector<uint64_t>{ki, ni};
+        std::vector<uint64_t> paramShape{ni};
+        if (c.tiling.singleTensor) {
+            weightShape.insert(weightShape.begin(), e);
+            paramShape.insert(paramShape.begin(), e);
+        }
+        wShapes.push_back(weightShape);
+        paramShapes.push_back(paramShape);
+    }
+    const auto total = [](const std::vector<size_t>& sizes) {
+        size_t bytes = 0;
+        for (const auto size : sizes) {
+            bytes += size;
+        }
+        return bytes;
+    };
+    DeviceBuffer x(total(xs)), weight(total(ws)), scale(total(ps)), offset(total(ps));
+    DeviceBuffer bias(total(bs)), y(total(ys)), groups(e * sizeof(int64_t));
+    x.CopyFromFile(c.dataDir + "/x.bin", total(xs));
+    weight.CopyFromFile(c.dataDir + "/weight.bin", total(ws));
+    scale.CopyFromFile(c.dataDir + "/scale.bin", total(ps));
     if constexpr (HasOffset_) {
-        offset.CopyFromFile(c.dataDir + "/offset.bin", e * n * sizeof(XType_));
+        offset.CopyFromFile(c.dataDir + "/offset.bin", total(ps));
     }
     if (c.tiling.hasBias) {
-        bias.CopyFromFile(c.dataDir + "/bias.bin", e * n * sizeof(BiasType_));
+        bias.CopyFromFile(c.dataDir + "/bias.bin", total(bs));
     }
-    const auto groupBytes = ReadBinary(c.dataDir + "/group_list.bin", e * sizeof(int64_t));
-    ValidateGroups(groupBytes, c.tiling);
-    groups.CopyFromHost(groupBytes.data(), groupBytes.size());
-    auto xList = MakeSingleTensorList(x), wList = MakeSingleTensorList(weight);
-    auto scaleList = MakeSingleTensorList(scale), offsetList = MakeSingleTensorList(offset);
-    auto biasList = MakeSingleTensorList(bias), yList = MakeSingleTensorList(y);
+    if (c.tiling.singleTensor) {
+        const auto groupBytes = ReadBinary(c.dataDir + "/group_list.bin", e * sizeof(int64_t));
+        ValidateGroups(groupBytes, c.tiling);
+        groups.CopyFromHost(groupBytes.data(), groupBytes.size());
+    }
+    auto xList = MakeTensorList(x, xs, xShapes), wList = MakeTensorList(weight, ws, wShapes);
+    auto scaleList = MakeTensorList(scale, ps, paramShapes), offsetList = MakeTensorList(offset, ps, paramShapes);
+    auto biasList = MakeTensorList(bias, bs, paramShapes), yList = MakeTensorList(y, ys, yShapes);
     AclStream stream;
     std::vector<uint8_t> first;
     for (int repeat = 0; repeat < 2; ++repeat) {
@@ -357,7 +466,7 @@ void RunTyped(const CaseConfig& c)
             xList.Get(), wList.Get(), scaleList.Get(), HasOffset_ ? offsetList.Get() : nullptr,
             c.tiling.hasBias ? biasList.Get() : nullptr, groups.Get(), yList.Get(), c.tiling);
         ACL_CHECK(aclrtSynchronizeStream(stream.Get()));
-        auto result = y.CopyToHost(m * n * sizeof(XType_));
+        auto result = y.CopyToHost(total(ys));
         if (repeat == 0) {
             first = result;
         } else if (result != first) {
@@ -381,7 +490,13 @@ void RunTranspose(const CaseConfig& c)
 template <class XType_, class BiasType_>
 void RunWeight(const CaseConfig& c)
 {
-    if (c.weightDtype == "int8") {
+    if (c.weightDtype == "int4") {
+        if (c.hasOffset) {
+            RunTranspose<XType_, int4b_t, BiasType_, true>(c);
+        } else {
+            RunTranspose<XType_, int4b_t, BiasType_, false>(c);
+        }
+    } else if (c.weightDtype == "int8") {
         if (c.hasOffset) {
             RunTranspose<XType_, int8_t, BiasType_, true>(c);
         } else {

@@ -8,14 +8,14 @@
 
 ### 维度与支持范围
 
-`E` 是分组数，也称专家数；`M` 是所有组的总行数；`K` 是输入通道数和矩阵乘累加维度；`N` 是输出通道数。各专家共享 K/N，每组行数由 groupList 指定。
+`E` 是分组数，也称专家数；`M` 是所有组的总行数；`K` 是输入通道数和矩阵乘累加维度；`N` 是输出通道数。单单单场景各专家共享 K/N，每组行数由 groupList 指定。多多多允许各组 K/N 不同，尺寸由各条目描述符提供。
 
 | 参数 | 类型 | 连续存储形状 | 说明 |
 | --- | --- | --- | --- |
 | x | FP16 / BF16 | `[M,K]` | 所有组的输入行按顺序拼接 |
-| weight | INT8 / FP8 E4M3FN / FP8 E5M2 / HiFloat8 | `[E,K,N]` 或 `[E,N,K]` | 每组独立权重，方向由 trans 指定 |
+| weight | INT4 / INT8 / FP8 E4M3FN / FP8 E5M2 / HiFloat8 | `[E,K,N]` 或 `[E,N,K]` | 每组独立权重，方向由 trans 指定 |
 | scale | 与 x 相同 | `[E,N]` | 每专家、每输出通道一个缩放系数，沿 K 共用 |
-| offset | 与 x 相同 | `[E,N]` | 可选，仅 INT8 权重支持 |
+| offset | 与 x 相同 | `[E,N]` | 可选，INT4/INT8 权重支持 |
 | bias | FP16 x 配 FP16；BF16 x 配 BF16 或 FP32 | `[E,N]` | 可选，沿输入行广播 |
 | groupList | INT64 | `[E]` | 每组行数或累计行数 |
 | y | 与 x 相同 | `[M,N]` | 与输入的行顺序一致 |
@@ -102,12 +102,12 @@ caseName,groups,m,n,k,xDtype,weightDtype,trans,hasOffset,biasDtype,listType,grou
 | --- | --- |
 | caseName | 用例名称，便于识别配置 |
 | groups | 专家数 E，1–1024 |
-| m | 总行数 M，1–1048576 |
-| n、k | 输出通道数 N、输入通道数 K，均为 1–4096 |
+| m | 单单单为总行数 M；多多多为各组 M 列表，可含 0，总和为 1–1048576 |
+| n、k | 单单单为 N、K；多多多为各组 N、K 列表，每个值均为 1–4096 |
 | xDtype | `float16` 或 `bfloat16`，同时决定 scale/offset 和输出类型 |
-| weightDtype | `int8`、`float8_e4m3fn`、`float8_e5m2` 或 `hifloat8` |
+| weightDtype | `int4`、`int8`、`float8_e4m3fn`、`float8_e5m2` 或 `hifloat8` |
 | trans | 0 为 NN，1 为 NT，含义见上文 |
-| hasOffset | 0 省略 offset，1 使用 offset；1 仅配 int8 |
+| hasOffset | 0 省略 offset，1 使用 offset；1 可配 int4 或 int8 |
 | biasDtype | `none` 表示无 bias；其余按支持范围填写 `float16`、`bfloat16` 或 `float32` |
 | listType | 0 为累计行数，1 为每组行数 |
 | groupList | 分号分隔的 E 个值 |
@@ -170,7 +170,7 @@ abs(actual - golden) <= atol + rtol * abs(golden)
 
 ### 用例覆盖
 
-CSV 共 50 条，覆盖 x/weight 类型、合法 bias 类型、offset 开关和两种权重方向的全部配置。每对 NN/NT 使用相同种子和逻辑数据。维度组合覆盖小 K/N、16 元素对齐边界、两次 Vector 计算拼接权重块，以及 K=257/513 的多段累加；分组包含空组和专家数多于启动核数的情况。
+CSV 共 66 条，其中 16 条 INT4 用例覆盖 FP16/BF16 输入、单单单/多多多、offset 开关和 NN/NT，bias 类型均与 x 相同。INT4 的 NN/NT 用例使用相同种子和不同的 K/N 形状，分别覆盖 N/K 偶数的打包约束。维度组合覆盖小 K/N、16 元素对齐边界、两次 Vector 计算拼接权重块，以及 K=257/513 的多段累加；分组包含空组和专家数多于启动核数的情况。
 
 设备侧采用无 bias 时 baseM=256、有 bias 时 baseM=240；baseN=`min(256,Align16(N))`，kL0=`min(64,Align16(K))`，kL1=4×kL0。这里 `Align16` 表示向上补齐为 16 的倍数，分块与缓冲区说明见 [Kernel 文档](../../../../docs/API/gemm/kernel/kernel_wqgmm_mix_antiquant.md#计算流程与缓冲区)。
 
@@ -183,3 +183,24 @@ python3 examples/acl/grouped_matmul/grouped_matmul_weight_antiquant/tests/test_w
 ```
 
 调度和 Tensor 视图的 C++ 测试入口见 [UT 说明](../../../../tests/ut/op_kernel/weight_quant_grouped_matmul/README.md)。
+
+
+## INT4 和多多多用例
+
+INT4 权重取值为 [-8,7]，两个相邻物理元素打包到一个字节，低 4 位对应第一个元素。
+NN 沿 N 打包并要求 N 为偶数，NT 沿 K 打包并要求 K 为偶数。
+反量化先将 INT4 转为 x 类型，再依次执行可选 Add 和 Mul，两步分别舍入。
+
+已有 CSV 增加 16 条 INT4 用例，覆盖 FP16/BF16、NN/NT、offset 开关，以及单单单/多多多。
+单单单用例含空组及多段 K，`m/n/k` 均填写标量，沿用原有格式。
+多多多的 `m/n/k` 均填写分号分隔的列表，各列长度须等于 `groups`；单元素列表写为 `[3]`。
+例如 NN 用例为 `m=3;0;2`、`k=17;33;21`、`n=20;18;36`；
+NT 用例为 `m=3;0;2`、`k=18;34;22`、`n=19;17;35`。
+覆盖空组、各组 K/N 不同、非 16 对齐，以及 NN 的奇数 K 和 NT 的奇数 N。
+单单单的 NN 使用 K=529、N=274，NT 使用 K=530、N=273，同时覆盖多段 K 与尾块。
+程序自动根据列表计算总 M、最大 K 和最大 N，无需新增 CSV 字段。
+
+主程序从 `m/n/k` 构造包含逻辑二维形状的 x/y TensorList 描述符。
+多多多使用描述符中的尺寸，groupList 不参与计算。各组输出按组号连续拼接，校验器比较全部有效输出。
+
+仍通过本示例原有的运行入口执行这些用例。设备数值验证需要在目标 A6 环境完成。
