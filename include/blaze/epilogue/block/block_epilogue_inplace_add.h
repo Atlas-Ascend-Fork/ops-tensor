@@ -105,7 +105,7 @@ private:
         const int64_t rowPitch = (baseN + ROW_PITCH_GRANULARITY - 1) / ROW_PITCH_GRANULARITY * ROW_PITCH_GRANULARITY;
         const int64_t rowBytes = rowPitch * sizeof(float);
         const int64_t totalRows = ubBytes / rowBytes;
-        // Ping/pong requires two result slots and two old-C chunks, each at least one row.
+        // Each ping/pong buffer needs at least 2 rows: one for the result and one for old C.
         if (totalRows < BUFFER_COUNT * 2) {
             return {};
         }
