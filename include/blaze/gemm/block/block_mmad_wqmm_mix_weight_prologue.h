@@ -27,6 +27,7 @@
 #include "blaze/gemm/utils/buffer_manager.h"
 #include "blaze/gemm/utils/common_utils.h"
 #include "blaze/gemm/utils/layout_utils.h"
+#include "blaze/gemm/utils/sync.h"
 
 namespace Blaze::Gemm::Block {
 
@@ -169,7 +170,6 @@ public:
     }
 
 private:
-    using SyncProtocol = typename DispatchPolicy::SyncProtocol;
     using MakeAL1Layout = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::layout_trait_default<AType>>;
     // LayoutB uses (N,K) coordinates for weight: ND stores N x K, DN stores K x N.
     // The L1 layout describes the logical (K,N) matrix used by MMAD.
@@ -398,28 +398,18 @@ private:
         asc::te::copy(asc::te::make_copy(asc::te::copy_l0c_to_gm{}).with(fixParams), tensorC, tensorL0C);
     }
 
-    __aicore__ inline void WaitConvertedWeight() { WaitWeightFlag<SyncProtocol::AIV_READY_FLAG>(); }
-
-    __aicore__ inline void ReleaseConvertedWeight() { SetWeightFlag<SyncProtocol::AIC_FREE_FLAG>(); }
-
-    template <uint16_t FLAG>
-    __aicore__ inline void WaitWeightFlag() const
+    // AIV -> AIC: converted weights are ready; AIC -> AIV: the L1 buffer is free.
+    __aicore__ inline void WaitConvertedWeight()
     {
-        if constexpr (AivNum_ == 2) {
-            AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG + SyncProtocol::FLAG_ID_MAX);
-        }
-        AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG);
+        Sync::WaitForVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(Sync::MIX_AIV_SYNC_AIC_FLAG, isMixCV1V2);
     }
 
-    template <uint16_t FLAG>
-    __aicore__ inline void SetWeightFlag() const
+    __aicore__ inline void ReleaseConvertedWeight()
     {
-        if constexpr (AivNum_ == 2) {
-            AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG + SyncProtocol::FLAG_ID_MAX);
-        }
-        AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE1>(FLAG);
+        Sync::NotifyVector<Sync::SYNC_MODE_INTRA, PIPE_MTE1>(Sync::MIX_AIC_SYNC_AIV_FLAG, isMixCV1V2);
     }
 
+    static constexpr bool isMixCV1V2 = AivNum_ == 2;
     static constexpr uint64_t DOUBLE_BUFFER_COUNT = 2UL;
     using BufferLayout = BufferIdLayout<DOUBLE_BUFFER_COUNT, DOUBLE_BUFFER_COUNT, DOUBLE_BUFFER_COUNT>;
 

@@ -64,7 +64,7 @@ UB 是 Vector 使用的片上缓冲区，BL1 是 L1 中保存转换后权重的�
 
 [test_weight_antiquant_config.cpp](./test_weight_antiquant_config.cpp) 通过 `kernel_universal.h` 聚合入口实例化生产代码的 `GroupedWeightAntiquantConfig`，检查两种输入类型、四种 weight 类型、NN/NT 和合法 offset 组合，共 20 组前处理配置。bias 不参与配置选择。
 
-用例检查逐通道 Policy 的单 AIV 约束与核间同步配置、输入/输出槽字节数、GM 权重坐标映射、输出尾块的 C0 补齐和固定 pitch，以及跨专家、跨 K 段的参数子视图。UB 总预算由 UT 按 `Config::OUTPUT_BASE + Policy::UB_MTE2_BUFFER_NUM * Config::OUTPUT_SLOT_BYTES` 计算，先核对 265,216 B（259 KiB）的布局预算，再通过 `AscendC::GetUBSizeInBytes()` 取得 UT 编译目标的 SDK 可用 UB 容量，检查容量非零且总占用不超过该容量。该接口在 CPU UT 中采用目标平台定义，不查询已连接的设备；容量不可用时测试失败，不回退到手写常量。生产配置保留各区域大小和布局约束。参数视图保持 `[E,N]` 的逐通道含义。
+用例检查逐通道 Policy 的单 AIV 约束、输入/输出槽字节数、GM 权重坐标映射、输出尾块的 C0 补齐和固定 pitch，以及跨专家、跨 K 段的参数子视图。UB 总预算由 UT 按 `Config::OUTPUT_BASE + Policy::UB_MTE2_BUFFER_NUM * Config::OUTPUT_SLOT_BYTES` 计算，先核对 265,216 B（259 KiB）的布局预算，再通过 `AscendC::GetUBSizeInBytes()` 取得 UT 编译目标的 SDK 可用 UB 容量，检查容量非零且总占用不超过该容量。该接口在 CPU UT 中采用目标平台定义，不查询已连接的设备；容量不可用时测试失败，不回退到手写常量。生产配置保留各区域大小和布局约束。参数视图保持 `[E,N]` 的逐通道含义。
 
 ## 构建与运行
 

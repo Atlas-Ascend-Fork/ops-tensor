@@ -20,6 +20,7 @@
 #include "kernel_operator_list_tensor_intf.h"
 #include "tensor_api/tensor.h"
 #include "blaze/gemm/utils/common_utils.h"
+#include "blaze/gemm/utils/sync.h"
 #include "blaze/gemm/utils/layout_utils.h"
 #include "blaze/gemm/policy/dispatch_policy.h"
 #include "blaze/gemm/utils/buffer_manager.h"
@@ -37,7 +38,7 @@ namespace RegNS = AscendC::Reg;
 
 template <typename XType_, typename WeightType_, typename AntiquantScaleType_, uint32_t UbMte2InnerSize_,
           uint32_t UbMte2BufNum_, bool TransB_, QuantMode AntiquantType_, bool HasAntiquantOffset_,
-          typename SyncProtocol_, typename SharedMemProvider_>
+          typename SharedMemProvider_>
 class KernelWqmmMixAntiquantPrologue {
     static_assert(AscendC::IsSameType<XType_, half>::value || AscendC::IsSameType<XType_, bfloat16_t>::value,
                   "KernelWqmmMixAntiquantPrologue requires FP16/BF16 output");
@@ -339,8 +340,6 @@ private:
         }
     }
 
-    using SyncProtocol = SyncProtocol_;
-
     // Quantized weight capacities are in bytes.
     static constexpr uint64_t WEIGHT_INPUT_LOW_BIT_UB_TOTAL_SIZE = UB_IN_SIZE * 1024;
     // Output, antiquantScale and antiquantOffset capacities are in 16-bit elements.
@@ -473,13 +472,14 @@ private:
 
     __aicore__ inline void WaitAicToAiv()
     {
-        AscendC::CrossCoreWaitFlag<SyncProtocol::MODE, PIPE_MTE3>(
-            SyncProtocol::AIC_FREE_FLAG + (AscendC::GetSubBlockIdx() == 1 ? SyncProtocol::FLAG_ID_MAX : 0));
+        // Both AIVs use the local ID; only the AIC selects AIV1 with the +16 offset.
+        // AIC -> AIV: the converted-weight L1 buffer can be reused.
+        Sync::WaitForCube<Sync::SYNC_MODE_INTRA, PIPE_MTE3>();
     }
     __aicore__ inline void SetAivToAic()
     {
-        AscendC::CrossCoreSetFlag<SyncProtocol::MODE, PIPE_MTE3>(
-            SyncProtocol::AIV_READY_FLAG + (AscendC::GetSubBlockIdx() == 1 ? SyncProtocol::FLAG_ID_MAX : 0));
+        // AIV -> AIC: the converted weights have been written to L1.
+        Sync::NotifyCube<Sync::SYNC_MODE_INTRA, PIPE_MTE3>();
     }
 
     __aicore__ inline void ProcessPrologueBlockNdKn(__gm__ WeightType_* gB, __gm__ AntiquantScaleType_* gScale,
@@ -742,8 +742,7 @@ private:
     {
         using WeightPrologue = KernelWqmmMixAntiquantPrologue<
             AType, BType, ScaleType, DispatchPolicy::UB_MTE2_INNER_SIZE, DispatchPolicy::UB_MTE2_BUFFER_NUM, TRANS_B,
-            DispatchPolicy::ANTIQUANT_TYPE, DispatchPolicy::HAS_ANTIQUANT_OFFSET, typename DispatchPolicy::SyncProtocol,
-            SharedMemProvider>;
+            DispatchPolicy::ANTIQUANT_TYPE, DispatchPolicy::HAS_ANTIQUANT_OFFSET, SharedMemProvider>;
         const uint64_t n = static_cast<uint64_t>(asc::te::get<MNK_N>(params.problemShape));
         const uint64_t k = static_cast<uint64_t>(asc::te::get<MNK_K>(params.problemShape));
         AType scaleValue{0};

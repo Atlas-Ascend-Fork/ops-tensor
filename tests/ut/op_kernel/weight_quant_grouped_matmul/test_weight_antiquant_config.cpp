@@ -31,9 +31,6 @@ void CheckAntiquantConfig()
     using Config = Blaze::Gemm::Kernel::GroupedWeightAntiquantConfig<Mmad>;
     using Views = typename Config::ParameterViews;
     EXPECT_EQ(Policy::AIV_NUM, 1U);
-    EXPECT_EQ(Policy::SyncProtocol::MODE, 4U);
-    EXPECT_EQ(Policy::SyncProtocol::AIC_FREE_FLAG, 8U);
-    EXPECT_EQ(Policy::SyncProtocol::AIV_READY_FLAG, 9U);
     EXPECT_EQ(Config::INPUT_BYTES, 65536U);
     EXPECT_EQ(Config::SCALE_BYTES, 512U);
     EXPECT_EQ(Config::OFFSET_BYTES, 512U);

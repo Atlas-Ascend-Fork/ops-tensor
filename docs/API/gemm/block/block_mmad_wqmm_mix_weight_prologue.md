@@ -211,15 +211,18 @@ blockMmad(blockX, blockBias, blockY, asc::te::make_shape(tileM, tileN));
 全载方式同时保护两份输入缓冲区，直到当前 M/N 分块的全部 L0 读取结束。
 L0、偏置转换缓冲区和累加缓冲区使用各自的同步作用域。
 
-AIC/AIV 通过 `MatmulWithWeightAntiquant::SyncProtocol` 协调共享权重缓冲区：
+AIC/AIV 使用 `blaze/gemm/utils/sync.h` 的公共同步接口协调共享权重缓冲区：
 
 1. 两份权重缓冲区初始空闲，AIV 写入后发送就绪信号。
 2. AIC 等待对应信号，将权重搬入 L0 后通知 AIV 该缓冲区可以复用。
 3. AIV 复用缓冲区前等待空闲信号，结束时等待最后写入的权重被读取。
 
-AIC 通过 `CrossCoreWaitFlag/CrossCoreSetFlag` 显式选择 mode 4、MTE1。`AivNum_=2` 时依次等待 READY=25、9，
-依次发布 FREE=24、8；`AivNum_=1` 时仅处理 READY=9、FREE=8。两个 BL1 槽按段序号模 2 轮转，
-共用同一组 mode 4 计数信号。输入 `x` 的装载方式不改变每个 K 分块所需的权重同步次数。
+AIC 通过 `Sync::WaitForVector/Sync::NotifyVector` 显式选择 `Sync::SYNC_MODE_INTRA`、MTE1。
+权重就绪使用 `Sync::MIX_AIV_SYNC_AIC_FLAG`（AIV → AIC），缓冲区空闲使用
+`Sync::MIX_AIC_SYNC_AIV_FLAG`（AIC → AIV）。通过 `isMixCV1V2` 传入同步配置，
+具体通道处理由公共接口按目标平台实现。AIC 等待权重就绪后才读取权重，搬运完成后通知 AIV 复用缓冲区。
+两个 BL1 槽按段序号模 2 轮转，共用同一组同步信号。
+输入 `x` 的装载方式不改变每个 K 分块所需的权重同步次数。
 
 ## GroupedMatmul 组装与 bias
 

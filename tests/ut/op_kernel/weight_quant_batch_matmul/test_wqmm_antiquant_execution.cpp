@@ -26,9 +26,8 @@ __global__ __aicore__ void AntiquantExecutionKernel(GM_ADDR config, GM_ADDR trac
     }
     VectorTrace trace;
     vectorTrace = &trace;
-    if ASCEND_IS_AIV {
-        antiquantSyncTrace = &trace.sync;
-    }
+    trace.sync.isAic = lane == 0;
+    antiquantSyncTrace = &trace.sync;
     Kernel{}(params);
     antiquantSyncTrace = nullptr;
     vectorTrace = nullptr;
@@ -84,6 +83,13 @@ void Execute(const ExecutionCase& c)
     EXPECT_EQ(actual[0].stores, 0U);
     std::vector<uint64_t> widths = c.n == 88 ? std::vector<uint64_t>{32, 32, 16, 8} :
                                                std::vector<uint64_t>{uint64_t(c.n)};
+    const uint64_t mTiles = (c.m + 15) / 16;
+    const uint64_t handoffs = mTiles * widths.size() * ((c.k + c.kb - 1) / c.kb);
+    // Each AIC handoff must use both the base ID and the AIV1 offset ID on MTE1.
+    EXPECT_EQ(actual[0].sync.sets, 2 * handoffs);
+    EXPECT_EQ(actual[0].sync.waits, 2 * handoffs);
+    EXPECT_EQ(actual[0].sync.unexpectedFlags, 0U);
+    EXPECT_EQ(actual[0].sync.unexpectedPipes, 0U);
     for (uint64_t lane = 0; lane < 2; ++lane) {
         uint64_t loads = 0, stores = 0;
         for (auto width : widths) {
@@ -106,13 +112,11 @@ void Execute(const ExecutionCase& c)
                 }
             }
         }
-        uint64_t mTiles = (c.m + 15) / 16;
-        uint64_t handoffs = mTiles * widths.size() * ((c.k + c.kb - 1) / c.kb);
         EXPECT_EQ(actual[lane + 1].sync.sets, handoffs);
         EXPECT_EQ(actual[lane + 1].sync.waits, handoffs);
-        EXPECT_EQ(actual[lane + 1].sync.normalizedSets, lane == 1 ? handoffs : 0);
-        EXPECT_EQ(actual[lane + 1].sync.normalizedWaits, lane == 1 ? handoffs : 0);
+        // Both AIV lanes must use the unmodified local base IDs in mode 4.
         EXPECT_EQ(actual[lane + 1].sync.unexpectedFlags, 0U);
+        EXPECT_EQ(actual[lane + 1].sync.unexpectedPipes, 0U);
         EXPECT_EQ(actual[lane + 1].stores, stores * mTiles);
         EXPECT_EQ(actual[lane + 1].loads, loads * mTiles);
     }

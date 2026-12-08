@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 #include "wqmm_copy_observer.h"
+#include "blaze/gemm/utils/sync.h"
 
 // GNU ld --wrap observes this one CCE intrinsic. It does not mock layouts,
 // routing, Copy arithmetic or the SDK call, and stays inert outside a capture.
@@ -28,32 +29,32 @@ extern "C" void __wrap__Z17copy_ubuf_to_cbufPvS_htttt(void* dst, void* src, uint
     __real__Z17copy_ubuf_to_cbufPvS_htttt(dst, src, sid, count, length, srcGap, dstGap);
 }
 
-// Preserve the production kernel/policy template identities. CPU compatibility
-// belongs at this SDK boundary, rather than in an alternate dispatch policy.
+// AIC uses base/offset ID pairs; both AIVs use local base IDs in mode 4.
+// Observe the IDs and pipes on both sides and forward every call unchanged.
 // These symbols use the same explicit C ABI naming as the copy observer above.
 extern "C" void __real__Z15set_intra_block6pipe_tm(int, uint64_t);
 extern "C" void __real__Z16wait_intra_block6pipe_tm(int, uint64_t);
 extern "C" void __wrap__Z15set_intra_block6pipe_tm(int pipe, uint64_t flag)
 {
     if (auto* trace = WeightQuantBatchMatmulUT::antiquantSyncTrace) {
+        const auto base = trace->isAic ? Blaze::Gemm::Sync::MIX_AIC_SYNC_AIV_FLAG :
+                                         Blaze::Gemm::Sync::MIX_AIV_SYNC_AIC_FLAG;
+        const auto offset = trace->isAic && trace->sets % 2 != 0 ? Blaze::Gemm::Sync::MIX_FLAG_ID_MAX : 0;
+        trace->unexpectedFlags += flag != base + offset;
+        trace->unexpectedPipes += pipe != (trace->isAic ? PIPE_MTE1 : PIPE_MTE3);
         ++trace->sets;
-        trace->unexpectedFlags += flag != 9 && flag != 25;
-        if (flag == 25) {
-            flag -= 16;
-            ++trace->normalizedSets;
-        }
     }
     __real__Z15set_intra_block6pipe_tm(pipe, flag);
 }
 extern "C" void __wrap__Z16wait_intra_block6pipe_tm(int pipe, uint64_t flag)
 {
     if (auto* trace = WeightQuantBatchMatmulUT::antiquantSyncTrace) {
+        const auto base = trace->isAic ? Blaze::Gemm::Sync::MIX_AIV_SYNC_AIC_FLAG :
+                                         Blaze::Gemm::Sync::MIX_AIC_SYNC_AIV_FLAG;
+        const auto offset = trace->isAic && trace->waits % 2 != 0 ? Blaze::Gemm::Sync::MIX_FLAG_ID_MAX : 0;
+        trace->unexpectedFlags += flag != base + offset;
+        trace->unexpectedPipes += pipe != (trace->isAic ? PIPE_MTE1 : PIPE_MTE3);
         ++trace->waits;
-        trace->unexpectedFlags += flag != 8 && flag != 24;
-        if (flag == 24) {
-            flag -= 16;
-            ++trace->normalizedWaits;
-        }
     }
     __real__Z16wait_intra_block6pipe_tm(pipe, flag);
 }

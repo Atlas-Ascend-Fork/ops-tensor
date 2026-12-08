@@ -113,7 +113,9 @@ Kernel 通过 `!IsTrans<LayoutB>::value` 推导方向。N 轴分块起点为 `co
 ### AIV Prologue
 
 `KernelWqmmMixAntiquantPrologue` 封装权重前处理。其模板参数指定输入与权重类型、UB 行距与缓冲区数量、
-权重方向、反量化模式、同步协议和共享 L1 地址提供者。`AntiquantScaleType_` 必须与 `XType_` 相同。
+权重方向、反量化模式和共享 L1 地址提供者。`AntiquantScaleType_` 必须与 `XType_` 相同。
+核间同步通过 `blaze/gemm/utils/sync.h` 的 `Sync::WaitForCube/Sync::NotifyCube`，
+显式指定块内模式 `Sync::SYNC_MODE_INTRA` 和 `PIPE_MTE3`，并使用接口默认的方向通道 ID。
 
 其 `Params` 为公开结构：
 
