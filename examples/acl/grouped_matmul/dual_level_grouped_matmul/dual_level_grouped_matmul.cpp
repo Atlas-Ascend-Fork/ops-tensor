@@ -51,7 +51,8 @@ __global__ __aicore__ void DualLevelGmmExample(GM_ADDR x, GM_ADDR a0, GM_ADDR a1
     }
     using Nd = asc::te::nd_ext_layout_ptn;
     using WeightLayout = AscendC::Std::conditional_t<TransposeWeight, asc::te::zn_layout_ptn, asc::te::nz_layout_ptn>;
-    using Policy = Blaze::Gemm::GroupedMatmulWithScaleMx<0, false, Blaze::Gemm::KernelGroupedMmadWithDualLevelScaleMx>;
+    using Policy = Blaze::Gemm::GroupedMatmulWithScaleMx<0, false, Blaze::Gemm::KernelGroupedMmadWithDualLevelScaleMx,
+                                                         true>;
     using Mmad = Blaze::Gemm::Block::BlockMmad<Policy, fp4x2_e2m1_t, Nd, fp4x2_e2m1_t, WeightLayout, Output, Nd, float,
                                                Nd>;
     using Epilogue = Blaze::Epilogue::Block::BlockEpilogueDualLevelScale<Output>;

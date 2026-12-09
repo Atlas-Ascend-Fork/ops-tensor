@@ -43,6 +43,7 @@
 #include "blaze/gemm/kernel/kernel_qbmm_mix.h"
 #include "blaze/gemm/kernel/kernel_qbmm_mix_without_batch.h"
 #include "blaze/gemm/kernel/kernel_qbmm_mx.h"
+#include "blaze/gemm/kernel/kernel_qbmm_mx_dual_level.h"
 #include "blaze/gemm/kernel/kernel_qbmm_mx_activation_quant.h"
 #include "blaze/gemm/kernel/kernel_qbmm_mx_mix.h"
 #include "blaze/gemm/kernel/kernel_qbmm_mx_without_batch.h"
