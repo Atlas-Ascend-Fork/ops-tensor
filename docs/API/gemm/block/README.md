@@ -16,7 +16,7 @@
 | [block_mmad_a8w8_fixpipe_quant](./block_mmad_a8w8_fixpipe_quant.md) | 量化矩阵乘 Block，支持 int8/HiFloat8/FP8 输入，并通过 Fixpipe 按需反量化 |
 | [block_mmad_qbmm_mx](./block_mmad_qbmm_mx.md) | MX 量化矩阵乘 Block，支持 Scale 因子、MxFP4/MxFP8 量化 |
 | [block_mmad_a8w8_mix](./block_mmad_a8w8_mix.md) | MIX 模板 A8W8 量化矩阵乘 Block，int32 累加 + L0C→UB（fixpipe NoQuant），不做 scale/bias |
-| [block_mmad_qgmm_mx](./block_mmad_qgmm_mx.md) | MX 量化 Grouped Matmul Block，支持 ScaleA/ScaleB 及 SwiGLU 的左右 N 半区拼接、NZ/ZN 双源输入 |
+| [block_mmad_qgmm_mx](./block_mmad_qgmm_mx.md) | MX/HiF4 量化 Grouped Matmul Block，支持两侧独立 Scale 类型及 SwiGLU 的左右 N 半区拼接、NZ/ZN 双源输入 |
 | [block_mmad_qbmm_mx_l0c_pingpong](./block_mmad_qbmm_mx_l0c_pingpong.md) | MX 量化矩阵乘 L0C PingPong Block，支持 N 方向拆分、Scale 复用和 SplitK 写回控制 |
 | [block_mmad_matmul_streamk](./block_mmad_matmul_streamk.md) | StreamK 矩阵乘 Block，支持 workspace 输出、K 轴切分 |
 | [block_mmad_weight_prologue_mx](./block_mmad_weight_prologue_mx.md) | QBMM/GMM 共用的 MX AIC BlockMmad，策略区分固定/动态 K 及 ScaleB 来源，Kernel 确定 K 分块 |

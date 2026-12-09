@@ -1,0 +1,7 @@
+caseName,groups,m,n,k,biasDtype,outputDtype,layout,listType,groupList,dbL0C,cores,outputRows,seed,atol,rtol
+nn_length_half,2,25,64,64,none,float16,nn,1,16;9,1,1,25,1,0.002,0.002
+nn_offset_empty_bfloat16,3,65,128,130,none,bfloat16,nn,0,31;31;65,2,4,65,2,0.002,0.002
+nt_length_empty_first_short_k,3,129,65,4,none,float16,nt,1,0;65;64,1,1,129,3,0.002,0.002
+nt_offset_multi_window,2,83,144,1024,none,bfloat16,nt,0,33;83,2,4,83,4,0.002,0.002
+tn_length_padded_scales,2,32,64,320,none,float16,tn,1,128;192,1,1,64,5,0.002,0.002
+tn_offset_empty_middle,3,64,128,258,none,bfloat16,tn,0,130;130;258,2,4,192,6,0.002,0.002

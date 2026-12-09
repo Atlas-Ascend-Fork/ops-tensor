@@ -56,13 +56,21 @@ public:
     using DispatchPolicy = GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_>;
     using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
     using BlockShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
+    using KZeroPadding = Tile::MxKZeroPaddingTrait<AType, LayoutA, BType, LayoutB>;
 
+    static constexpr uint64_t K_ALIGN = KZeroPadding::K_ALIGNMENT;
+    static constexpr bool NEED_K_ZERO_PADDING = K_ALIGN > 1;
     static constexpr bool TRANS_A = IsTrans<LayoutA>::value;
     static constexpr bool TRANS_B = IsTrans<LayoutB>::value;
     static constexpr bool IS_FP4_A = IsFp4<AType>();
     static constexpr bool IS_FP4_B = IsFp4<BType>();
-    static constexpr bool IS_MX_A8W4 = IsFp8E4M3FN<AType>() && IsFp4E2M1<BType>() && IsNdExtLayout<LayoutA>() &&
-                                       IsZnLayout<LayoutB>() && IsScaleBDnLayout<LayoutScaleB>();
+    static constexpr bool IS_MX_A8W4 = IsFp8E4M3FN<AType>() && (IsFp4E2M1<BType>() || IsHif4<BType>()) &&
+                                       IsNdExtLayout<LayoutA>() && IsZnLayout<LayoutB>() &&
+                                       IsScaleBDnLayout<LayoutScaleB>();
+    static constexpr bool HIF4_PRE_ALLOCATION = IsHif4<AType>() && IsHif4<BType>();
+    using ScaleAType = MxScaleType<AType>;
+    using ScaleALayoutC0 = AscendC::Std::conditional_t<IsHif4<AType>(), asc::te::c0_element_half,
+                                                       AscendC::Std::Int<SCALE_C0>>;
     using ScaleBType = MxScaleType<BType>;
     using ScaleBLayoutC0 = AscendC::Std::conditional_t<IsHif4<BType>(), asc::te::c0_element_half,
                                                        AscendC::Std::Int<SCALE_C0>>;
@@ -159,13 +167,14 @@ public:
         orderAL1BL1_ = kAL1_ >= kBL1_;
         scaleKL1_ = Max(params.l1Params.scaleKL1, 1UL);
 
-        scaleKL1Span_ = CeilDiv(scaleKL1_, MXFP_DIVISOR_SIZE) * MXFP_MULTI_BASE_SIZE;
+        scaleKL1SpanA_ = MxScaleKLen<AType>(scaleKL1_);
+        scaleKL1SpanB_ = MxScaleKLen<BType>(scaleKL1_);
         const uint64_t aMAlign = (IS_FP4_A && TRANS_A) ? CeilAlign(baseM_, C0_SIZE_A) : baseM_;
         aL1OneBuffer_ = ElementsToBytes<AType>(aMAlign * CeilAlign(kAL1_, MXFP_DIVISOR_SIZE));
         bL1OneBuffer_ = ElementsToBytes<BType>(baseN_ * CeilAlign(kBL1_, MXFP_DIVISOR_SIZE));
         concatBL1OneBuffer_ = ElementsToBytes<BType>(baseN_ * CONCAT_N_FACTOR * CeilAlign(kBL1_, MXFP_DIVISOR_SIZE));
-        scaleAL1OneBuffer_ = baseM_ * scaleKL1Span_;
-        scaleBL1OneBuffer_ = baseN_ * GetScaleBSpan(scaleKL1_) * sizeof(ScaleBType);
+        scaleAL1OneBuffer_ = baseM_ * scaleKL1SpanA_ * sizeof(ScaleAType);
+        scaleBL1OneBuffer_ = baseN_ * scaleKL1SpanB_ * sizeof(ScaleBType);
         if (isBias_) {
             biasL1OneBuffer_ = baseN_ * sizeof(BiasType);
         }
@@ -204,8 +213,8 @@ private:
         asc::te::copy(copyL12L0A, tensorAL0, tensorBlockAL1);
 
         auto tensorScaleAL0 = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::l0scalea, fp8_e8m0_t>(l0Offset >> 4),
-            asc::te::make_frame_layout<asc::te::zz_layout_ptn, AscendC::Std::Int<SCALE_C0>>(curM, curKL0ScaleSpan));
+            asc::te::make_mem_ptr<asc::te::location::l0scalea, ScaleAType>(l0Offset / GetScaleDivisor<AType>()),
+            asc::te::make_frame_layout<asc::te::zz_layout_ptn, ScaleALayoutC0>(curM, curKL0ScaleSpan));
         asc::te::copy(copyL12L0ScaleA, tensorScaleAL0,
                       tensorBlockScaleAL1.slice(asc::te::make_coord(0, scaleOffsetA),
                                                 asc::te::make_shape(curM, curKL0ScaleSpan)));
@@ -242,7 +251,7 @@ private:
     {
         asc::te::mmad_params mmADParams;
         mmADParams.m = static_cast<uint16_t>(curM);
-        mmADParams.k = static_cast<uint16_t>(CeilAlign(curKL0, MXFP_DIVISOR_SIZE));
+        mmADParams.k = static_cast<uint16_t>(curKL0);
         mmADParams.n = static_cast<uint16_t>(curN);
         mmADParams.unit_flag = (absKOffset + curKL0 >= k_) ? asc::te::unit_flag_mode::enable_update :
                                                              asc::te::unit_flag_mode::enable_keep;
@@ -257,16 +266,16 @@ private:
                                          uint64_t curN, uint64_t curGmAKL1, uint64_t curGmBKL1, uint64_t absKStartA,
                                          uint64_t absKStartB, uint64_t kaL1Offset, uint64_t kbL1Offset)
     {
-        uint64_t l1Ka = NEED_A_SET_L1_K_ZERO ? CeilAlign(curGmAKL1, MXFP_DIVISOR_SIZE) : curGmAKL1;
-        uint64_t l1Kb = NEED_B_SET_L1_K_ZERO ? CeilAlign(curGmBKL1, MXFP_DIVISOR_SIZE) : curGmBKL1;
+        uint64_t l1Ka = CeilAlign(curGmAKL1, K_ALIGN);
+        uint64_t l1Kb = CeilAlign(curGmBKL1, K_ALIGN);
         uint64_t minPadKL1 = Min(l1Ka, l1Kb);
         uint64_t minGmKL1 = Min(curGmAKL1, curGmBKL1);
-        uint64_t scaleBaseA = GetScaleOffset(absKStartA % scaleKL1_);
-        uint64_t scaleBaseB = GetScaleBOffset(absKStartB % scaleKL1_);
+        uint64_t scaleBaseA = MxScaleKOffset<AType>(absKStartA % scaleKL1_);
+        uint64_t scaleBaseB = MxScaleKOffset<BType>(absKStartB % scaleKL1_);
         auto tensorBlockScaleAL1 = tensorScaleAL1.slice(asc::te::make_coord(0, scaleBaseA),
-                                                        asc::te::make_shape(curM, GetScaleSpan(curGmAKL1)));
+                                                        asc::te::make_shape(curM, MxScaleKLen<AType>(curGmAKL1)));
         auto tensorBlockScaleBL1 = tensorScaleBL1.slice(asc::te::make_coord(scaleBaseB, 0),
-                                                        asc::te::make_shape(GetScaleBSpan(curGmBKL1), curN));
+                                                        asc::te::make_shape(MxScaleKLen<BType>(curGmBKL1), curN));
         auto copyL12L0A = asc::te::make_copy(asc::te::copy_l1_to_l0a{});
         auto copyL12L0B = asc::te::make_copy(asc::te::copy_l1_to_l0b{});
         auto copyL12L0ScaleA = asc::te::make_copy(asc::te::copy_l1_to_l0scalea{});
@@ -277,9 +286,9 @@ private:
         for (uint64_t kL0Offset = 0; kL0Offset < minGmKL1; kL0Offset += baseK_) {
             uint64_t curKL0 = (kL0Offset + baseK_ > minPadKL1) ? (minPadKL1 - kL0Offset) : baseK_;
             uint64_t absKOffset = absKStartA + kaL1Offset + kL0Offset;
-            uint64_t scaleOffsetA = GetScaleOffset(kaL1Offset + kL0Offset);
-            uint64_t scaleOffsetB = GetScaleBOffset(kbL1Offset + kL0Offset);
-            uint64_t curKL0ScaleSpan = GetScaleSpan(curKL0);
+            uint64_t scaleOffsetA = MxScaleKOffset<AType>(kaL1Offset + kL0Offset);
+            uint64_t scaleOffsetB = MxScaleKOffset<BType>(kbL1Offset + kL0Offset);
+            uint64_t curKL0ScaleSpan = MxScaleKLen<AType>(curKL0);
             uint64_t l0Offset = halfL0Size * (l0PingPong_ & 1UL);
             uint16_t mte1WaitMFlag = static_cast<uint16_t>((l0PingPong_ & 1UL) + M_MTE1_FLAG_0);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(mte1WaitMFlag);
@@ -287,7 +296,7 @@ private:
             auto tensorAL0 = CopyNoBiasAToL0(tensorAL1, tensorBlockScaleAL1, copyL12L0A, copyL12L0ScaleA, curM, curKL0,
                                              curKL0ScaleSpan, scaleOffsetA, kaL1Offset, kL0Offset, l0Offset);
             auto tensorBL0 = CopyNoBiasBToL0(tensorBL1, tensorBlockScaleBL1, copyL12L0B, copyL12L0ScaleB, curN, curKL0,
-                                             GetScaleBSpan(curKL0), scaleOffsetB, kbL1Offset, kL0Offset, l0Offset);
+                                             MxScaleKLen<BType>(curKL0), scaleOffsetB, kbL1Offset, kL0Offset, l0Offset);
 
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0PingPong_ & 1UL);
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0PingPong_ & 1UL);
@@ -383,19 +392,21 @@ private:
                                              int64_t rows, int64_t cols, uint64_t segmentK, uint64_t scaleOffset,
                                              const TensorPartial_& partial, Channel_& channel)
     {
+        // The last segment may be shorter than the configured K64-aligned segment.
+        const uint64_t computeK = CeilAlign(segmentK, K_ALIGN);
         const uint64_t l0Slot = l0PingPong_ & 1UL;
         const uint64_t l0Offset = l0Slot * (AscendC::TOTAL_L0A_SIZE / DOUBLE_BUFFER_COUNT);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0Slot + M_MTE1_FLAG_0);
-        auto al0 = CopyNoBiasAToL0(a.slice(asc::te::make_coord(m, 0L), asc::te::make_shape(rows, segmentK)),
-                                   sa.slice(asc::te::make_coord(m, 0L), asc::te::make_shape(rows, scaleKL1Span_)),
+        auto al0 = CopyNoBiasAToL0(a.slice(asc::te::make_coord(m, 0L), asc::te::make_shape(rows, computeK)),
+                                   sa.slice(asc::te::make_coord(m, 0L), asc::te::make_shape(rows, scaleKL1SpanA_)),
                                    asc::te::make_copy(asc::te::copy_l1_to_l0a{}),
-                                   asc::te::make_copy(asc::te::copy_l1_to_l0scalea{}), rows, segmentK,
-                                   GetScaleSpan(segmentK), scaleOffset, 0, 0, l0Offset);
-        auto bl0 = CopyNoBiasBToL0(b.slice(asc::te::make_coord(0L, n), asc::te::make_shape(segmentK, cols)),
-                                   sb.slice(asc::te::make_coord(0L, n), asc::te::make_shape(scaleKL1Span_, cols)),
+                                   asc::te::make_copy(asc::te::copy_l1_to_l0scalea{}), rows, computeK,
+                                   MxScaleKLen<AType>(computeK), scaleOffset, 0, 0, l0Offset);
+        auto bl0 = CopyNoBiasBToL0(b.slice(asc::te::make_coord(0L, n), asc::te::make_shape(computeK, cols)),
+                                   sb.slice(asc::te::make_coord(0L, n), asc::te::make_shape(scaleKL1SpanB_, cols)),
                                    asc::te::make_copy(asc::te::copy_l1_to_l0b{}),
-                                   asc::te::make_copy(asc::te::copy_l1_to_l0scaleb{}), cols, segmentK,
-                                   GetScaleSpan(segmentK), scaleOffset, 0, 0, l0Offset);
+                                   asc::te::make_copy(asc::te::copy_l1_to_l0scaleb{}), cols, computeK,
+                                   MxScaleKLen<BType>(computeK), scaleOffset, 0, 0, l0Offset);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0Slot);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0Slot);
         constexpr uint64_t L0C_TILE_BYTES = DUAL_LEVEL_L0_BASE_M * DUAL_LEVEL_L0_BASE_N * sizeof(float);
@@ -409,7 +420,7 @@ private:
         auto mmadAtom = asc::te::make_mmad(asc::te::mmad_operation{}, Tile::MmadTraitMX{});
         asc::te::mmad_params mmadParams{};
         mmadParams.m = static_cast<uint16_t>(rows);
-        mmadParams.k = static_cast<uint16_t>(CeilAlign(segmentK, MX_MMAD_K_ALIGNMENT));
+        mmadParams.k = static_cast<uint16_t>(computeK);
         mmadParams.n = static_cast<uint16_t>(cols);
         mmadParams.unit_flag = asc::te::unit_flag_mode::enable_update;
         mmadParams.init_with_zero = true;
@@ -426,13 +437,6 @@ private:
 
     static constexpr bool
         IS_FINALIZE_ROUTING = AscendC::Std::is_same_v<ScheduleType_, Blaze::Gemm::KernelQgmmMxMixFinalizeRouting>;
-    static constexpr bool NEED_A_SET_L1_K_ZERO = AscendC::Std::is_one_of_v<AType, fp8_e5m2_t, fp8_e4m3fn_t> ||
-                                                 (IS_FINALIZE_ROUTING &&
-                                                  AscendC::Std::is_one_of_v<AType, fp4x2_e2m1_t, fp4x2_e1m2_t>);
-    static constexpr bool NEED_B_SET_L1_K_ZERO = AscendC::Std::is_one_of_v<BType, fp8_e5m2_t, fp8_e4m3fn_t> ||
-                                                 (AscendC::Std::is_one_of_v<BType, fp4x2_e2m1_t, fp4x2_e1m2_t> &&
-                                                  (!TRANS_B || IS_FINALIZE_ROUTING)) ||
-                                                 (IsHif4<BType>() && !TRANS_B);
     static constexpr uint64_t C0_SIZE_A = IS_FP4_A ? C0_SIZE_B4 : C0_SIZE_B8;
     static constexpr uint64_t C0_SIZE_B = IS_FP4_B ? C0_SIZE_B4 : C0_SIZE_B8;
     static constexpr uint8_t L1_OPERAND_NUM = 2;
@@ -471,28 +475,17 @@ private:
         return l1BufferStage_ == TRIPLE_BUFFER_COUNT ? loopCnt % TRIPLE_BUFFER_COUNT : (loopCnt & 1UL);
     }
 
-    __aicore__ inline uint64_t GetScaleSpan(uint64_t kSpan) const
-    {
-        return CeilDiv(kSpan, MXFP_DIVISOR_SIZE) * MXFP_MULTI_BASE_SIZE;
-    }
-
-    __aicore__ inline uint64_t GetScaleOffset(uint64_t kOffset) const
-    {
-        return (kOffset >> MXFP_DIVISOR_SHIFT) << MXFP_MULTI_BASE_SHIFT;
-    }
-
-    // GM lengths and K offsets count native scale elements, as in QBMM MX.
-    __aicore__ inline uint64_t GetScaleBSpan(uint64_t kSpan) const { return MxScaleKLen<BType>(kSpan); }
-
-    __aicore__ inline uint64_t GetScaleBOffset(uint64_t kOffset) const
-    {
-        return (kOffset >> MXFP_DIVISOR_SHIFT) * GetScaleC0<BType>();
-    }
-
     __aicore__ inline bool NeedBias(uint64_t absKOffset) const { return isBias_ && absKOffset == 0; }
 
     __aicore__ inline void UpdatePreAllocation(uint64_t curM, uint64_t curN)
     {
+        constexpr uint64_t LARGE_TRANSFER_BYTES = 128UL * 1024UL;
+        if constexpr (HIF4_PRE_ALLOCATION) {
+            const uint64_t aBytes = ElementsToBytes<AType>(curM * kAL1_);
+            const uint64_t bBytes = ElementsToBytes<BType>(curN * kBL1_);
+            enablePreAllocation_ = aBytes + bBytes <= LARGE_TRANSFER_BYTES;
+            return;
+        }
         if constexpr (!IS_MX_A8W4) {
             enablePreAllocation_ = false;
             return;
@@ -502,7 +495,6 @@ private:
         // Reuse the empirical thresholds from the A6 WeightQuantASWMxKernel::EnablePreAlloc in ops-transformer.
         // For large transfers and long K, later MTE2 requests compete with the current tile for outstanding slots.
         // For short K, issuing the next tile's transfers early keeps MTE2 busy between tiles.
-        constexpr uint64_t LARGE_TRANSFER_BYTES = 128UL * 1024UL;
         constexpr uint64_t SHORT_K_LIMIT = 1024UL;
         enablePreAllocation_ = aBytes + bBytes < LARGE_TRANSFER_BYTES || k_ <= SHORT_K_LIMIT;
     }
@@ -510,7 +502,7 @@ private:
     template <typename TensorDst, typename TensorSrc>
     __aicore__ inline void CopyGmToL1WithPreAllocation(const TensorDst& dst, const TensorSrc& src)
     {
-        if constexpr (IS_MX_A8W4) {
+        if constexpr (IS_MX_A8W4 || HIF4_PRE_ALLOCATION) {
             if (enablePreAllocation_) {
                 auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{},
                                                     Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
@@ -526,13 +518,11 @@ private:
     __aicore__ inline auto CopyScalesInL1(const TensorScaleA& gmScaleA, const TensorScaleB& gmScaleB, uint64_t curM,
                                           uint64_t curN, uint64_t kL1Offset, uint64_t scaleL1BufId)
     {
-        auto layoutScaleAL1 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, AscendC::Std::Int<SCALE_C0>>(
-            curM, scaleKL1Span_);
+        auto layoutScaleAL1 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, ScaleALayoutC0>(curM, scaleKL1SpanA_);
         auto tensorScaleAL1 = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::l1, fp8_e8m0_t>(l1BufferScaleAOffset_[scaleL1BufId]),
+            asc::te::make_mem_ptr<asc::te::location::l1, ScaleAType>(l1BufferScaleAOffset_[scaleL1BufId]),
             layoutScaleAL1);
-        auto layoutScaleBL1 = asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleBLayoutC0>(
-            GetScaleBSpan(scaleKL1_), curN);
+        auto layoutScaleBL1 = asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleBLayoutC0>(scaleKL1SpanB_, curN);
         auto tensorScaleBL1 = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::l1, ScaleBType>(l1BufferScaleBOffset_[scaleL1BufId]),
             layoutScaleBL1);
@@ -544,12 +534,12 @@ private:
             if (kL1Offset + curScaleKL1 > k_) {
                 curScaleKL1 = k_ - kL1Offset;
             }
-            auto gmBlockScaleA = gmScaleA.slice(asc::te::make_coord(0, GetScaleOffset(kL1Offset)),
-                                                asc::te::make_shape(curM, GetScaleSpan(curScaleKL1)));
+            auto gmBlockScaleA = gmScaleA.slice(asc::te::make_coord(0, MxScaleKOffset<AType>(kL1Offset)),
+                                                asc::te::make_shape(curM, MxScaleKLen<AType>(curScaleKL1)));
             CopyGmToL1WithPreAllocation(tensorScaleAL1, gmBlockScaleA);
 
-            auto gmBlockScaleB = gmScaleB.slice(asc::te::make_coord(GetScaleBOffset(kL1Offset), 0),
-                                                asc::te::make_shape(GetScaleBSpan(curScaleKL1), curN));
+            auto gmBlockScaleB = gmScaleB.slice(asc::te::make_coord(MxScaleKOffset<BType>(kL1Offset), 0),
+                                                asc::te::make_shape(MxScaleKLen<BType>(curScaleKL1), curN));
             CopyGmToL1WithPreAllocation(tensorScaleBL1, gmBlockScaleB);
         }
         return ScalePair<decltype(tensorScaleAL1), decltype(tensorScaleBL1)>{tensorScaleAL1, tensorScaleBL1};
@@ -562,12 +552,11 @@ private:
         const uint64_t concatN = curN * CONCAT_N_FACTOR;
         const uint64_t concatScaleAOffset = l1BufferBOffset_[scaleL1BufId] + concatBL1OneBuffer_;
         const uint64_t concatScaleBOffset = concatScaleAOffset + scaleAL1OneBuffer_;
-        auto layoutScaleAL1 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, AscendC::Std::Int<SCALE_C0>>(
-            curM, scaleKL1Span_);
+        auto layoutScaleAL1 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, ScaleALayoutC0>(curM, scaleKL1SpanA_);
         auto tensorScaleAL1 = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::l1, fp8_e8m0_t>(concatScaleAOffset), layoutScaleAL1);
-        auto layoutScaleBL1 = asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleBLayoutC0>(
-            GetScaleBSpan(scaleKL1_), concatN);
+            asc::te::make_mem_ptr<asc::te::location::l1, ScaleAType>(concatScaleAOffset), layoutScaleAL1);
+        auto layoutScaleBL1 = asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleBLayoutC0>(scaleKL1SpanB_,
+                                                                                                 concatN);
         auto tensorScaleBL1 = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::l1, ScaleBType>(concatScaleBOffset), layoutScaleBL1);
 
@@ -578,8 +567,8 @@ private:
             if (kL1Offset + curScaleKL1 > k_) {
                 curScaleKL1 = k_ - kL1Offset;
             }
-            const uint64_t scaleOffset = GetScaleOffset(kL1Offset);
-            const uint64_t scaleSpan = GetScaleSpan(curScaleKL1);
+            const uint64_t scaleOffset = MxScaleKOffset<AType>(kL1Offset);
+            const uint64_t scaleSpan = MxScaleKLen<AType>(curScaleKL1);
             auto copyScaleGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{});
             auto gmBlockScaleA = gmScaleA.slice(asc::te::make_coord(0, scaleOffset),
                                                 asc::te::make_shape(curM, scaleSpan));
@@ -595,8 +584,8 @@ private:
         auto scalePair = PrepareConcatScalesInL1(gmScaleA, curM, curN, kL1Offset, scaleL1BufId);
         if (kL1Offset % scaleKL1_ == 0) {
             const uint64_t curScaleKL1 = Min(scaleKL1_, k_ - kL1Offset);
-            auto gmBlockScaleBLeft = gmScaleBLeft.slice(asc::te::make_coord(GetScaleBOffset(kL1Offset), 0),
-                                                        asc::te::make_shape(GetScaleBSpan(curScaleKL1), curN));
+            auto gmBlockScaleBLeft = gmScaleBLeft.slice(asc::te::make_coord(MxScaleKOffset<BType>(kL1Offset), 0),
+                                                        asc::te::make_shape(MxScaleKLen<BType>(curScaleKL1), curN));
             auto copyConcatGM2L1 = asc::te::make_copy(Blaze::Gemm::Tile::CopyConcatGM2L1{});
             asc::te::copy(copyConcatGM2L1.with(Blaze::Gemm::Tile::CopyConcatGM2L1Params{n_, k_}), scalePair.scaleB,
                           gmBlockScaleBLeft);
@@ -614,16 +603,16 @@ private:
         } else {
             // Weight NZ/ZN still has ND/DN MX scales. Reuse the multi-matrix
             // copy with the FULL scale-window layout and source half stride.
-            if (curN % SCALE_N_BLOCK == 0 && scaleKL1Span_ / SCALE_K_PAIR_SIZE <= MAX_SCALE_DMA_BLOCKS &&
-                (curN / SCALE_N_BLOCK) * (scaleKL1Span_ / SCALE_K_PAIR_SIZE) <= MAX_SCALE_DMA_BLOCKS) {
+            if (curN % SCALE_N_BLOCK == 0 && scaleKL1SpanB_ / SCALE_K_PAIR_SIZE <= MAX_SCALE_DMA_BLOCKS &&
+                (curN / SCALE_N_BLOCK) * (scaleKL1SpanB_ / SCALE_K_PAIR_SIZE) <= MAX_SCALE_DMA_BLOCKS) {
                 return CopyConcatScalesInL1(gmScaleA, gmScaleBLeft, curM, curN, kL1Offset, scaleL1BufId);
             }
             auto scalePair = PrepareConcatScalesInL1(gmScaleA, curM, curN, kL1Offset, scaleL1BufId);
 
             if (kL1Offset % scaleKL1_ == 0) {
                 const uint64_t curScaleKL1 = Min(scaleKL1_, k_ - kL1Offset);
-                const uint64_t scaleOffset = GetScaleBOffset(kL1Offset);
-                const uint64_t scaleSpan = GetScaleBSpan(curScaleKL1);
+                const uint64_t scaleOffset = MxScaleKOffset<BType>(kL1Offset);
+                const uint64_t scaleSpan = MxScaleKLen<BType>(curScaleKL1);
                 auto copyScaleGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{});
                 auto gmBlockScaleBLeft = gmScaleBLeft.slice(asc::te::make_coord(scaleOffset, 0),
                                                             asc::te::make_shape(scaleSpan, curN));
@@ -646,15 +635,12 @@ private:
     __aicore__ inline auto CopyAInL1(const TensorA& gmA, uint64_t curM, uint64_t curGmAKL1, uint64_t aL1BufId,
                                      uint64_t kL1Offset)
     {
-        uint64_t l1K = curGmAKL1;
-        if constexpr (NEED_A_SET_L1_K_ZERO) {
-            l1K = CeilAlign(curGmAKL1, MXFP_DIVISOR_SIZE);
-        }
+        const uint64_t l1K = CeilAlign(curGmAKL1, K_ALIGN);
         auto layoutAL1 = MakeLayoutAL1{}(curM, l1K);
         auto tensorAL1 = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::l1, AType>(l1BufferAOffset_[aL1BufId]), layoutAL1);
         auto gmBlockA = gmA.slice(asc::te::make_coord(0, kL1Offset), asc::te::make_shape(curM, curGmAKL1));
-        if constexpr (NEED_A_SET_L1_K_ZERO) {
+        if constexpr (NEED_K_ZERO_PADDING) {
             Blaze::Gemm::Tile::PadMxKAL1::PadZero(tensorAL1, gmBlockA);
         }
         CopyGmToL1WithPreAllocation(tensorAL1, gmBlockA);
@@ -665,15 +651,12 @@ private:
     __aicore__ inline auto CopyBInL1(const TensorB& gmB, uint64_t curN, uint64_t curGmBKL1, uint64_t bL1BufId,
                                      uint64_t kL1Offset)
     {
-        uint64_t l1K = curGmBKL1;
-        if constexpr (NEED_B_SET_L1_K_ZERO) {
-            l1K = CeilAlign(curGmBKL1, MXFP_DIVISOR_SIZE);
-        }
+        const uint64_t l1K = CeilAlign(curGmBKL1, K_ALIGN);
         auto layoutBL1 = MakeLayoutBL1{}(l1K, curN);
         auto tensorBL1 = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::l1, BType>(l1BufferBOffset_[bL1BufId]), layoutBL1);
         auto gmBlockB = gmB.slice(asc::te::make_coord(kL1Offset, 0), asc::te::make_shape(curGmBKL1, curN));
-        if constexpr (NEED_B_SET_L1_K_ZERO) {
+        if constexpr (NEED_K_ZERO_PADDING) {
             Blaze::Gemm::Tile::PadMxKBL1::PadZero(tensorBL1, gmBlockB);
         }
         CopyGmToL1WithPreAllocation(tensorBL1, gmBlockB);
@@ -684,16 +667,13 @@ private:
     __aicore__ inline auto CopyConcatBInL1(TensorB gmBLeft, uint64_t curN, uint64_t curGmBKL1, uint64_t bL1BufId,
                                            uint64_t kL1Offset)
     {
-        uint64_t l1K = curGmBKL1;
-        if constexpr (NEED_B_SET_L1_K_ZERO) {
-            l1K = CeilAlign(curGmBKL1, MXFP_DIVISOR_SIZE);
-        }
+        const uint64_t l1K = CeilAlign(curGmBKL1, K_ALIGN);
         const uint64_t concatN = curN * CONCAT_N_FACTOR;
         auto layoutBL1 = MakeLayoutBL1{}(l1K, concatN);
         auto tensorBL1 = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::l1, BType>(l1BufferBOffset_[bL1BufId]), layoutBL1);
         auto gmBlockBLeft = gmBLeft.slice(asc::te::make_coord(kL1Offset, 0), asc::te::make_shape(curGmBKL1, curN));
-        if constexpr (NEED_B_SET_L1_K_ZERO) {
+        if constexpr (NEED_K_ZERO_PADDING) {
             Blaze::Gemm::Tile::PadMxKBL1::PadZero(tensorBL1, gmBlockBLeft);
         }
         // Preserve custom CopyConcatGM2L1 overloads for single-source views,
@@ -710,10 +690,7 @@ private:
         if constexpr (!HasDualSource || !IsWeightNz<LayoutB>::value) {
             return CopyConcatBInL1(gmBLeft, curN, curGmBKL1, bL1BufId, kL1Offset);
         } else {
-            uint64_t l1K = curGmBKL1;
-            if constexpr (NEED_B_SET_L1_K_ZERO) {
-                l1K = CeilAlign(curGmBKL1, MXFP_DIVISOR_SIZE);
-            }
+            const uint64_t l1K = CeilAlign(curGmBKL1, K_ALIGN);
             const uint64_t concatN = curN * CONCAT_N_FACTOR;
             auto layoutBL1 = MakeLayoutBL1{}(l1K, concatN);
             auto tensorBL1 = asc::te::make_tensor(
@@ -724,7 +701,7 @@ private:
             auto tensorBL1Right = tensorBL1.slice(asc::te::make_coord(0, curN), asc::te::make_shape(l1K, curN));
             auto gmBlockBRight = gmBRight.slice(asc::te::make_coord(kL1Offset, 0),
                                                 asc::te::make_shape(curGmBKL1, curN));
-            if constexpr (NEED_B_SET_L1_K_ZERO) {
+            if constexpr (NEED_K_ZERO_PADDING) {
                 Blaze::Gemm::Tile::PadMxKBL1::PadZero(tensorBL1Left, gmBlockBLeft);
                 Blaze::Gemm::Tile::PadMxKBL1::PadZero(tensorBL1Right, gmBlockBRight);
             }
@@ -766,7 +743,7 @@ private:
                                        asc::te::make_shape(CeilAlign(partial.rows, static_cast<int64_t>(SPLIT_M_ALIGN)),
                                                            DUAL_LEVEL_L0_BASE_N));
             RunDualLevelMicro(tensorAL1, tensorBL1, tensorScaleAL1, tensorScaleBL1, partial.m, partial.n, partial.rows,
-                              partial.cols, segmentK, GetScaleOffset(kStart % scaleKL1_), target, channel);
+                              partial.cols, segmentK, MxScaleKOffset<AType>(kStart % scaleKL1_), target, channel);
         }
     }
 
@@ -778,18 +755,18 @@ private:
                                    uint64_t curGmBKL1, uint64_t scaleL1BufId, uint64_t absKStartA, uint64_t absKStartB,
                                    uint64_t kaL1Offset, uint64_t kbL1Offset)
     {
-        uint64_t l1Ka = NEED_A_SET_L1_K_ZERO ? CeilAlign(curGmAKL1, MXFP_DIVISOR_SIZE) : curGmAKL1;
-        uint64_t l1Kb = NEED_B_SET_L1_K_ZERO ? CeilAlign(curGmBKL1, MXFP_DIVISOR_SIZE) : curGmBKL1;
+        uint64_t l1Ka = CeilAlign(curGmAKL1, K_ALIGN);
+        uint64_t l1Kb = CeilAlign(curGmBKL1, K_ALIGN);
 
         // Match the actual A/B L1 layouts built by conditional MX K padding, especially for split-K tails.
         uint64_t minPadKL1 = Min(l1Ka, l1Kb);
         uint64_t minGmKL1 = Min(curGmAKL1, curGmBKL1);
-        uint64_t scaleBaseA = GetScaleOffset(absKStartA % scaleKL1_);
-        uint64_t scaleBaseB = GetScaleBOffset(absKStartB % scaleKL1_);
+        uint64_t scaleBaseA = MxScaleKOffset<AType>(absKStartA % scaleKL1_);
+        uint64_t scaleBaseB = MxScaleKOffset<BType>(absKStartB % scaleKL1_);
         auto tensorBlockScaleAL1 = tensorScaleAL1.slice(asc::te::make_coord(0, scaleBaseA),
-                                                        asc::te::make_shape(curM, GetScaleSpan(curGmAKL1)));
+                                                        asc::te::make_shape(curM, MxScaleKLen<AType>(curGmAKL1)));
         auto tensorBlockScaleBL1 = tensorScaleBL1.slice(asc::te::make_coord(scaleBaseB, 0),
-                                                        asc::te::make_shape(GetScaleBSpan(curGmBKL1), curN));
+                                                        asc::te::make_shape(MxScaleKLen<BType>(curGmBKL1), curN));
         uint64_t biasNAlign = CeilAlign(curN, BLOCK_CUBE);
         auto layoutBt = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, biasNAlign);
         auto tensorBt = asc::te::make_tensor(
@@ -807,10 +784,10 @@ private:
         for (uint64_t kL0Offset = 0; kL0Offset < minGmKL1; kL0Offset += baseK_) {
             uint64_t curKL0 = (kL0Offset + baseK_ > minPadKL1) ? (minPadKL1 - kL0Offset) : baseK_;
             uint64_t absKOffset = absKStartA + kaL1Offset + kL0Offset;
-            uint64_t scaleOffsetA = GetScaleOffset(kaL1Offset + kL0Offset);
-            uint64_t scaleOffsetB = GetScaleBOffset(kbL1Offset + kL0Offset);
-            uint64_t curKL0ScaleSpan = GetScaleSpan(curKL0);
-            uint64_t curKL0ScaleBSpan = GetScaleBSpan(curKL0);
+            uint64_t scaleOffsetA = MxScaleKOffset<AType>(kaL1Offset + kL0Offset);
+            uint64_t scaleOffsetB = MxScaleKOffset<BType>(kbL1Offset + kL0Offset);
+            uint64_t curKL0ScaleSpan = MxScaleKLen<AType>(curKL0);
+            uint64_t curKL0ScaleBSpan = MxScaleKLen<BType>(curKL0);
             bool needBiasThisIter = NeedBias(absKOffset);
             uint64_t l0Offset = halfL0Size * (l0PingPong_ & 1UL);
             uint16_t mte1WaitMFlag = static_cast<uint16_t>((l0PingPong_ & 1UL) + M_MTE1_FLAG_0);
@@ -824,8 +801,8 @@ private:
             asc::te::copy(copyL12L0A, tensorAL0, tensorBlockAL1);
 
             auto tensorScaleAL0 = asc::te::make_tensor(
-                asc::te::make_mem_ptr<asc::te::location::l0scalea, fp8_e8m0_t>(l0Offset >> 4),
-                asc::te::make_frame_layout<asc::te::zz_layout_ptn, AscendC::Std::Int<SCALE_C0>>(curM, curKL0ScaleSpan));
+                asc::te::make_mem_ptr<asc::te::location::l0scalea, ScaleAType>(l0Offset / GetScaleDivisor<AType>()),
+                asc::te::make_frame_layout<asc::te::zz_layout_ptn, ScaleALayoutC0>(curM, curKL0ScaleSpan));
             asc::te::copy(copyL12L0ScaleA, tensorScaleAL0,
                           tensorBlockScaleAL1.slice(asc::te::make_coord(0, scaleOffsetA),
                                                     asc::te::make_shape(curM, curKL0ScaleSpan)));
@@ -853,7 +830,7 @@ private:
 
             asc::te::mmad_params mmadParams;
             mmadParams.m = static_cast<uint16_t>(curM);
-            mmadParams.k = static_cast<uint16_t>(CeilAlign(curKL0, MX_MMAD_K_ALIGNMENT));
+            mmadParams.k = static_cast<uint16_t>(curKL0);
             mmadParams.n = static_cast<uint16_t>(curN);
             mmadParams.unit_flag = (absKOffset + curKL0 >= k_) ? asc::te::unit_flag_mode::enable_update :
                                                                  asc::te::unit_flag_mode::enable_keep;
@@ -1182,7 +1159,8 @@ private:
     uint64_t kAL1_{1};
     uint64_t kBL1_{1};
     uint64_t scaleKL1_{1};
-    uint64_t scaleKL1Span_{1};
+    uint64_t scaleKL1SpanA_{1};
+    uint64_t scaleKL1SpanB_{1};
     uint64_t baseM_{16};
     uint64_t baseN_{16};
     uint64_t baseK_{16};

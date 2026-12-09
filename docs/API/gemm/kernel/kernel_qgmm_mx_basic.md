@@ -30,25 +30,25 @@ ActivationQuant 标签保持原融合核语义，不对最后一组启用 tail s
 组被更小 N 子块重叠写入。
 
 ### Scale 类型
-普通 MXFP4/MXFP8 路径的 ScaleA/ScaleB 按 `fp8_e8m0_t` 解释；
-原地累加的 HiFloat4 B 使用 `MxScaleType<BType>`，即 `AscendC::hif4_scale`。
+ScaleA/ScaleB 分别由 A/B 类型决定：MXFP4/MXFP8 使用 `fp8_e8m0_t`，每 K64 使用两个 scale；
+HiF4 使用 32 位 `AscendC::hif4_scale`，每 K64 使用一个 scale。
 
 ### Dtype / Format 静态校验
 Kernel 编译期通过 `static_assert` 校验模板组合：
 
-- 默认覆盖模式下，`AType` / `BType` 支持同位宽的 MXFP8 组合（`fp8_e4m3fn_t`、`fp8_e5m2_t`）、MXFP4 组合（`fp4x2_e2m1_t`、`fp4x2_e1m2_t`），以及 `AType=fp8_e4m3fn_t`、`BType=fp4x2_e2m1_t` 的 MXA8W4 组合。
-- `CType` 支持 `half`、`bfloat16_t`、`float`；同位宽 MXFP8/MXFP4 组合及原地累加模式的 `BiasType` 为 `float`，覆盖模式 MXA8W4 组合的 `BiasType` 支持 `half`、`bfloat16_t`、`float`。
+- 默认覆盖模式下，`AType` / `BType` 支持同位宽的 MXFP8 组合（`fp8_e4m3fn_t`、`fp8_e5m2_t`）、MXFP4 组合（`fp4x2_e2m1_t`、`fp4x2_e1m2_t`）、HiF4×HiF4 组合，以及 `AType=fp8_e4m3fn_t`、`BType=fp4x2_e2m1_t` 或 `hifloat4x2_t` 的 MXA8W4 / MxA8HiF4 组合。
+- `CType` 支持 `half`、`bfloat16_t`、`float`；同位宽 MXFP8/MXFP4、HiF4×HiF4 组合及原地累加模式的 `BiasType` 为 `float`，覆盖模式 MXA8W4 / MxA8HiF4 组合的 `BiasType` 支持 `half`、`bfloat16_t`、`float`。
 - `LayoutA` 仅支持 `nd_ext_layout_ptn`、`dn_ext_layout_ptn`。
 - `LayoutB` 仅支持 `nd_ext_layout_ptn`、`dn_ext_layout_ptn`、`nz_layout_ptn`、`zn_layout_ptn`。
 - `LayoutC` / `LayoutBias` 支持 ND 类布局，不支持 `nz_layout_ptn`、`zn_layout_ptn`。
 
-原生 MXA8W4 覆盖路径仅支持 9201/9202 架构，并要求以下布局：
+HiF4 类型及原生 MXA8W4 覆盖路径仅支持 9201/9202 架构。MXA8W4 / MxA8HiF4 覆盖路径要求以下布局：
 
 - `LayoutA` 为 `nd_ext_layout_ptn`，对应非转置 ND A。
 - `LayoutB` 为 `zn_layout_ptn`，对应转置 FRACTAL_NZ B。
-- `LayoutScaleB` 为 `scaleb_dn_layout_ptn`，对应 DN E8M0 ScaleB。
+- `LayoutScaleB` 为 `scaleb_dn_layout_ptn`，对应 DN ScaleB；MXA8W4 使用 E8M0，MxA8HiF4 使用 `hif4_scale`。
 
-NZ 权重的组间偏移按 B 的位宽与 C0 计算，FP4 按每字节两个元素换算地址偏移。
+NZ 权重的组间偏移按 B 的位宽与 C0 计算，FP4/HiF4 按每字节两个元素换算地址偏移。
 
 ### 原地累加模式
 

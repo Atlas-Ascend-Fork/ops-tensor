@@ -77,11 +77,6 @@ constexpr uint32_t A_L2_CACHE_DISABLE = 1U;
 constexpr uint32_t B_L2_CACHE_DISABLE = 2U;
 constexpr uint32_t ALL_L2_CACHE_DISABLE = 3U;
 constexpr uint64_t MXFP_DIVISOR_SIZE = 64UL;
-#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
-constexpr uint64_t MX_MMAD_K_ALIGNMENT = 2UL;
-#else
-constexpr uint64_t MX_MMAD_K_ALIGNMENT = 64UL;
-#endif
 constexpr uint64_t MXFP_MULTI_BASE_SIZE = 2UL;
 constexpr uint64_t BLOCK_CUBE = 16UL;
 
@@ -324,6 +319,12 @@ __aicore__ inline constexpr uint64_t MxScaleKLen(uint64_t k)
         return (Align64(k) >> ALIGN_64_BYTES_SHIFT);
     }
     return (Align64(k) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+}
+
+template <typename T>
+__aicore__ inline constexpr uint64_t MxScaleKOffset(uint64_t kOffset)
+{
+    return (kOffset >> MXFP_DIVISOR_SHIFT) * GetScaleC0<T>();
 }
 
 template <typename T>

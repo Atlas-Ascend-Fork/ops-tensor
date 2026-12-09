@@ -172,16 +172,19 @@ public:
                                            (AscendC::Std::is_same_v<BType, fp4x2_e2m1_t> || IsHif4<BType>());
     static constexpr bool IS_SAME_WIDTH_INPUT = (IsFp4<AType>() && !IsHif4<AType>() && IsFp4<BType>() &&
                                                  !IsHif4<BType>()) ||
-                                                (IsFp8<AType>() && IsFp8<BType>());
+                                                (IsFp8<AType>() && IsFp8<BType>()) ||
+                                                (IsHif4<AType>() && IsHif4<BType>());
     static constexpr bool IS_MX_A8W4 = BlockMmad::IS_MX_A8W4;
+    using ScaleAType = MxScaleType<AType>;
     using ScaleBType = MxScaleType<BType>;
     static_assert(IS_SAME_WIDTH_INPUT || IS_MX_A8W4 || (ENABLE_INPLACE_ADD && IS_MIXED_INPUT),
                   "QGMM MX requires same-width inputs, ND A / ZN B / DN scaleB MXA8W4, or FP8 x FP4/HIF4 inplace add.");
-    static_assert(!ENABLE_INPLACE_ADD || ((IS_MIXED_INPUT || (ENABLE_ATOMIC_ADD && IS_SAME_WIDTH_INPUT)) &&
-                                          AscendC::Std::is_same_v<CType, float> &&
-                                          AscendC::Std::is_same_v<LayoutA, asc::te::dn_ext_layout_ptn> &&
-                                          AscendC::Std::is_same_v<LayoutB, asc::te::nd_ext_layout_ptn> &&
-                                          AscendC::Std::is_same_v<LayoutC, asc::te::nd_ext_layout_ptn>),
+    static_assert(!ENABLE_INPLACE_ADD ||
+                      ((IS_MIXED_INPUT || (ENABLE_ATOMIC_ADD && IS_SAME_WIDTH_INPUT && !IsHif4<AType>())) &&
+                       AscendC::Std::is_same_v<CType, float> &&
+                       AscendC::Std::is_same_v<LayoutA, asc::te::dn_ext_layout_ptn> &&
+                       AscendC::Std::is_same_v<LayoutB, asc::te::nd_ext_layout_ptn> &&
+                       AscendC::Std::is_same_v<LayoutC, asc::te::nd_ext_layout_ptn>),
                   "QGMM MX inplace add requires FP8 x FP4/HIF4 or atomic add with MX A8W8 or MX A4W4. "
                   "Use DN A, ND B/C, and FP32 C.");
     static_assert(AscendC::Std::is_one_of_v<CType, half, bfloat16_t, float>,
@@ -258,9 +261,9 @@ private:
     using MakeLayoutA = asc::te::frame_layout_format<LayoutA, AscendC::Std::Int<C0_SIZE>>;
     using MakeLayoutB = asc::te::frame_layout_format<LayoutB, AscendC::Std::Int<C0_SIZE_B>>;
     using MakeLayoutC = asc::te::frame_layout_format<LayoutC, AscendC::Std::Int<asc::te::c0_element<CType>>>;
-    using MakeLayoutScaleA = AscendC::Std::conditional_t<
-        TRANS_A, asc::te::frame_layout_format<asc::te::scalea_dn_layout_ptn, AscendC::Std::Int<SCALE_C0>>,
-        asc::te::frame_layout_format<asc::te::scalea_nd_layout_ptn, AscendC::Std::Int<SCALE_C0>>>;
+    using LayoutScaleA = AscendC::Std::conditional_t<TRANS_A, asc::te::scalea_dn_layout_ptn,
+                                                     asc::te::scalea_nd_layout_ptn>;
+    using MakeLayoutScaleA = asc::te::frame_layout_format<LayoutScaleA, AscendC::Std::Int<GetScaleC0<AType>()>>;
     using MakeLayoutScaleB = asc::te::frame_layout_format<LayoutScaleB, AscendC::Std::Int<GetScaleC0<BType>()>>;
 
     __aicore__ inline void SetSchedulerTailAlign(BlockScheduler& scheduler)
@@ -429,7 +432,7 @@ private:
         aBasePtr_ = reinterpret_cast<__gm__ AType*>(params.mmadParams.aGmAddr);
         bBasePtr_ = reinterpret_cast<__gm__ BType*>(params.mmadParams.bGmAddr);
         cBasePtr_ = reinterpret_cast<__gm__ CType*>(params.mmadParams.cGmAddr);
-        scaleABasePtr_ = reinterpret_cast<__gm__ fp8_e8m0_t*>(params.mmadParams.scaleAGmAddr);
+        scaleABasePtr_ = reinterpret_cast<__gm__ ScaleAType*>(params.mmadParams.scaleAGmAddr);
         scaleBBasePtr_ = reinterpret_cast<__gm__ ScaleBType*>(params.mmadParams.scaleBGmAddr);
         singleW_ = params.gmmParams.singleW == 1;
         if (gmmParams.isBias == 1) {
@@ -542,44 +545,34 @@ private:
         const int64_t prevSplitOffset = preOffset_ - (TRANS_A ? k : m);
         if constexpr (!TRANS_A) {
             aOffset_ = IsFp4<AType>() ? ((prevSplitOffset * k) >> 1) : (prevSplitOffset * k);
-            const int64_t scaleK = GetScaleK(k);
             if (singleW_) {
                 bOffset_ = perGroupBOffset_ * static_cast<int64_t>(groupIdx);
                 if constexpr (IsFp4<BType>()) {
                     bOffset_ >>= 1;
                 }
+                const int64_t scaleKB = MxScaleKLen<BType>(k);
                 if constexpr (SCALE_NZ) {
                     scaleBOffset_ = static_cast<int64_t>(
-                        CalScaleNZGmAddrOffset(TRANS_B, static_cast<int64_t>(groupIdx), n, scaleK));
+                        CalScaleNZGmAddrOffset(TRANS_B, static_cast<int64_t>(groupIdx), n, scaleKB));
                 } else {
-                    scaleBOffset_ = static_cast<int64_t>(groupIdx) * n * scaleK;
+                    scaleBOffset_ = static_cast<int64_t>(groupIdx) * n * scaleKB;
                 }
             } else {
                 bOffset_ = 0;
                 scaleBOffset_ = 0;
             }
-            scaleAOffset_ = prevSplitOffset * scaleK;
+            scaleAOffset_ = prevSplitOffset * MxScaleKLen<AType>(k);
             cOffset_ = prevSplitOffset * n;
         } else {
             aOffset_ = IsFp4<AType>() ? ((m * prevSplitOffset) >> 1) : (m * prevSplitOffset);
             bOffset_ = IsFp4<BType>() ? ((n * prevSplitOffset) >> 1) : (n * prevSplitOffset);
-            const int64_t transScaleGroupOffset = prevSplitOffset >> MXFP_DIVISOR_SHIFT;
-            const int64_t transScaleStart = (transScaleGroupOffset + static_cast<int64_t>(groupIdx))
-                                            << MXFP_MULTI_BASE_SHIFT;
-            scaleAOffset_ = m * transScaleStart;
-            scaleBOffset_ = n * transScaleStart;
-            if constexpr (IsHif4<BType>()) {
-                // HiFloat4 has one hif4_scale per K64 group; FP8 has two scale elements.
-                scaleBOffset_ >>= 1;
-            }
+            // Split-K reserves an extra K64 scale group per preceding group.
+            const int64_t scaleGroupStart = (prevSplitOffset >> MXFP_DIVISOR_SHIFT) + groupIdx;
+            scaleAOffset_ = m * scaleGroupStart * GetScaleC0<AType>();
+            scaleBOffset_ = n * scaleGroupStart * GetScaleC0<BType>();
             cOffset_ = static_cast<int64_t>(groupIdx) * m * n;
         }
         biasOffset_ = static_cast<int64_t>(groupIdx) * n;
-    }
-
-    __aicore__ inline int64_t GetScaleK(int64_t k) const
-    {
-        return ((k + MXFP_DIVISOR_SIZE - 1) >> MXFP_DIVISOR_SHIFT) << MXFP_MULTI_BASE_SHIFT;
     }
 
     template <bool isLastGroupAndNeedSplit, bool UseUb = ENABLE_UB_INPLACE_ADD>
@@ -619,11 +612,11 @@ private:
         const int64_t problemM = asc::te::get<MNK_M>(problemShape_);
         const int64_t problemN = asc::te::get<MNK_N>(problemShape_);
         const int64_t problemK = asc::te::get<MNK_K>(problemShape_);
-        const int64_t scaleK = GetScaleK(problemK);
-        const int64_t scaleKB = static_cast<int64_t>(MxScaleKLen<BType>(static_cast<uint64_t>(problemK)));
+        const int64_t scaleKA = MxScaleKLen<AType>(problemK);
+        const int64_t scaleKB = MxScaleKLen<BType>(problemK);
         const int64_t baseN = static_cast<int64_t>(baseN_);
         auto layoutA = MakeLayoutA{}(problemM, problemK);
-        auto layoutScaleA = MakeLayoutScaleA{}(problemM, scaleK);
+        auto layoutScaleA = MakeLayoutScaleA{}(problemM, scaleKA);
         auto layoutB = MakeLayoutB{}(problemK, problemN);
         auto layoutScaleB = MakeLayoutScaleB{}(scaleKB, problemN);
         auto layoutC = MakeLayoutC{}(problemM, problemN);
@@ -638,7 +631,7 @@ private:
                          scaleBOffset_;
         auto gmScaleB = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(scaleBPtr), layoutScaleB);
         auto gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cBasePtr_ + cOffset_), layoutC);
-        if constexpr (ENABLE_ATOMIC_ADD && IS_SAME_WIDTH_INPUT) {
+        if constexpr (ENABLE_ATOMIC_ADD && IS_SAME_WIDTH_INPUT && !IsHif4<AType>()) {
             gmC.set_l2_cache_hint(asc::te::cache_mode::disable);
         }
         auto biasPtr = isBias_ ? (biasBasePtr_ + biasOffset_) : nullptr;
@@ -667,15 +660,12 @@ private:
 
             auto gmBlockA = gmA.slice(asc::te::make_coord(mPos, static_cast<int64_t>(0)),
                                       asc::te::make_shape(blockM, blockK));
-            auto gmBlockScaleA = gmScaleA.slice(asc::te::make_coord(mPos, static_cast<int64_t>(0)),
-                                                asc::te::make_shape(blockM, scaleK));
+            const int64_t scaleMPos = GetScaleGmPos<IsHif4<AType>(), LayoutScaleA>(mPos);
+            auto gmBlockScaleA = gmScaleA.slice(asc::te::make_coord(scaleMPos, static_cast<int64_t>(0)),
+                                                asc::te::make_shape(blockM, scaleKA));
             auto gmBlockB = gmB.slice(asc::te::make_coord(static_cast<int64_t>(0), nPos),
                                       asc::te::make_shape(blockK, blockN));
-            // HiF4 ND scales store Ea/Eb and Ec as two B16 rows, as emitted by QuantHiF4.
-            const int64_t scaleNPos = IsHif4<BType>() &&
-                                              AscendC::Std::is_same_v<LayoutScaleB, asc::te::scaleb_nd_layout_ptn> ?
-                                          (nPos >> 1) :
-                                          nPos;
+            const int64_t scaleNPos = GetScaleGmPos<IsHif4<BType>(), LayoutScaleB>(nPos);
             auto gmBlockScaleB = gmScaleB.slice(asc::te::make_coord(static_cast<int64_t>(0), scaleNPos),
                                                 asc::te::make_shape(scaleKB, blockN));
             auto gmBlockBias = gmBias.slice(asc::te::make_coord(static_cast<int64_t>(0), nPos),
@@ -744,7 +734,7 @@ private:
     __gm__ BType* bBasePtr_{nullptr};
     __gm__ CType* cBasePtr_{nullptr};
     __gm__ BiasType* biasBasePtr_{nullptr};
-    __gm__ fp8_e8m0_t* scaleABasePtr_{nullptr};
+    __gm__ ScaleAType* scaleABasePtr_{nullptr};
     __gm__ ScaleBType* scaleBBasePtr_{nullptr};
 
     int64_t preOffset_{0};

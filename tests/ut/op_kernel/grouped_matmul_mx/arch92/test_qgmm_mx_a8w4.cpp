@@ -19,6 +19,7 @@
 #include "tikicpulib.h"
 #include "quant_grouped_matmul/quant_grouped_matmul_mx.h"
 #include "quant_grouped_matmul/gmm_fixpipe_quant.h"
+#include "qgmm_mx_test_utils.h"
 
 namespace QgmmMxA8W4Test {
 constexpr uint32_t BLOCK_NUM = 1U;
@@ -36,22 +37,7 @@ constexpr std::array<uint8_t, 3> PACKED_WEIGHTS = {0x22U, 0x44U, 0x55U};
 constexpr std::array<uint16_t, 3> HALF_BIASES = {0x3c00U, 0x4000U, 0x4200U};
 constexpr std::array<uint16_t, 3> BFLOAT16_BIASES = {0x3f80U, 0x4000U, 0x4040U};
 
-class GmBuffer {
-public:
-    explicit GmBuffer(size_t bytes) : data_(static_cast<GM_ADDR>(AscendC::GmAlloc(bytes))) {}
-    ~GmBuffer()
-    {
-        if (data_ != nullptr) {
-            AscendC::GmFree(data_);
-        }
-    }
-    GmBuffer(const GmBuffer&) = delete;
-    GmBuffer& operator=(const GmBuffer&) = delete;
-    GM_ADDR Get() const { return data_; }
-
-private:
-    GM_ADDR data_;
-};
+using QgmmMxTest::GmBuffer;
 
 template <class BiasType_>
 void FillBias(GM_ADDR address, size_t groupCount, int64_t n)
@@ -168,6 +154,7 @@ void RunCase(const std::vector<int64_t>& groupM, int64_t n, int64_t k, bool hasB
                               buffers.groupList.Get(), buffers.tiling.Get()));
     CheckOutput(reinterpret_cast<const float*>(buffers.c.Get()), t, groupM);
 }
+
 } // namespace QgmmMxA8W4Test
 
 TEST(QgmmMxA8W4KernelTest, LengthGroupsWithTailAndNoBias)
@@ -188,6 +175,16 @@ TEST(QgmmMxA8W4KernelTest, LengthGroupsBfloat16BiasAndL0cDoubleBuffer)
 TEST(QgmmMxA8W4KernelTest, OffsetGroupsFloatBias) { QgmmMxA8W4Test::RunCase<float>({1, 15}, 80, 128, true, 0, 2); }
 
 TEST(QgmmMxA8W4KernelTest, ShortKTailReusesL0A) { QgmmMxA8W4Test::RunCase<float>({16}, 32, 258, false, 1, 1); }
+
+TEST(QgmmMxA8W4KernelTest, OddKTailWithNonzeroWeightPadding)
+{
+    QgmmMxA8W4Test::RunCase<float>({16, 9}, 32, 65, false, 1, 1);
+}
+
+TEST(QgmmMxA8W4KernelTest, OddKTailWithBiasAndNonzeroWeightPadding)
+{
+    QgmmMxA8W4Test::RunCase<float>({16, 9}, 32, 65, true, 1, 1);
+}
 
 TEST(GmmFixpipeQuantAscend960Test, PerGroupNzSingleAivSmoke)
 {
