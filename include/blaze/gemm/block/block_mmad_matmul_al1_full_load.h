@@ -237,7 +237,16 @@ private:
     __aicore__ inline void CopyOutFromL0C2UB(TensorUB& tensorC, TensorL0C& tensorL0C, uint64_t tileN, uint64_t curM)
     {
         asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_update};
-        uint64_t tileNAlign = Blaze::Gemm::GetFixpipeRowPitch<CType, AType, FUSED_OP_TYPE>(tileN);
+        // Row-pitch granularity: the element granularity for the fp32-acc + non-fp32-x1 add/mul
+        // flow, the acc dtype's natural c0 granularity otherwise. Keep in sync with the equivalent
+        // selection in block_mmad_matmul_bl1_full_load.h and block_mmad_matmul_fixpipe_opti.h.
+        constexpr uint64_t ubPitchGran = (AscendC::IsSameType<CType, float>::value &&
+                                          !AscendC::IsSameType<AType, float>::value &&
+                                          (FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_ADD ||
+                                           FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_MUL)) ?
+                                             static_cast<uint64_t>(asc::te::c0_element<AType>) :
+                                             static_cast<uint64_t>(asc::te::c0_element<CType>);
+        uint64_t tileNAlign = Blaze::Gemm::CeilAlign(tileN, ubPitchGran);
         auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(
             Blaze::Gemm::CeilAlign(curM, SPLIT_M_ALIGN), tileNAlign);
         auto ubTensor = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub>(tensorC.data().get()),

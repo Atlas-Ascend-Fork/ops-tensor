@@ -339,7 +339,16 @@ private:
     {
         asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_update};
         // The double-buffer slots below stay fixed at half-UB boundaries, unaffected by the row pitch.
-        uint64_t tileNAlign = Blaze::Gemm::GetFixpipeRowPitch<CType, AType, FUSED_OP_TYPE>(tileN);
+        // Row-pitch granularity: the element granularity for the fp32-acc + non-fp32-x1 add/mul
+        // flow, the acc dtype's natural c0 granularity otherwise. Keep in sync with the equivalent
+        // selection in block_mmad_matmul_al1_full_load.h and block_mmad_matmul_fixpipe_opti.h.
+        constexpr uint64_t ubPitchGran = (AscendC::IsSameType<CType, float>::value &&
+                                          !AscendC::IsSameType<AType, float>::value &&
+                                          (FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_ADD ||
+                                           FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_MUL)) ?
+                                             static_cast<uint64_t>(asc::te::c0_element<AType>) :
+                                             static_cast<uint64_t>(asc::te::c0_element<CType>);
+        uint64_t tileNAlign = Blaze::Gemm::CeilAlign(tileN, ubPitchGran);
         auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(
             Blaze::Gemm::CeilAlign(curM, SPLIT_M_ALIGN), tileNAlign);
         constexpr int64_t ubHalfElems = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE / sizeof(CType) /

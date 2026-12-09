@@ -83,7 +83,7 @@ public:
         uint64_t splitM{0};
         uint8_t ubDB{1};
         uint64_t rowStride{0};
-        // Unconsumed legacy Params slot: the row pitch is derived in-band by GetFixpipeRowPitch;
+        // Unconsumed legacy Params slot: the row pitch is derived at the fixpipe copy site;
         // the field is kept for positional initializers that still provide it.
         uint32_t ubPitchGran{0};
     };
@@ -370,8 +370,16 @@ private:
     {
         using TensorUbType = asc::te::get_attribute_element_type<typename TensorUB::element_type*>;
         asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_update};
-        uint64_t tileNAlign = Blaze::Gemm::GetFixpipeRowPitch<TensorUbType, AType, DispatchPolicy::FUSED_OP_TYPE>(
-            tileN);
+        // Row-pitch granularity: the element granularity for the fp32-acc + non-fp32-x1 add/mul
+        // flow, the acc dtype's natural c0 granularity otherwise. Keep in sync with the equivalent
+        // selection in block_mmad_matmul_al1_full_load.h and block_mmad_matmul_bl1_full_load.h.
+        constexpr uint64_t ubPitchGran = (AscendC::IsSameType<TensorUbType, float>::value &&
+                                          !AscendC::IsSameType<AType, float>::value &&
+                                          (DispatchPolicy::FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_ADD ||
+                                           DispatchPolicy::FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_MUL)) ?
+                                             static_cast<uint64_t>(asc::te::c0_element<AType>) :
+                                             static_cast<uint64_t>(asc::te::c0_element<TensorUbType>);
+        uint64_t tileNAlign = Blaze::Gemm::CeilAlign(tileN, ubPitchGran);
         auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(
             Blaze::Gemm::CeilAlign(curM, SPLIT_M_ALIGN), tileNAlign);
         constexpr int64_t totalUbElems = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE / sizeof(TensorUbType));
