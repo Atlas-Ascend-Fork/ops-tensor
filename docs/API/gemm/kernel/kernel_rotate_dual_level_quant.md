@@ -48,12 +48,15 @@ $$
 | 字段 | 设置方式 |
 | --- | --- |
 | `problemShape` | 传入原始形状和每组物理旋转矩阵数 |
-| `mmadParams` | 传入输入和 rotation 的 GM 地址。`oriK`、`nL1`、`nL0` 均为 `K`。`mL1=mL0` 为 Cube 行块，`kL1=K`，`kL0` 根据 L0B 双缓冲容量选取。设置 `splitM=1`，用 `ubPitchGran` 指定输入行跨度的对齐粒度。 |
-| `schedulerParams` | 按原始行及 512 列一级块调度，Scheduler 的 N 切块填 512。分组模式设置 `groupType=0`、`groupNum=E`、`initialM=M`，打开单 X、单 Weight、单 Y，使用连续 ND 权重。 |
+| `mmadParams` | 传入输入和 rotation 的 GM 地址。`oriK`、`nL1`、`nL0` 均为 `K`。`mL1` 为调度行数，`mL0` 为 Cube 基本块行数，`kL1=K`，`kL0` 根据 L0B 双缓冲容量选取。设置 `splitM=1`。BF16 Fixpipe 的行跨度按 16 个元素对齐。 |
+| `schedulerParams` | 分组模式设置 `groupType=0`、`groupNum=E`，打开单 X、单 Weight、单 Y，使用连续 ND 权重。折叠面板设置 `baseN=K`、`initialM=M*(N/K)`，完整块设置 `baseN=512`、`initialM=M`。 |
+| `foldedGroupPanels` | 普通和分组模式的共享旋转均可设为 `true`，默认值 `false` 选择完整一级块。组装参数时将同一值写入 `epilogueParams.level0.rqPanels`。折叠时 `mmadParams.mL1` 以 K 宽折叠行为单位，`problemShape` 及 `epilogueParams.mx.problemShape` 均取原始形状。分组调度器的 `schedulerParams.matrixView` 对应取 `BatchTransposedA`（折叠）或 `Matrix`（完整一级块）。 |
 | `groupListGmAddr` | 分组列表的 GM 地址，仅分组模式使用 |
 | `epilogueParams` | `mx` 配置二级量化，`level0` 配置一级归一化和可选 clamp |
 
 ### Epilogue 参数
+
+Kernel 统一通过 `operator()(blockShape, blockCoord)` 提交后处理。折叠模式的普通面板形状为 `(折叠行数, K, K, 1)`，坐标 M 是折叠行起点。需要逐片收集的组尾形状为 `(1, 有效列数, K, 1)`，有效列数大于 K，坐标 M、N 是原始矩阵的行列起点。
 
 - `mx` 的 `outGmAddr`、`scaleGmAddr` 分别指向量化数据和二级尺度。`problemShape` 与 Kernel 一致，`axis` 选择尾轴，`ubDB` 与 `mmadParams` 一致，`splitM=true`。Clamp 放在 `level0`，`mx.needClamp` 设为 `false`。
 - `level0.scaleGmAddr` 指向 FP32 尺度，`scalesPerRow=ceil(N/512)`，`rotK=K`。`tileRows` 取单 AIV 所需行容量。`alpha` 为 BF16 标量，取值在 `(0,1)` 内时将 `needClamp` 设为 `true`。
@@ -62,29 +65,26 @@ $$
 
 ### UB 布局
 
-`inputPitch` 以 BF16 元素为单位，取 `K` 按 `ubPitchGran` 对齐后的值。`workspaceBase` 是每个 AIV 私有归一化区的 UB 字节偏移。`collectUbOffset` 和 `level0ScaleUbOffset` 则是相对于 `workspaceBase` 的字节偏移。
+`inputPitch` 以 BF16 元素为单位。每个 AIV 的 Fixpipe 接收槽位于 UB 起点，双槽时第二槽起点为半个 UB。一级量化直接按行将切片写入 512 列的 MX 输入区，末块按有效列补零。每个私有工作区包含 54 KiB MX 区和按 32 字节行跨度保存的 FP32 一级尺度。`workspaceBase`、`level0ScaleUbOffset` 和 `workspaceStride` 以字节计。后者为零时使用一个工作区，有两个工作区时以该跨度寻址第二个。每次 MX 最多处理 32 个一级块。
 
-以下为直调样例采用的规划，其中 `r` 表示每 AIV 的行容量。
+**直调时的折叠面板。** 普通和分组折叠面板均要求相邻 K 片在 UB 中连续存放。当前 Fixpipe 用 `GetFixpipeRowPitch` 计算 BF16 接收行跨度 `pitch = CeilAlign(rotK, 16)`，单位为 BF16 元素。直调时将 `level0.inputPitch` 设为实际的 `pitch`。支持的 K（32、64、128、256）均满足 `pitch == rotK`。
 
-| 区域 | 起点 | 容量 |
-| --- | --- | --- |
-| Fixpipe 接收槽 0 | UB 偏移 0 | `align32(r * inputPitch * 2 + 512)` 字节，含读保护 |
-| 私有 MX 区 | `workspaceBase`，紧接接收槽 0 | `NORMALIZED_WORKSPACE_BYTES`（54 KiB） |
-| K 宽片段收集区 | `workspaceBase + collectUbOffset` | `r * 512 * 2 + 512` 字节 |
-| FP32 一级尺度暂存 | `workspaceBase + level0ScaleUbOffset` | 每行 32 字节 |
-| Fixpipe 接收槽 1 | 半个 UB 的起点，仅 `ubDB=2` 时启用 | 与接收槽 0 相同 |
+普通共享旋转取 `width=min(N,512)`，折叠要求 `N % width == 0`。检查满面板及实际尾面板。对含 `r` 个折叠行的面板，两个 AIV 各接收 `ceil(r/2)` 和 `floor(r/2)` 行，两者均须为 `width/K` 的整数倍。通过边界和私有 UB 容量检查后，核 `c` 从第 `c` 个面板开始，每轮推进启动核数个面板。其余输入使用完整一级块调度。
 
-`r` 不超过 `MAX_NORMALIZED_ROWS`（32）。启用双槽时，槽 0 和全部私有区必须放入前半 UB，槽 1 必须放入后半 UB。私有区始终使用同一地址。计算中间值留在 UB，直调 Kernel 无需 GM workspace。
+**直调时的容量约束。** ops-nn 的 Host tiling 已检查工作区容量。自行组装 `GemmUniversal::Params` 时，调用方须在启动 Kernel 前校验**单个 AIV 一次回调收到的一级块总数**。完整块路径按该 AIV 本次分到的原始行数计，折叠面板路径按收到的面板所含的一级块数计。
 
-## 公共接口与执行流程
+| 一级量化私有工作区配置 | 每个 AIV 每次回调的一级块数上限 |
+| --- | ---: |
+| 单工作区，`workspaceStride=0` | 32 |
+| 双工作区，`workspaceStride` 为两个工作区起点之间的字节距离；两个工作区均在 UB 内，彼此独立且与 Fixpipe 接收槽无重叠 | 64 |
 
-```cpp
-__aicore__ inline void operator()(const Params& params);
-```
+`ubDB` 指定 Fixpipe 接收槽数。规划量化容量时，应以实际分配的私有工作区数为准。例如，完整块路径取 `N=512`、`K=64`、`splitM=1` 时，128 个原始行的调度块会向每个 AIV 分配 64 个一级块。此时须分配两个独立工作区，或将调度块缩至最多 64 个原始行。若仍用单工作区接收这 64 个一级块，后 32 块会覆盖前 32 块的旋转结果，Kernel 可能正常结束并输出错误的 FP32 一级尺度。
 
-1. 两个 AIV 为每个 Fixpipe 槽发出初始可写通知。Scheduler 给各核分配原始行和 512 列任务，分组模式按组表更新任务范围。
-2. AIC 逐次计算 `K` 列旋转块，通过 Fixpipe 将 BF16 结果按行分给两个 AIV。AIV 收集片段后归还对应槽的可写通知，空行的 AIV 也参与握手。
-3. AIV 收齐当前一级块后执行 clamp、一级归一化及二级 MX 量化，随后写回三个输出。AIC 在退出前等待各槽的最后一次归还。
+## 执行流程
+
+1. 普通和分组模式均调用 RDLQ 专用内核。普通共享旋转采用折叠切分时，AIC 使用同一旋转矩阵计算连续折叠行，AIV 在本地量化并按原始行列写出。分组折叠通过 GMM 调度器根据真实 `groupList` 以 `BatchTransposedA` 视图分派任务。若实际组尾在对半分发时会切开一个一级块，末任务把成对的一级块按原面板处理，再按 K 列逐片计算最后一个一级块。每片只有一个原始行，Fixpipe 将该行发给 AIV0，两个 AIV 均归还接收槽。
+2. 普通和分组模式采用完整块切分时传入 `foldedGroupPanels=false`。一个任务在本核按原始行及 512 列收集各个 K 宽 Fixpipe 面板。末块按有效列补零。
+3. 两个 AIV 均参与每个接收槽的 READY/ACK 握手。向量流水读完接收槽后返还 ACK；量化私有区在上次 MTE3 写出结束后复用。每个一级块完成裁剪、一级归一化和 MX 量化，仅将三个最终输出写入 GM。
 
 ## 调用示例
 

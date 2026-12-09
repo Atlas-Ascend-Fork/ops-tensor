@@ -21,6 +21,7 @@
 #endif
 #include "blaze/epilogue/block/block_epilogue_types.h"
 #include "blaze/gemm/utils/sync.h"
+#include "blaze/gemm/utils/buffer_manager.h"
 #include "blaze/gemm/utils/common_utils.h"
 #include "blaze/gemm/utils/layout_utils.h"
 #include "blaze/gemm/tile/compute.h"
@@ -43,7 +44,7 @@ public:
     static constexpr bool ENABLE_LEVEL0 = EnableLevel0_;
 
     // The dual-level kernel reserves this complete MX workspace in each AIV.
-    // Its collect and FP32 level0 scale buffers must be placed after this region.
+    // FP32 level0 scales are placed after this region.
     static constexpr uint32_t NORMALIZED_COLS = 512;
     static constexpr uint32_t MAX_NORMALIZED_ROWS = 32;
     static constexpr uint32_t NORMALIZED_WORKSPACE_BYTES = 54 * 1024;
@@ -65,7 +66,7 @@ private:
         GM_ADDR outGmAddr{nullptr};
         GM_ADDR scaleGmAddr{nullptr};
         AscendC::Te::Shape<int64_t, int64_t, int64_t, int64_t> problemShape{};
-        bfloat16_t alpha{0.0f};
+        bfloat16_t alpha{0};
         bool needClamp{false};
         int64_t axis{0};
         int64_t roundMode{0};
@@ -85,8 +86,10 @@ private:
         uint32_t inputPitch{0};    // BF16 elements between rows in a Fixpipe slot.
         uint32_t collectUbOffset{0};
         uint32_t level0ScaleUbOffset{0};
-        bfloat16_t alpha{0.0f};
+        bfloat16_t alpha{0};
         bool needClamp{false};
+        uint32_t workspaceStride{0};
+        bool rqPanels{false}; // Consume a complete folded RQ panel per callback.
     };
 
     struct DualLevelParams {
@@ -106,17 +109,35 @@ public:
     __aicore__ inline void operator()(const BlockShape& blockShape, const BlockCoord& blockCoord);
 
 private:
+    __aicore__ inline void ConsumeGroupTailBlock(int64_t row, int64_t col, uint32_t width)
+    {
+        static_assert(EnableLevel0_, "A group tail block requires Level0 quantization.");
+#ifdef __NPU_ARCH__
+        // Mainline Fixpipe sends a one-row MMAD to AIV0. Both AIVs acknowledge every K-wide slice.
+        const uint32_t localRows = AscendC::GetSubBlockIdx() == 0 ? 1U : 0U;
+        RunLevel0Tile({row, col, localRows, width});
+#endif
+    }
+
+    __aicore__ inline void ClampNormalizedInput(uint32_t rows, const Level0Params& level0);
+
     // Original matrix coordinates for this AIV's quantization tile.
     struct RotateQuantTileContext {
         int64_t mStart;
         int64_t nStart;
         uint32_t rows;
         uint32_t validCols;
+        bool contiguousBlocks{false};
     };
 
     __aicore__ inline void ConfigureMx(const MxParams& params);
-    __aicore__ inline void RunLevel0Tile(const RotateQuantTileContext& tile, const Level0Params& level0);
-    __aicore__ inline void NormalizeTile(const RotateQuantTileContext& tile, const Level0Params& level0);
+    __aicore__ inline void RunLevel0Tile(const RotateQuantTileContext& tile);
+    template <typename CollectPanels, typename GetTile>
+    __aicore__ inline void ProcessLevel0Banks(uint32_t rows, const CollectPanels& collect, const GetTile& getTile);
+    __aicore__ inline void PrepareLevel0Tile(const RotateQuantTileContext& tile, const Gemm::BufferSlot& bank);
+    __aicore__ inline void FinishLevel0Tile(const RotateQuantTileContext& tile, const Gemm::BufferSlot& bank);
+    __aicore__ inline void ConsumeFolded(int64_t firstElement, uint32_t halfRows);
+
     __aicore__ inline void StoreLevel0Scale(const RotateQuantTileContext& tile, const Level0Params& level0);
     __aicore__ inline void ComputeNormalizedTile(const RotateQuantTileContext& tile);
     __aicore__ inline void StoreNormalizedTile(const RotateQuantTileContext& tile);
@@ -127,18 +148,18 @@ private:
                SCALE_STORE_STRIDE;
     }
 
-    __aicore__ inline uint32_t WaitForFixpipe() const;
-    __aicore__ inline void ReleaseFixpipe(uint32_t slot, bool hasMte3Dependency);
-    __aicore__ inline void Drain();
-    __aicore__ inline void SetWorkspace(uint32_t ubBaseOffset, uint32_t writebackEventId);
+    __aicore__ inline Gemm::BufferSlot WaitForFixpipe() const;
+    __aicore__ inline void AcknowledgeFixpipe(const Gemm::BufferSlot& input);
     static constexpr uint32_t WORKSPACE_COUNT = 2;
+    static constexpr uint32_t DOUBLE_BUFFER_SLOTS = Gemm::DOUBLE_BUFFER_COUNT;
+    static constexpr int64_t AIVS_PER_SPLIT_M_TILE = 2;
     static constexpr int64_t MODE_RINT = 4;
     static constexpr int64_t MODE_ROUND = 0;
     static constexpr int64_t MODE_FLOOR = 1;
 
     static constexpr int32_t GROUP_SIZE = 32;
     static constexpr int32_t MN_SIZE = 16 * 1024;
-    static constexpr int32_t EMAX_SIZE = 512;
+    static constexpr int32_t EMAX_SIZE = MN_SIZE / GROUP_SIZE; // One maximum per MX group.
     // All buffer offsets are relative to this instance's workspace base.
     static constexpr uint32_t X_UB_OFFSET = 0;
     static constexpr uint32_t Y_UB_OFFSET = X_UB_OFFSET + MN_SIZE * sizeof(bfloat16_t);
@@ -148,15 +169,22 @@ private:
     static constexpr uint32_t SCALE_UB_OFFSET = RECIPROCAL_UB_OFFSET + EMAX_SIZE * sizeof(uint16_t);
     static constexpr uint32_t SCALE_BLOCK_UB_OFFSET = SCALE_UB_OFFSET + EMAX_SIZE * sizeof(int8_t);
 
-    static constexpr float SIX_FLOAT = 6.0f;
-    static constexpr float SEVEN_FLOAT = 7.0f;
-    static constexpr uint32_t SCALE_STORE_STRIDE = 32;
+    static constexpr float FP4_E2M1_MAX_VALUE = 6.0f;
+    static constexpr float FP4_DYNAMIC_SCALE_ALT_MAX = 7.0f;
+    static constexpr float FP8_E4M3FN_MAX_VALUE = 448.0f;
+    static constexpr float FP8_E5M2_MAX_VALUE = 57344.0f;
+    static constexpr uint32_t FP4_ELEMENTS_PER_BYTE = 2;
+    static constexpr int64_t SCALE_ALG_OCP = 0;
+    static constexpr int64_t SCALE_ALG_PER_CHANNEL = 1;
+    static constexpr uint32_t SCALE_STORE_STRIDE = AscendC::ONE_BLK_SIZE;
+    static constexpr uint32_t MX_READ_GUARD_BYTES = 512;
 
     static_assert(MAX_NORMALIZED_ROWS * NORMALIZED_COLS <= MN_SIZE,
                   "Normalized tiles must fit the existing MX input buffer.");
     static_assert(MAX_NORMALIZED_ROWS * (NORMALIZED_COLS / GROUP_SIZE) <= EMAX_SIZE,
                   "Normalized tiles must fit the existing MX scale buffers.");
-    static_assert(SCALE_BLOCK_UB_OFFSET + MAX_NORMALIZED_ROWS * SCALE_STORE_STRIDE + 512 <= NORMALIZED_WORKSPACE_BYTES,
+    static_assert(SCALE_BLOCK_UB_OFFSET + MAX_NORMALIZED_ROWS * SCALE_STORE_STRIDE + MX_READ_GUARD_BYTES <=
+                      NORMALIZED_WORKSPACE_BYTES,
                   "Reserve scale rows and a readable vector guard inside the MX workspace.");
 
     static constexpr uint16_t FP4_E2M1_MAX_EXP = 0x0100;
@@ -183,6 +211,52 @@ private:
     __aicore__ inline void TransFp4Output(uint16_t mSize, uint16_t kSize);
     __aicore__ inline void PadScale(uint32_t nKRatio, uint32_t nkIdx, uint32_t blkM);
 
+    __aicore__ inline void QuantizeRqTile(uint64_t offset, int64_t rows, int64_t k);
+    __aicore__ inline void StoreRqTile(uint64_t offset, int64_t rows, int64_t k);
+
+    // Fixpipe receive slots and private Level0 banks use distinct AIV lock IDs.
+    __aicore__ inline Gemm::BufferSlot GetInputSlot(uint32_t index) const
+    {
+        return {index * ubSlotBytes_, static_cast<uint8_t>(index)};
+    }
+
+    __aicore__ inline Gemm::BufferSlot GetLevel0Bank(uint32_t index) const
+    {
+        return {level0_.workspaceBase + index * level0_.workspaceStride,
+                static_cast<uint8_t>(DOUBLE_BUFFER_SLOTS + index)};
+    }
+
+    static constexpr uint32_t GROUPS_PER_BLOCK = NORMALIZED_COLS / GROUP_SIZE;
+    static constexpr uint32_t VECTOR_ELEMENTS = 128;
+    // A deinterleaving load fills two BF16 registers with one clamp limit per MX group.
+    static constexpr uint32_t CLAMP_ELEMENTS_PER_ITERATION = 2 * VECTOR_ELEMENTS;
+    static constexpr uint32_t CLAMP_GROUPS_PER_ITERATION = CLAMP_ELEMENTS_PER_ITERATION / GROUP_SIZE;
+    static constexpr uint32_t SCALE_ROW_BYTES = AscendC::ONE_BLK_SIZE;
+    static constexpr int16_t BF16_MANTISSA_BITS = 7;
+    static constexpr int16_t FP32_MANTISSA_BITS = 23;
+    static constexpr int32_t EXPONENT_BIAS = 127; // Shared by BF16 and FP32.
+    static constexpr uint16_t BF16_SIGN_MASK = 0x8000;
+    static constexpr uint16_t ABS_MASK = 0x7fff;
+    static constexpr uint16_t BF16_INF = 0x7f80;
+    static constexpr uint16_t BF16_ONE_BITS = EXPONENT_BIAS << BF16_MANTISSA_BITS;
+    static constexpr uint32_t FP32_INF_BITS = 0x7f800000U;
+    static constexpr uint32_t FP32_FRACTION_MASK = (1U << FP32_MANTISSA_BITS) - 1;
+    static constexpr uint32_t E8M0_NAN_CODE = 0xffU;
+    static constexpr uint32_t E8M0_MAX_FINITE_CODE = E8M0_NAN_CODE - 1;
+    static constexpr uint32_t BF16_NAN_INVERSE_BITS = 0x7f81U;
+    // Subtract the E8M0 exponent from twice the bias to encode its reciprocal in BF16.
+    static constexpr uint32_t BF16_INVERSE_BIAS_BITS = (2U * EXPONENT_BIAS) << BF16_MANTISSA_BITS;
+
+    // FP8 Level0 uses exact division for a row containing 0 < |x| < 2^-32, or with finite amax >= 2^33.
+    // Both bounds are powers of two, so their bit patterns contain only the biased exponent.
+    static constexpr int32_t REGULAR_MIN_INPUT_EXPONENT = -32;
+    static constexpr int32_t EXACT_MIN_AMAX_EXPONENT = 33;
+    static constexpr uint16_t BF16_MIN_REGULAR_INPUT_BITS = static_cast<uint32_t>(EXPONENT_BIAS +
+                                                                                  REGULAR_MIN_INPUT_EXPONENT)
+                                                            << BF16_MANTISSA_BITS;
+    static constexpr uint32_t FP32_MIN_EXACT_AMAX_BITS = static_cast<uint32_t>(EXPONENT_BIAS + EXACT_MIN_AMAX_EXPONENT)
+                                                         << FP32_MANTISSA_BITS;
+#ifdef __NPU_ARCH__
     static __simd_vf__ inline void PadScaleVf(__ubuf__ int8_t* scaleAddr, __ubuf__ int8_t* scaleBlkAddr,
                                               uint32_t nKRatio, uint16_t firstNum, uint16_t lastNum,
                                               uint16_t rowLoopNum);
@@ -191,22 +265,14 @@ private:
     static __simd_callee__ inline void DataCopyByCount(__ubuf__ int8_t* dstAddr, __ubuf__ int8_t* srcAddr,
                                                        uint32_t count);
 
-    __aicore__ inline void DrainWorkspace(uint32_t writebackEventId);
-    __aicore__ inline void Quant(uint64_t offset, int64_t blkM, int64_t k);
-
-    // Input READY/ACK use events 0 and 1. Event 2 orders all three private-workspace stores.
-    static constexpr uint16_t OUTPUT_EVENT = 2;
-    static constexpr uint32_t GROUPS_PER_BLOCK = NORMALIZED_COLS / GROUP_SIZE;
-    static constexpr uint32_t VECTOR_ELEMENTS = 128;
-    static constexpr uint32_t SCALE_ROW_BYTES = 32;
-    static constexpr uint16_t ABS_MASK = 0x7fff;
-    static constexpr uint16_t BF16_INF = 0x7f80;
     static constexpr AscendC::Reg::DivSpecificMode DUAL_LEVEL_DIV_MODE = {AscendC::Reg::MaskMergeMode::ZEROING, false,
                                                                           AscendC::DivAlgo::PRECISION_0ULP_FTZ_FALSE};
     static constexpr uint32_t FP32_MIN_NORMAL = 0x00800000;
     static constexpr float MAX_VALUE = AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value ?
-                                           6.0f :
-                                           (AscendC::IsSameType<DataTypeOut, fp8_e4m3fn_t>::value ? 448.0f : 57344.0f);
+                                           FP4_E2M1_MAX_VALUE :
+                                           (AscendC::IsSameType<DataTypeOut, fp8_e4m3fn_t>::value ?
+                                                FP8_E4M3FN_MAX_VALUE :
+                                                FP8_E5M2_MAX_VALUE);
     static constexpr AscendC::Reg::CastTrait CAST_BF16_TO_FP32_ZERO = {
         AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
         AscendC::RoundMode::UNKNOWN};
@@ -217,54 +283,48 @@ private:
         AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
         AscendC::RoundMode::CAST_RINT};
 
-    static __simd_vf__ inline void CollectSliceVf(__ubuf__ bfloat16_t* source, __ubuf__ bfloat16_t* collect,
-                                                  uint32_t rows, uint32_t inputPitch, uint32_t rotK)
+    static __simd_vf__ inline void CopyPanelVf(__ubuf__ bfloat16_t* src, __ubuf__ bfloat16_t* dst, uint32_t rows,
+                                               uint32_t pitch, uint32_t columns)
     {
         AscendC::Reg::RegTensor<bfloat16_t> value;
         for (uint32_t row = 0; row < rows; ++row) {
-            for (uint32_t col = 0; col < rotK; col += VECTOR_ELEMENTS) {
-                uint32_t remaining = rotK - col;
+            for (uint32_t col = 0; col < columns; col += VECTOR_ELEMENTS) {
+                uint32_t remaining = columns - col;
                 auto mask = AscendC::Reg::UpdateMask<bfloat16_t>(remaining);
-                AscendC::Reg::LoadAlign(value, source + row * inputPitch + col);
-                AscendC::Reg::StoreAlign(collect + row * rotK + col, value, mask);
+                AscendC::Reg::LoadAlign(value, src + row * pitch + col);
+                AscendC::Reg::StoreAlign(dst + row * NORMALIZED_COLS + col, value, mask);
             }
         }
     }
 
-    static __simd_vf__ inline void GatherVf(__ubuf__ bfloat16_t* collect, __ubuf__ bfloat16_t* input, uint32_t rows,
-                                            uint32_t tileRows, uint32_t rotK, uint32_t validCols)
+    static __simd_vf__ inline void PadTailVf(__ubuf__ bfloat16_t* dst, uint32_t rows, uint32_t columns)
     {
-        static_assert(!EnableLevel0_ || asc_get_vf_len() / sizeof(bfloat16_t) == VECTOR_ELEMENTS,
-                      "The 512-element level0 implementation requires A5 256-byte vector registers.");
-        AscendC::Reg::RegTensor<bfloat16_t> value;
+        AscendC::Reg::RegTensor<bfloat16_t> zero;
+        AscendC::Reg::Duplicate(zero, static_cast<bfloat16_t>(0));
         for (uint32_t row = 0; row < rows; ++row) {
-            for (uint32_t block = 0; block < NORMALIZED_COLS / rotK; ++block) {
-                for (uint32_t column = 0; column < rotK; column += VECTOR_ELEMENTS) {
-                    uint32_t remaining = rotK - column;
-                    AscendC::Reg::MaskReg mask = AscendC::Reg::UpdateMask<bfloat16_t>(remaining);
-                    if (block * rotK < validCols) {
-                        AscendC::Reg::LoadAlign(value, collect + (block * tileRows + row) * rotK + column);
-                    } else {
-                        AscendC::Reg::Duplicate(value, static_cast<bfloat16_t>(0));
-                    }
-                    AscendC::Reg::StoreAlign(input + row * NORMALIZED_COLS + block * rotK + column, value, mask);
-                }
+            for (uint32_t col = columns; col < NORMALIZED_COLS; col += VECTOR_ELEMENTS) {
+                uint32_t remaining = NORMALIZED_COLS - col;
+                auto mask = AscendC::Reg::UpdateMask<bfloat16_t>(remaining);
+                AscendC::Reg::StoreAlign(dst + row * NORMALIZED_COLS + col, zero, mask);
             }
         }
     }
 
     static __simd_vf__ inline void ClampVf(__ubuf__ bfloat16_t* input, __ubuf__ bfloat16_t* limits, uint32_t loopCount)
     {
-        AscendC::Reg::RegTensor<bfloat16_t> value0, value1, limit, negLimit;
+        AscendC::Reg::RegTensor<bfloat16_t> value0;
+        AscendC::Reg::RegTensor<bfloat16_t> value1;
+        AscendC::Reg::RegTensor<bfloat16_t> limit;
+        AscendC::Reg::RegTensor<bfloat16_t> negLimit;
         AscendC::Reg::RegTensor<uint16_t> signMask;
         AscendC::Reg::MaskReg mask = AscendC::Reg::CreateMask<bfloat16_t, AscendC::Reg::MaskPattern::ALL>();
-        AscendC::Reg::Duplicate(signMask, static_cast<uint16_t>(0x8000));
+        AscendC::Reg::Duplicate(signMask, BF16_SIGN_MASK);
         for (uint32_t i = 0; i < loopCount; ++i) {
             AscendC::Reg::LoadAlign<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
                                     AscendC::Reg::LoadDist::DIST_DINTLV_B16>(value0, value1, input,
-                                                                             VECTOR_ELEMENTS * 2);
+                                                                             CLAMP_ELEMENTS_PER_ITERATION);
             AscendC::Reg::LoadAlign<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
-                                    AscendC::Reg::LoadDist::DIST_E2B_B16>(limit, limits, 8);
+                                    AscendC::Reg::LoadDist::DIST_E2B_B16>(limit, limits, CLAMP_GROUPS_PER_ITERATION);
             AscendC::Reg::Xor(reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(negLimit),
                               reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(limit), signMask, mask);
             AscendC::Reg::Max(value0, value0, negLimit, mask);
@@ -272,7 +332,7 @@ private:
             AscendC::Reg::Min(value0, value0, limit, mask);
             AscendC::Reg::Min(value1, value1, limit, mask);
             AscendC::Reg::Interleave(value0, value1, value0, value1);
-            AscendC::Reg::StoreAlign(input - VECTOR_ELEMENTS * 2, value0, mask);
+            AscendC::Reg::StoreAlign(input - CLAMP_ELEMENTS_PER_ITERATION, value0, mask);
             AscendC::Reg::StoreAlign(input - VECTOR_ELEMENTS, value1, mask);
         }
     }
@@ -293,8 +353,11 @@ private:
                                                        AscendC::Reg::RegTensor<bfloat16_t>& value,
                                                        AscendC::Reg::RegTensor<float>& scale)
     {
-        AscendC::Reg::RegTensor<float> fp32Zero, fp32One;
-        AscendC::Reg::RegTensor<bfloat16_t> resultZero, resultOne, zero;
+        AscendC::Reg::RegTensor<float> fp32Zero;
+        AscendC::Reg::RegTensor<float> fp32One;
+        AscendC::Reg::RegTensor<bfloat16_t> resultZero;
+        AscendC::Reg::RegTensor<bfloat16_t> resultOne;
+        AscendC::Reg::RegTensor<bfloat16_t> zero;
         AscendC::Reg::MaskReg mask16 = AscendC::Reg::CreateMask<bfloat16_t, AscendC::Reg::MaskPattern::ALL>();
         AscendC::Reg::MaskReg mask32 = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
         AscendC::Reg::MaskReg zeroMask;
@@ -330,19 +393,30 @@ private:
     {
         namespace Reg = AscendC::Reg;
         constexpr uint32_t LANES = asc_get_vf_len() / sizeof(float);
-        constexpr int16_t FP32_MANTISSA_BITS = 23;
-        constexpr int16_t BF16_MANTISSA_BITS = 7;
-        Reg::RegTensor<float> maximum, divisor;
-        Reg::RegTensor<uint16_t> unpacked, packed;
-        Reg::RegTensor<uint32_t> exponent, fraction, nextExponent, code, inverse;
-        Reg::RegTensor<uint32_t> fractionMask, zero, nanCode, nanInverse, inverseBias;
-        Reg::MaskReg finite, nonzero, roundUp, predicate;
+        Reg::RegTensor<float> maximum;
+        Reg::RegTensor<float> divisor;
+        Reg::RegTensor<uint16_t> unpacked;
+        Reg::RegTensor<uint16_t> packed;
+        Reg::RegTensor<uint32_t> exponent;
+        Reg::RegTensor<uint32_t> fraction;
+        Reg::RegTensor<uint32_t> nextExponent;
+        Reg::RegTensor<uint32_t> code;
+        Reg::RegTensor<uint32_t> inverse;
+        Reg::RegTensor<uint32_t> fractionMask;
+        Reg::RegTensor<uint32_t> zero;
+        Reg::RegTensor<uint32_t> nanCode;
+        Reg::RegTensor<uint32_t> nanInverse;
+        Reg::RegTensor<uint32_t> inverseBias;
+        Reg::MaskReg finite;
+        Reg::MaskReg nonzero;
+        Reg::MaskReg roundUp;
+        Reg::MaskReg predicate;
         Reg::Duplicate(divisor, dstTypeMax);
-        Reg::Duplicate(fractionMask, 0x007fffffU);
+        Reg::Duplicate(fractionMask, FP32_FRACTION_MASK);
         Reg::Duplicate(zero, 0U);
-        Reg::Duplicate(nanCode, 0xffU);
-        Reg::Duplicate(nanInverse, 0x7f81U);
-        Reg::Duplicate(inverseBias, 0x7f00U);
+        Reg::Duplicate(nanCode, E8M0_NAN_CODE);
+        Reg::Duplicate(nanInverse, BF16_NAN_INVERSE_BITS);
+        Reg::Duplicate(inverseBias, BF16_INVERSE_BIAS_BITS);
 
         for (uint32_t offset = 0; offset < totalScale; offset += LANES) {
             uint32_t remaining = totalScale - offset;
@@ -353,7 +427,7 @@ private:
             Reg::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
                 maximum, reinterpret_cast<Reg::RegTensor<bfloat16_t>&>(unpacked), mask);
             auto& bits = reinterpret_cast<Reg::RegTensor<uint32_t>&>(maximum);
-            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(finite, bits, 0x7f800000U, mask);
+            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(finite, bits, FP32_INF_BITS, mask);
             Reg::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(nonzero, bits, 0U, mask);
             Reg::Div<float, &DUAL_LEVEL_DIV_MODE>(maximum, maximum, divisor, mask);
 
@@ -361,7 +435,7 @@ private:
             Reg::And(fraction, bits, fractionMask, mask);
             // FP4 rounds up only normalized, in-range quotients with a nonzero fraction.
             Reg::CompareScalar<uint32_t, AscendC::CMPMODE::GT>(roundUp, exponent, 0U, mask);
-            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(predicate, exponent, 254U, mask);
+            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(predicate, exponent, E8M0_MAX_FINITE_CODE, mask);
             Reg::MaskAnd(roundUp, roundUp, predicate, mask);
             Reg::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(predicate, fraction, 0U, mask);
             Reg::MaskAnd(roundUp, roundUp, predicate, mask);
@@ -384,9 +458,19 @@ private:
 
     static __simd_vf__ inline void NormalizeVf(__ubuf__ bfloat16_t* input, __ubuf__ float* level0Scale, uint32_t rows)
     {
-        AscendC::Reg::RegTensor<bfloat16_t> x0, x1, x2, x3;
-        AscendC::Reg::RegTensor<uint16_t> abs0, abs1, abs2, abs3, absMask, inf, zero16;
-        AscendC::Reg::RegTensor<uint32_t> minNormal, zero32;
+        AscendC::Reg::RegTensor<bfloat16_t> x0;
+        AscendC::Reg::RegTensor<bfloat16_t> x1;
+        AscendC::Reg::RegTensor<bfloat16_t> x2;
+        AscendC::Reg::RegTensor<bfloat16_t> x3;
+        AscendC::Reg::RegTensor<uint16_t> abs0;
+        AscendC::Reg::RegTensor<uint16_t> abs1;
+        AscendC::Reg::RegTensor<uint16_t> abs2;
+        AscendC::Reg::RegTensor<uint16_t> abs3;
+        AscendC::Reg::RegTensor<uint16_t> absMask;
+        AscendC::Reg::RegTensor<uint16_t> inf;
+        AscendC::Reg::RegTensor<uint16_t> zero16;
+        AscendC::Reg::RegTensor<uint32_t> minNormal;
+        AscendC::Reg::RegTensor<uint32_t> zero32;
         AscendC::Reg::RegTensor<float> scale;
         AscendC::Reg::MaskReg mask16 = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
         AscendC::Reg::MaskReg mask32 = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
@@ -403,6 +487,7 @@ private:
         }
         for (uint32_t row = 0; row < rows; ++row) {
             auto rowAddr = input + row * NORMALIZED_COLS;
+            // Load the four consecutive BF16 vectors of one Level0 block before writing it back in place.
             AscendC::Reg::LoadAlign(x0, rowAddr);
             AscendC::Reg::LoadAlign(x1, rowAddr + VECTOR_ELEMENTS);
             AscendC::Reg::LoadAlign(x2, rowAddr + VECTOR_ELEMENTS * 2);
@@ -433,13 +518,237 @@ private:
                                                                                            1);
             AscendC::Reg::StoreUnAlignPost<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(scaleAddr, unalign, 0);
             AscendC::Reg::Duplicate(scale, scale, mask32);
-            // All 512 original values are already in registers before any in-place write.
             NormalizeVector(rowAddr, x0, scale);
             NormalizeVector(rowAddr + VECTOR_ELEMENTS, x1, scale);
             NormalizeVector(rowAddr + VECTOR_ELEMENTS * 2, x2, scale);
             NormalizeVector(rowAddr + VECTOR_ELEMENTS * 3, x3, scale);
         }
     }
+
+    // Each scratch region occupies one FP32 vector. Offsets below are in FP32 elements.
+    static constexpr uint32_t FP32_LANES = VECTOR_ELEMENTS * sizeof(bfloat16_t) / sizeof(float);
+    static constexpr uint32_t SCALE_SCRATCH_OFFSET = FP32_LANES; // Maxima occupy the first vector.
+    static constexpr uint32_t INVERSE_SCRATCH_OFFSET = SCALE_SCRATCH_OFFSET + FP32_LANES;
+    static constexpr uint32_t FLAGS_SCRATCH_OFFSET = INVERSE_SCRATCH_OFFSET + FP32_LANES;
+    static_assert((FLAGS_SCRATCH_OFFSET + FP32_LANES) * sizeof(float) <= MAX_EXP_UB_OFFSET - LIMIT_UB_OFFSET,
+                  "Level0 maxima, scales, reciprocals and flags must fit the MX limit buffer.");
+    static constexpr uint32_t EXACT_ROW_MASK_BITS = 32; // One bit per row in uint32_t exactRows.
+    static_assert(MAX_NORMALIZED_ROWS <= EXACT_ROW_MASK_BITS,
+                  "The scalar exact-row mask must hold every row in the bank.");
+
+    // Compute the finite maximum and remember rows outside the corrected-quotient range.
+    // Keep the real maximum for those rows: the exact path also needs the same scale.
+    static __simd_vf__ inline void MaximaVf(__ubuf__ bfloat16_t* input, __ubuf__ float* scratch, uint32_t rows)
+    {
+        namespace R = AscendC::Reg;
+        auto mask = R::CreateMask<uint16_t, R::MaskPattern::ALL>();
+        R::RegTensor<uint16_t> magnitude;
+        R::RegTensor<uint16_t> maximum;
+        R::RegTensor<uint16_t> hazard;
+        R::RegTensor<uint16_t> zero;
+        R::RegTensor<uint16_t> one;
+        R::RegTensor<uint16_t> absMask;
+        R::RegTensor<float> result;
+        R::Duplicate(absMask, ABS_MASK);
+        R::Duplicate(zero, static_cast<uint16_t>(0));
+        R::Duplicate(one, BF16_ONE_BITS);
+        R::UnalignRegForStore maxStream;
+        R::UnalignRegForStore flagStream;
+        auto maxima = scratch;
+        auto flags = scratch + FLAGS_SCRATCH_OFFSET;
+        for (uint16_t row = 0; row < rows; ++row) {
+            R::Duplicate(maximum, static_cast<uint16_t>(0));
+            R::Duplicate(hazard, static_cast<uint16_t>(0));
+            for (uint16_t col = 0; col < NORMALIZED_COLS; col += VECTOR_ELEMENTS) {
+                R::LoadAlign(magnitude, reinterpret_cast<__ubuf__ uint16_t*>(input) + row * NORMALIZED_COLS + col);
+                R::And(magnitude, magnitude, absMask, mask);
+                R::MaskReg small;
+                R::MaskReg nonzero;
+                R::MaskReg nonfinite;
+                R::CompareScalar<uint16_t, AscendC::CMPMODE::LT>(small, magnitude, BF16_MIN_REGULAR_INPUT_BITS, mask);
+                R::CompareScalar<uint16_t, AscendC::CMPMODE::NE>(nonzero, magnitude, 0, mask);
+                R::MaskAnd(small, small, nonzero, mask);
+                R::CompareScalar<uint16_t, AscendC::CMPMODE::GE>(nonfinite, magnitude, BF16_INF, mask);
+                R::Select(magnitude, zero, magnitude, nonfinite);
+                R::MaskOr(small, small, nonfinite, mask);
+                R::Select(hazard, one, hazard, small);
+                R::Max(maximum, maximum, magnitude, mask);
+            }
+            R::Reduce<R::ReduceType::MAX>(maximum, maximum, mask);
+            R::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
+                result, reinterpret_cast<R::RegTensor<bfloat16_t>&>(maximum), mask);
+            R::StoreUnAlign<float, R::PostLiteral::POST_MODE_UPDATE>(maxima, result, maxStream, 1);
+            R::Reduce<R::ReduceType::MAX>(hazard, hazard, mask);
+            R::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
+                result, reinterpret_cast<R::RegTensor<bfloat16_t>&>(hazard), mask);
+            R::StoreUnAlign<float, R::PostLiteral::POST_MODE_UPDATE>(flags, result, flagStream, 1);
+        }
+        R::StoreUnAlignPost<float, R::PostLiteral::POST_MODE_UPDATE>(maxima, maxStream, 0);
+        R::StoreUnAlignPost<float, R::PostLiteral::POST_MODE_UPDATE>(flags, flagStream, 0);
+    }
+
+    static __simd_vf__ inline void ScalesVf(__ubuf__ float* scratch, uint32_t rows)
+    {
+        namespace R = AscendC::Reg;
+        auto mask = R::UpdateMask<float>(rows);
+        R::RegTensor<float> maxima;
+        R::RegTensor<float> one;
+        R::RegTensor<float> divisor;
+        R::RegTensor<float> scale;
+        R::RegTensor<float> inverse;
+        R::RegTensor<float> safeScale;
+        R::RegTensor<uint32_t> zeroBits;
+        R::RegTensor<uint32_t> oneBits;
+        R::RegTensor<uint32_t> flags;
+        R::MaskReg large;
+        R::MaskReg exact;
+        R::MaskReg test;
+        R::LoadAlign(maxima, scratch);
+        auto flagAddr = reinterpret_cast<__ubuf__ uint32_t*>(scratch + FLAGS_SCRATCH_OFFSET);
+        R::LoadAlign(flags, flagAddr);
+        R::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(exact, flags, 0, mask);
+        auto& bits = reinterpret_cast<R::RegTensor<uint32_t>&>(maxima);
+        R::CompareScalar<uint32_t, AscendC::CMPMODE::GE>(large, bits, FP32_MIN_EXACT_AMAX_BITS, mask);
+        R::MaskOr(exact, exact, large, mask);
+        R::CompareScalar<uint32_t, AscendC::CMPMODE::EQ>(test, bits, 0, mask);
+        R::MaskOr(exact, exact, test, mask);
+        R::Duplicate(zeroBits, 0U);
+        R::Duplicate(oneBits, 1U);
+        R::Select(flags, oneBits, zeroBits, exact);
+        R::StoreAlign(flagAddr, flags, mask);
+        R::Reduce<R::ReduceType::MAX>(flags, flags, mask);
+        R::StoreAlign<uint32_t, R::StoreDist::DIST_FIRST_ELEMENT_B32>(reinterpret_cast<__ubuf__ uint32_t*>(scratch),
+                                                                      flags, mask);
+
+        R::Duplicate(one, 1.0f);
+        R::Duplicate(divisor, MAX_VALUE);
+        R::Div<float, &DUAL_LEVEL_DIV_MODE>(scale, maxima, divisor, mask);
+        R::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(test, reinterpret_cast<R::RegTensor<uint32_t>&>(scale),
+                                                         FP32_MIN_NORMAL, mask);
+        R::Select<float>(scale, reinterpret_cast<R::RegTensor<float>&>(zeroBits), scale, test);
+        R::Select(safeScale, one, scale, exact);
+        R::Div<float, &DUAL_LEVEL_DIV_MODE>(inverse, one, safeScale, mask);
+        R::StoreAlign(scratch + SCALE_SCRATCH_OFFSET, scale, mask);
+        R::StoreAlign(scratch + INVERSE_SCRATCH_OFFSET, inverse, mask);
+    }
+
+    static __simd_callee__ inline void CorrectQuotient(AscendC::Reg::RegTensor<float>& x,
+                                                       AscendC::Reg::RegTensor<float>& inverse,
+                                                       AscendC::Reg::RegTensor<float>& negScale,
+                                                       AscendC::Reg::MaskReg& mask)
+    {
+        AscendC::Reg::RegTensor<float> q;
+        AscendC::Reg::Mul(q, x, inverse, mask);
+        AscendC::Reg::Mula(x, q, negScale, mask); // fused residual = x - q * scale
+        AscendC::Reg::Mula(q, x, inverse, mask);  // fused correction before the BF16 rounding
+        x = q;
+    }
+
+    static __simd_vf__ inline void NormalizeRegularVf(__ubuf__ bfloat16_t* input, __ubuf__ float* scales,
+                                                      __ubuf__ float* scratch, uint32_t rows)
+    {
+        auto mask16 = AscendC::Reg::CreateMask<bfloat16_t, AscendC::Reg::MaskPattern::ALL>();
+        auto mask32 = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::RegTensor<float> scale;
+        AscendC::Reg::RegTensor<float> inverse;
+        AscendC::Reg::RegTensor<float> negScale;
+        AscendC::Reg::RegTensor<float> even;
+        AscendC::Reg::RegTensor<float> odd;
+        AscendC::Reg::RegTensor<bfloat16_t> value;
+        AscendC::Reg::RegTensor<bfloat16_t> zero;
+        AscendC::Reg::RegTensor<bfloat16_t> lo;
+        AscendC::Reg::RegTensor<bfloat16_t> hi;
+        AscendC::Reg::Duplicate(zero, static_cast<bfloat16_t>(0));
+        for (uint16_t row = 0; row < rows; ++row) {
+            AscendC::Reg::LoadAlign<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(scale,
+                                                                                 scratch + SCALE_SCRATCH_OFFSET + row);
+            AscendC::Reg::LoadAlign<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(
+                inverse, scratch + INVERSE_SCRATCH_OFFSET + row);
+            AscendC::Reg::StoreAlign<float, AscendC::Reg::StoreDist::DIST_FIRST_ELEMENT_B32>(
+                scales + row * (SCALE_ROW_BYTES / sizeof(float)), scale, mask32);
+            AscendC::Reg::Muls(negScale, scale, -1.0f, mask32);
+            for (uint16_t col = 0; col < NORMALIZED_COLS; col += VECTOR_ELEMENTS) {
+                auto addr = input + row * NORMALIZED_COLS + col;
+                AscendC::Reg::LoadAlign(value, addr);
+                AscendC::Reg::MaskReg isZero;
+                AscendC::Reg::Compare<bfloat16_t, AscendC::CMPMODE::EQ>(isZero, value, zero, mask16);
+                AscendC::Reg::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(even, value, mask16);
+                AscendC::Reg::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ONE>(odd, value, mask16);
+                CorrectQuotient(even, inverse, negScale, mask32);
+                CorrectQuotient(odd, inverse, negScale, mask32);
+                AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(lo, even, mask32);
+                AscendC::Reg::Cast<bfloat16_t, float, CAST_FP32_TO_BF16>(hi, odd, mask32);
+                AscendC::Reg::Pack<uint16_t, uint32_t, AscendC::Reg::HighLowPart::LOWEST>(
+                    reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(lo),
+                    reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(lo));
+                AscendC::Reg::Pack<uint16_t, uint32_t, AscendC::Reg::HighLowPart::LOWEST>(
+                    reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(hi),
+                    reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(hi));
+                AscendC::Reg::Interleave(lo, hi, lo, hi);
+                AscendC::Reg::Select(lo, value, lo, isZero);
+                AscendC::Reg::StoreAlign(addr, lo, mask16);
+            }
+        }
+    }
+
+    static __simd_vf__ inline void NormalizeExactVf(__ubuf__ bfloat16_t* input, __ubuf__ float* scales,
+                                                    __ubuf__ float* scratch, uint16_t rows)
+    {
+        namespace R = AscendC::Reg;
+        R::RegTensor<float> scale;
+        R::RegTensor<bfloat16_t> value;
+        auto mask = R::CreateMask<float, R::MaskPattern::ALL>();
+        for (uint16_t row = 0; row < rows; ++row) {
+            R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(scale, scratch + SCALE_SCRATCH_OFFSET + row);
+            R::StoreAlign<float, R::StoreDist::DIST_FIRST_ELEMENT_B32>(scales + row * (SCALE_ROW_BYTES / sizeof(float)),
+                                                                       scale, mask);
+            for (uint16_t col = 0; col < NORMALIZED_COLS; col += VECTOR_ELEMENTS) {
+                auto addr = input + row * NORMALIZED_COLS + col;
+                R::LoadAlign(value, addr);
+                NormalizeVector(addr, value, scale);
+            }
+        }
+    }
+
+    __aicore__ inline uint32_t ReadExactRowMask(uint32_t rows) const
+    {
+        const auto flags = reinterpret_cast<volatile __ubuf__ uint32_t*>(ubBaseOffset_ + LIMIT_UB_OFFSET);
+        uint32_t exactRows = 0;
+        if (flags[0] != 0) {
+            for (uint32_t row = 0; row < rows; ++row) {
+                exactRows |= flags[FLAGS_SCRATCH_OFFSET + row] << row;
+            }
+        }
+        return exactRows;
+    }
+
+    __aicore__ inline void NormalizeFp8(uint32_t rows, uint32_t exactRows)
+    {
+        auto input = reinterpret_cast<__ubuf__ bfloat16_t*>(ubBaseOffset_);
+        auto scales = reinterpret_cast<__ubuf__ float*>(ubBaseOffset_ + level0_.level0ScaleUbOffset);
+        auto scratch = reinterpret_cast<__ubuf__ float*>(ubBaseOffset_ + LIMIT_UB_OFFSET);
+        if (exactRows == 0) {
+            asc_vf_call<NormalizeRegularVf>(input, scales, scratch, rows);
+        } else {
+            for (uint32_t first = 0; first < rows;) {
+                const uint32_t exact = (exactRows >> first) & 1U;
+                uint32_t end = first + 1;
+                while (end < rows && ((exactRows >> end) & 1U) == exact) {
+                    ++end;
+                }
+                auto x = input + first * NORMALIZED_COLS;
+                auto s0 = scales + first * (SCALE_ROW_BYTES / sizeof(float));
+                if (exact) {
+                    asc_vf_call<NormalizeExactVf>(x, s0, scratch + first, end - first);
+                } else {
+                    asc_vf_call<NormalizeRegularVf>(x, s0, scratch + first, end - first);
+                }
+                first = end;
+            }
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+    }
+#endif // __NPU_ARCH__
 
     struct NoLevel0Params {};
     AscendC::Std::conditional_t<EnableLevel0_, Level0Params, NoLevel0Params> level0_{};
@@ -468,15 +777,14 @@ private:
     uint16_t fpEmax_ = 0;
     uint16_t addValueBits_ = 0;
     uint32_t ubBaseOffset_ = 0;
-    uint32_t writebackEventId_ = 0;
-    bool deferWriteback_ = false;
-    bool pendingWriteback_[WORKSPACE_COUNT] = {false, false};
+    uint32_t nextLevel0Bank_ = 0;
     bool inputDoubleBuffered_{false};
     uint32_t ubSlotBytes_{};
     bool splitM_{false};
     uint64_t inputSequence_{0};
 };
 
+#ifdef __NPU_ARCH__
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void
 BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_, EnableLevel0_>::ComputeNormalizedTile(
@@ -494,8 +802,10 @@ BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_, E
     AscendC::PipeBarrier<PIPE_V>();
     ComputeMxQuant(tile.rows * NORMALIZED_COLS);
     AscendC::PipeBarrier<PIPE_V>();
-    ClearScaleBlock(tile.rows);
-    AscendC::PipeBarrier<PIPE_V>();
+    if (tile.contiguousBlocks) {
+        // MX already emitted packed E8M0 scales in original column order.
+        return;
+    }
     ComputeTransLayout(static_cast<uint16_t>(tile.rows), NORMALIZED_COLS / GROUP_SIZE);
     AscendC::PipeBarrier<PIPE_V>();
 
@@ -521,15 +831,25 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     const uint32_t storedScalesPerRow = scalesPerRow + (scalesPerRow & 1);
     const uint32_t validScales = tile.validCols / GROUP_SIZE;
     const bool padLastScale = tile.nStart + tile.validCols == shape_.n && (scalesPerRow & 1) != 0;
-    constexpr uint32_t ELEMENTS_PER_BYTE = AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value ? 2 : 1;
+    constexpr uint32_t ELEMENTS_PER_BYTE = AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value ?
+                                               FP4_ELEMENTS_PER_BYTE :
+                                               1;
     const uint64_t yOffset = (static_cast<uint64_t>(tile.mStart) * shape_.n + tile.nStart) / ELEMENTS_PER_BYTE;
     const uint64_t scaleOffset = static_cast<uint64_t>(tile.mStart) * storedScalesPerRow + tile.nStart / GROUP_SIZE;
 
+    if (tile.contiguousBlocks) {
+        const uint32_t yBytes = tile.rows * NORMALIZED_COLS / ELEMENTS_PER_BYTE;
+        const uint32_t scaleBytes = tile.rows * GROUPS_PER_BLOCK;
+        CopyUbToGm(cGlobal_ + yOffset, Y_UB_OFFSET, 1, yBytes, yBytes, yBytes);
+        CopyScaleFromUbToGm(scaleOffset, SCALE_UB_OFFSET, 1, scaleBytes, scaleBytes, scaleBytes);
+        return;
+    }
     CopyUbToGm(cGlobal_ + yOffset, Y_UB_OFFSET, static_cast<uint16_t>(tile.rows), tile.validCols / ELEMENTS_PER_BYTE,
                NORMALIZED_COLS / ELEMENTS_PER_BYTE, static_cast<uint32_t>(shape_.n / ELEMENTS_PER_BYTE));
     CopyScaleFromUbToGm(scaleOffset, SCALE_BLOCK_UB_OFFSET, static_cast<uint16_t>(tile.rows),
                         validScales + static_cast<uint32_t>(padLastScale), storedScalesPerRow, SCALE_STORE_STRIDE);
 }
+#endif
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
@@ -541,7 +861,14 @@ __aicore__ inline BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeSc
                                            EnableLevel0_>::~BlockEpilogueRotateQuant()
 {
     if ASCEND_IS_AIV {
-        Drain();
+        // Wait for the last MTE3 read of each workspace before returning ownership to the caller.
+        for (uint32_t index = 0; index < WORKSPACE_COUNT; ++index) {
+            if constexpr (EnableLevel0_) {
+                auto lock = GetLevel0Bank(index).LockV();
+            } else {
+                auto lock = GetInputSlot(index).LockV();
+            }
+        }
     }
 }
 
@@ -552,7 +879,7 @@ BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_, E
 {
     const int64_t alignN = Gemm::CeilAlign(params.cols, static_cast<int64_t>(Gemm::BLOCK_CUBE));
     // BlockMmad takes the slot-0 view and adds its ping-pong offset when issuing Fixpipe.
-    const uint32_t offset = X_UB_OFFSET + params.slot * (AscendC::TOTAL_UB_SIZE / WORKSPACE_COUNT);
+    const uint32_t offset = X_UB_OFFSET + params.slot * (AscendC::TOTAL_UB_SIZE / DOUBLE_BUFFER_SLOTS);
     return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(offset),
                                 asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(params.rows, alignN));
 }
@@ -564,7 +891,7 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     if constexpr (EnableLevel0_) {
         level0_ = params.level0;
         const uint32_t base = level0_.workspaceBase;
-        const bool validWorkspace = base % 32 == 0 &&
+        const bool validWorkspace = base % AscendC::ONE_BLK_SIZE == 0 &&
                                     static_cast<uint64_t>(base) + NORMALIZED_WORKSPACE_BYTES <= AscendC::TOTAL_UB_SIZE;
         ASCENDC_ASSERT(validWorkspace, {
             KERNEL_LOG(
@@ -575,11 +902,12 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
         ubBaseOffset_ = base;
         ConfigureMx(params.mx);
     } else {
-        const uint32_t slotBytes = params.ubDB == 2 ? AscendC::TOTAL_UB_SIZE / 2 : AscendC::TOTAL_UB_SIZE;
+        const uint32_t slotBytes = params.ubDB == DOUBLE_BUFFER_SLOTS ? AscendC::TOTAL_UB_SIZE / DOUBLE_BUFFER_SLOTS :
+                                                                        AscendC::TOTAL_UB_SIZE;
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
-        const bool validInput = (params.ubDB == 1 || params.ubDB == 2) && !params.splitM;
+        const bool validInput = (params.ubDB == 1 || params.ubDB == DOUBLE_BUFFER_SLOTS) && !params.splitM;
 #else
-        const bool validInput = params.ubDB == 1 || params.ubDB == 2;
+        const bool validInput = params.ubDB == 1 || params.ubDB == DOUBLE_BUFFER_SLOTS;
 #endif
         const bool validWorkspace = validInput && WorkspaceBytes(0) <= slotBytes;
         ASCENDC_ASSERT(validWorkspace, {
@@ -590,7 +918,6 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
                 params.ubDB, params.splitM ? 1 : 0, static_cast<uint64_t>(WorkspaceBytes(0)),
                 static_cast<uint64_t>(slotBytes));
         });
-        SetWorkspace(0, 0);
         ConfigureMx(params);
     }
 }
@@ -599,9 +926,8 @@ template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, 
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
                                                 EnableLevel0_>::ConfigureMx(const MxParams& params)
 {
-    inputDoubleBuffered_ = params.ubDB == 2;
-    ubSlotBytes_ = inputDoubleBuffered_ ? AscendC::TOTAL_UB_SIZE / 2 : AscendC::TOTAL_UB_SIZE;
-    deferWriteback_ = inputDoubleBuffered_ && !EnableLevel0_;
+    inputDoubleBuffered_ = params.ubDB == DOUBLE_BUFFER_SLOTS;
+    ubSlotBytes_ = inputDoubleBuffered_ ? AscendC::TOTAL_UB_SIZE / DOUBLE_BUFFER_SLOTS : AscendC::TOTAL_UB_SIZE;
     splitM_ = params.splitM;
     inputSequence_ = 0;
     InitGlobalBuffer(params);
@@ -610,65 +936,33 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
                     params.dstTypeMax, params.invDstTypeMax);
 }
 
+#ifdef __NPU_ARCH__
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
-__aicore__ inline uint32_t
+__aicore__ inline Gemm::BufferSlot
 BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_, EnableLevel0_>::WaitForFixpipe() const
 {
     const uint32_t slot = inputDoubleBuffered_ ? inputSequence_ & 1U : 0U;
     Gemm::Sync::WaitForCube<Gemm::Sync::SYNC_MODE_INTRA, PIPE_V>(Gemm::Sync::FIXPIPE_AIC_READY_FLAG_BASE + slot);
-    return slot;
+    return GetInputSlot(slot);
 }
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
-                                                EnableLevel0_>::ReleaseFixpipe(uint32_t slot, bool hasMte3Dependency)
+                                                EnableLevel0_>::AcknowledgeFixpipe(const Gemm::BufferSlot& input)
 {
-    if (!hasMte3Dependency) {
-        // Order Vector reads before ACK when no GM store already orders MTE3.
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(slot);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(slot);
-    }
-    Gemm::Sync::NotifyCube<Gemm::Sync::SYNC_MODE_INTRA, PIPE_MTE3>(Gemm::Sync::FIXPIPE_AIV_ACK_FLAG_BASE + slot);
+    // The caller holds the input slot on MTE3 through the ACK.
+    Gemm::Sync::NotifyCube<Gemm::Sync::SYNC_MODE_INTRA, PIPE_MTE3>(Gemm::Sync::FIXPIPE_AIV_ACK_FLAG_BASE + input.Id());
     ++inputSequence_;
 }
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
-                                                EnableLevel0_>::SetWorkspace(uint32_t ubBaseOffset,
-                                                                             uint32_t writebackEventId)
+                                                EnableLevel0_>::QuantizeRqTile(uint64_t offset, int64_t blkM, int64_t k)
 {
-    // The consumer advances once for every Fixpipe chunk, including zero-row lanes.
-    ubBaseOffset_ = ubBaseOffset;
-    writebackEventId_ = writebackEventId;
-}
-
-template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
-__aicore__ inline void
-BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_, EnableLevel0_>::Drain()
-{
-    for (uint32_t eventId = 0; eventId < WORKSPACE_COUNT; ++eventId) {
-        DrainWorkspace(eventId);
-    }
-}
-
-template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
-__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
-                                                EnableLevel0_>::DrainWorkspace(uint32_t writebackEventId)
-{
-    if (pendingWriteback_[writebackEventId]) {
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(writebackEventId);
-        pendingWriteback_[writebackEventId] = false;
-    }
-}
-
-template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
-__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
-                                                EnableLevel0_>::Quant(uint64_t offset, int64_t blkM, int64_t k)
-{
-    DrainWorkspace(writebackEventId_);
     const bool validWorkspace = blkM > 0 && k > 0 &&
                                 static_cast<uint64_t>(blkM) * static_cast<uint64_t>(k) <= MN_SIZE &&
                                 WorkspaceBytes(static_cast<uint32_t>(blkM)) <= ubSlotBytes_;
+
     ASCENDC_ASSERT(validWorkspace, {
         KERNEL_LOG(KERNEL_ERROR,
                    "RotateQuant epilogue tile exceeds its workspace: blkM %ld, k %ld, blkM * k must be within %d, "
@@ -676,33 +970,43 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
                    blkM, k, MN_SIZE, static_cast<uint64_t>(WorkspaceBytes(static_cast<uint32_t>(blkM))),
                    static_cast<uint64_t>(ubSlotBytes_));
     });
-    uint32_t mnSize = blkM * k;
-    uint64_t yOffset = offset * static_cast<uint64_t>(k);
-    ComputeMxQuant(mnSize);
+    ComputeMxQuant(blkM * k);
 
-    uint32_t nScaleSize = Gemm::CeilDiv<int64_t>(shape_.n, GROUP_SIZE);
-    uint32_t isOdd = nScaleSize & 1;
-    nScaleSize += isOdd;
     if (shape_.b > 1) {
-        uint64_t mIdx = offset / shape_.b;
-        uint64_t bIdx = offset % shape_.b;
-        uint64_t scaleOffset = mIdx * nScaleSize + Gemm::CeilDiv<uint64_t>(bIdx * k, GROUP_SIZE);
         uint16_t scaleBlockN = Gemm::CeilDiv<int64_t>(k, GROUP_SIZE);
-        uint16_t dataSize = scaleBlockN + ((bIdx == shape_.b - 1) ? isOdd : 0);
-
         // CopyScaleFromUbToGm 按行距 SCALE_STORE_STRIDE(32B) 读取, 清零必须覆盖每行完整行距,
         // 否则最后一个 bIdx 的 pad 字节(行 m 的 m*32+1 处)读到未初始化 UB, 污染 scale 输出
         ClearScaleBlock(blkM);
         ComputeTransLayout(blkM, scaleBlockN);
         if constexpr (AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value) {
             // A packed K=32 row occupies only 16 bytes. Give MTE3 a 32-byte UB row pitch.
-            if (k < 64 && blkM > 1) {
+            if (k < FP4_ELEMENTS_PER_BYTE * AscendC::ONE_BLK_SIZE && blkM > 1) {
                 AscendC::PipeBarrier<PIPE_V>();
                 TransFp4Output(blkM, k);
             }
         }
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(writebackEventId_);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(writebackEventId_);
+    } else if (Gemm::CeilDiv<int64_t>(shape_.n, GROUP_SIZE) & 1) {
+        const uint32_t nKRatio = shape_.n / k;
+        ClearScaleBlock(blkM);
+        PadScale(nKRatio, offset % nKRatio, blkM);
+    }
+}
+
+template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
+__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
+                                                EnableLevel0_>::StoreRqTile(uint64_t offset, int64_t blkM, int64_t k)
+{
+    const uint32_t mnSize = blkM * k;
+    const uint64_t yOffset = offset * static_cast<uint64_t>(k);
+    uint32_t nScaleSize = Gemm::CeilDiv<int64_t>(shape_.n, GROUP_SIZE);
+    const uint32_t isOdd = nScaleSize & 1;
+    nScaleSize += isOdd;
+    if (shape_.b > 1) {
+        const uint64_t mIdx = offset / shape_.b;
+        const uint64_t bIdx = offset % shape_.b;
+        const uint64_t scaleOffset = mIdx * nScaleSize + Gemm::CeilDiv<uint64_t>(bIdx * k, GROUP_SIZE);
+        const uint16_t scaleBlockN = Gemm::CeilDiv<int64_t>(k, GROUP_SIZE);
+        const uint16_t dataSize = scaleBlockN + ((bIdx == shape_.b - 1) ? isOdd : 0);
         CopyOutputFromUbToGm(yOffset, blkM, k, shape_.n);
         CopyScaleFromUbToGm(scaleOffset, SCALE_BLOCK_UB_OFFSET, blkM, dataSize, nScaleSize, SCALE_STORE_STRIDE);
     } else if (isOdd == 1) {
@@ -710,27 +1014,13 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
         uint64_t mIdx = offset / nKRatio;
         uint32_t nkIdx = offset % nKRatio;
         uint64_t scaleOffset = mIdx * nScaleSize + nkIdx;
-        ClearScaleBlock(blkM);
-        PadScale(nKRatio, nkIdx, blkM);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(writebackEventId_);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(writebackEventId_);
         CopyOutputFromUbToGm(yOffset, 1, mnSize, 0);
         CopyPadScaleFromUbToGm(scaleOffset, nKRatio, nkIdx, blkM);
     } else {
         uint64_t scaleOffset = offset * Gemm::CeilDiv<int64_t>(k, GROUP_SIZE);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(writebackEventId_);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(writebackEventId_);
         CopyOutputFromUbToGm(yOffset, 1, mnSize, 0);
         uint32_t scaleSize = Gemm::CeilDiv<uint32_t>(mnSize, GROUP_SIZE);
         CopyScaleFromUbToGm(scaleOffset, SCALE_UB_OFFSET, 1, scaleSize, 0, scaleSize);
-    }
-
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(writebackEventId_);
-    if (deferWriteback_) {
-        // The other workspace can execute Vector work while this slot is written to GM.
-        pendingWriteback_[writebackEventId_] = true;
-    } else {
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(writebackEventId_);
     }
 }
 
@@ -740,27 +1030,54 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
                                                                            const BlockCoord& blockCoord)
 {
     const int64_t fullM = asc::te::get<Gemm::MNK_M>(blockShape);
-    const int64_t rowsPerAiv = splitM_ ? Gemm::CeilDiv(fullM, int64_t{2}) : fullM;
+    const int64_t rowsPerAiv = splitM_ ? Gemm::CeilDiv(fullM, AIVS_PER_SPLIT_M_TILE) : fullM;
     const int64_t rowStart = static_cast<int64_t>(AscendC::GetSubBlockIdx()) * rowsPerAiv;
     const int64_t localRows = Gemm::Max(int64_t{0}, Gemm::Min(rowsPerAiv, fullM - rowStart));
     if constexpr (EnableLevel0_) {
+        if (level0_.rqPanels) {
+            // Folded panels have N == K. The one-row group tail spans several K-wide Fixpipe slices.
+            const int64_t width = asc::te::get<Gemm::MNK_N>(blockShape);
+            if (width > asc::te::get<Gemm::MNK_K>(blockShape)) {
+                ConsumeGroupTailBlock(asc::te::get<Gemm::MNK_M>(blockCoord), asc::te::get<Gemm::MNK_N>(blockCoord),
+                                      static_cast<uint32_t>(width));
+                return;
+            }
+            const int64_t first = (asc::te::get<Gemm::MNK_M>(blockCoord) + rowStart) * level0_.rotK;
+            ConsumeFolded(first, static_cast<uint32_t>(localRows));
+            return;
+        }
         const RotateQuantTileContext tile{asc::te::get<Gemm::MNK_M>(blockCoord) + rowStart,
                                           asc::te::get<Gemm::MNK_N>(blockCoord), static_cast<uint32_t>(localRows),
                                           static_cast<uint32_t>(asc::te::get<Gemm::MNK_N>(blockShape))};
-        RunLevel0Tile(tile, level0_);
+        RunLevel0Tile(tile);
     } else {
-        const uint32_t slot = WaitForFixpipe();
-        SetWorkspace(slot * ubSlotBytes_, slot);
-        DrainWorkspace(slot);
-        if (localRows > 0) {
-            const int64_t k = asc::te::get<Gemm::MNK_N>(blockShape);
-            const uint64_t offset = (asc::te::get<Gemm::MNK_M>(blockCoord) + rowStart) * shape_.b +
-                                    asc::te::get<Gemm::MNK_B>(blockCoord);
-            Quant(offset, localRows, k);
+        const auto input = WaitForFixpipe();
+        ubBaseOffset_ = input.Addr();
+        const int64_t k = asc::te::get<Gemm::MNK_N>(blockShape);
+        const uint64_t offset = (asc::te::get<Gemm::MNK_M>(blockCoord) + rowStart) * shape_.b +
+                                asc::te::get<Gemm::MNK_B>(blockCoord);
+        {
+            auto lock = input.LockV();
+            if (localRows > 0) {
+                QuantizeRqTile(offset, localRows, k);
+            }
         }
-        ReleaseFixpipe(slot, localRows > 0);
+        {
+            auto lock = input.LockMte3();
+            if (localRows > 0) {
+                StoreRqTile(offset, localRows, k);
+            }
+            AcknowledgeFixpipe(input);
+        }
     }
 }
+#else
+// The host pass only needs the callback signature.
+template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
+__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
+                                                EnableLevel0_>::operator()(const BlockShape&, const BlockCoord&)
+{}
+#endif
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
@@ -795,20 +1112,21 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     invDstTypeMax_ = invDstTypeMax;
 
     // 进位附加值规则统一为 gelu_tanh 语义（DYN 路径使用）
-    addValueBits_ = dstTypeMax_ == SEVEN_FLOAT ? ADD_VALUE_FOR_BF16_MAN2 : ADD_VALUE_FOR_BF16_MAN1;
+    addValueBits_ = dstTypeMax_ == FP4_DYNAMIC_SCALE_ALT_MAX ? ADD_VALUE_FOR_BF16_MAN2 : ADD_VALUE_FOR_BF16_MAN1;
 
     if constexpr (AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value) {
         fpEmax_ = FP4_E2M1_MAX_EXP;
     } else if constexpr (AscendC::IsSameType<DataTypeOut, fp8_e4m3fn_t>::value) {
         fpEmax_ = FP8_E4M3_MAX_EXP;
         // FP8 时 host 强制 dstTypeMax=0（下刷的 invDstTypeMax 为 0），cuBLAS 路径按输出 dtype 取 1/dstTypeMax
-        invDstTypeMax_ = 1.0f / 448.0f;
+        invDstTypeMax_ = 1.0f / FP8_E4M3FN_MAX_VALUE;
     } else if constexpr (AscendC::IsSameType<DataTypeOut, fp8_e5m2_t>::value) {
         fpEmax_ = FP8_E5M2_MAX_EXP;
-        invDstTypeMax_ = 1.0f / 57344.0f;
+        invDstTypeMax_ = 1.0f / FP8_E5M2_MAX_VALUE;
     }
 }
 
+#ifdef __NPU_ARCH__
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
                                                 EnableLevel0_>::CopyUbToGm(__gm__ int8_t* dst, uint32_t srcUbOffset,
@@ -831,13 +1149,13 @@ BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_, E
     uint32_t srcUbOffset = Y_UB_OFFSET;
     uint32_t srcStride = dataSize;
     if constexpr (AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value) {
-        offset >>= 1;
-        dataSize >>= 1;
-        dstStride >>= 1;
+        offset /= FP4_ELEMENTS_PER_BYTE;
+        dataSize /= FP4_ELEMENTS_PER_BYTE;
+        dstStride /= FP4_ELEMENTS_PER_BYTE;
         srcStride = dataSize;
-        if (blockCount > 1 && dataSize < SCALE_STORE_STRIDE) {
+        if (blockCount > 1 && dataSize < AscendC::ONE_BLK_SIZE) {
             srcUbOffset = X_UB_OFFSET;
-            srcStride = SCALE_STORE_STRIDE;
+            srcStride = AscendC::ONE_BLK_SIZE;
         }
     }
     CopyUbToGm(cGlobal_ + offset, srcUbOffset, blockCount, dataSize, srcStride, dstStride == 0 ? dataSize : dstStride);
@@ -909,11 +1227,11 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     Tile::MxQuantConfig cfg{Tile::MxScaleAlg::OCP, fpEmax_, invDstTypeMax_, addValueBits_, false};
     // The original RotateQuant only rounds subnormal scales up for FP8.
     cfg.roundSubnormalScaleUp = !AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value;
-    if (scaleAlg_ == 1) { // per-channel cuBLAS（仅 FP8）
+    if (scaleAlg_ == SCALE_ALG_PER_CHANNEL) { // per-channel cuBLAS（仅 FP8）
         cfg.alg = Tile::MxScaleAlg::CUBLAS;
-    } else if (scaleAlg_ == 0) {
+    } else if (scaleAlg_ == SCALE_ALG_OCP) {
         cfg.alg = Tile::MxScaleAlg::OCP;
-    } else if (dstTypeMax_ == SIX_FLOAT || dstTypeMax_ == SEVEN_FLOAT) {
+    } else if (dstTypeMax_ == FP4_E2M1_MAX_VALUE || dstTypeMax_ == FP4_DYNAMIC_SCALE_ALT_MAX) {
         cfg.alg = Tile::MxScaleAlg::DYN_DTYPE_RANGE;
     } else { // FP4 cuBLAS: dstTypeMax in [6, 12], excluding 6 and 7.
         cfg.alg = Tile::MxScaleAlg::CUBLAS;
@@ -922,10 +1240,10 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     Tile::MxQuant<DataTypeOut> mx;
     if (needClamp_) {
         // 钳位链路: limit = absMax * alpha；useExp: OCP 取 limit 指数字段，其余取 limit 全位
-        mx.GroupMaxExp(srcTensor, maxExpTensor, limitTensor, totalDataInUB, alpha_, scaleAlg_ == 0);
+        mx.GroupMaxExp(srcTensor, maxExpTensor, limitTensor, totalDataInUB, alpha_, scaleAlg_ == SCALE_ALG_OCP);
     } else {
         // useAbs: OCP 取指数字段，cuBLAS/Dyn 取绝对值位
-        mx.GroupMaxExp(srcTensor, maxExpTensor, totalDataInUB, scaleAlg_ != 0);
+        mx.GroupMaxExp(srcTensor, maxExpTensor, totalDataInUB, scaleAlg_ != SCALE_ALG_OCP);
     }
     if constexpr (EnableLevel0_) {
         AscendC::PipeBarrier<PIPE_V>();
@@ -995,7 +1313,7 @@ template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, 
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
                                                 EnableLevel0_>::TransFp4Output(uint16_t mSize, uint16_t kSize)
 {
-    uint32_t packedBytes = kSize / 2;
+    uint32_t packedBytes = kSize / FP4_ELEMENTS_PER_BYTE;
     auto srcLayout = Gemm::MakeNDExtLayout<int8_t>(mSize, packedBytes, Gemm::Align16(packedBytes));
     auto dstLayout = Gemm::MakeNDExtLayout<int8_t>(mSize, packedBytes, Gemm::Align32(packedBytes));
     auto src = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, int8_t>(ubBaseOffset_ + Y_UB_OFFSET),
@@ -1087,75 +1405,183 @@ __simd_vf__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, Data
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
-                                                EnableLevel0_>::RunLevel0Tile(const RotateQuantTileContext& tile,
-                                                                              const Level0Params& level0)
+                                                EnableLevel0_>::RunLevel0Tile(const RotateQuantTileContext& tile)
 {
-    // Both AIVs consume one credit per K-wide slice, including the zero-row lane.
-    const uint32_t slices = tile.validCols / level0.rotK;
-    for (uint32_t slice = 0; slice < slices; ++slice) {
-        const uint32_t slot = WaitForFixpipe();
-        if (tile.rows != 0) {
-            auto src = reinterpret_cast<__ubuf__ bfloat16_t*>(slot * ubSlotBytes_);
-            auto dst = reinterpret_cast<__ubuf__ bfloat16_t*>(ubBaseOffset_ + level0.collectUbOffset) +
-                       slice * level0.tileRows * level0.rotK;
-            asc_vf_call<CollectSliceVf>(src, dst, tile.rows, level0.inputPitch, level0.rotK);
-            AscendC::PipeBarrier<PIPE_V>();
-        }
-        ReleaseFixpipe(slot, false);
-    }
-    if (tile.rows == 0 || tile.validCols == 0) {
+    if (tile.validCols == 0) {
         return;
     }
+    const auto firstInput = WaitForFixpipe();
+    auto collect = [&](const Gemm::BufferSlot& firstBank) __aicore__ {
+        auto input = firstInput;
+        uint32_t col = 0;
+        for (;;) {
+            {
+                auto lock = input.LockV();
+                auto src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.Addr());
+                for (uint32_t row = 0; row < tile.rows; row += MAX_NORMALIZED_ROWS) {
+                    const uint32_t bankOffset = (row / MAX_NORMALIZED_ROWS) * level0_.workspaceStride;
+                    auto dst = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr() + bankOffset);
+                    asc_vf_call<CopyPanelVf>(src + row * level0_.inputPitch, dst + col,
+                                             Gemm::Min(tile.rows - row, MAX_NORMALIZED_ROWS), level0_.inputPitch,
+                                             level0_.rotK);
+                }
+            }
+            {
+                auto lock = input.LockMte3();
+                AcknowledgeFixpipe(input);
+            }
+            col += level0_.rotK;
+            if (col >= tile.validCols) {
+                break;
+            }
+            input = WaitForFixpipe();
+        }
+    };
+    auto getTile = [&](uint32_t row) __aicore__ {
+        return RotateQuantTileContext{tile.mStart + row, tile.nStart, Gemm::Min(tile.rows - row, MAX_NORMALIZED_ROWS),
+                                      tile.validCols};
+    };
+    ProcessLevel0Banks(tile.rows, collect, getTile);
+}
 
-    NormalizeTile(tile, level0);
-    ComputeNormalizedTile(tile);
-    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
-    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
-    StoreLevel0Scale(tile, level0);
-    StoreNormalizedTile(tile);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(OUTPUT_EVENT);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(OUTPUT_EVENT);
+template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
+template <typename CollectPanels, typename GetTile>
+__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
+                                                EnableLevel0_>::ProcessLevel0Banks(uint32_t rows,
+                                                                                   const CollectPanels& collect,
+                                                                                   const GetTile& getTile)
+{
+    const bool twoBanks = rows > MAX_NORMALIZED_ROWS;
+    const uint32_t lastIndex = twoBanks ? 1U : (level0_.workspaceStride ? nextLevel0Bank_ : 0U);
+    const auto lastBank = GetLevel0Bank(lastIndex);
+    nextLevel0Bank_ ^= 1U;
+    if (rows == 0) {
+        collect(lastBank); // Both AIVs must acknowledge even when only one received rows.
+        return;
+    }
+    const auto lastTile = getTile(twoBanks ? MAX_NORMALIZED_ROWS : 0U);
+    {
+        auto lastLock = lastBank.LockV();
+        if (twoBanks) {
+            const auto firstBank = GetLevel0Bank(0);
+            const auto firstTile = getTile(0);
+            {
+                auto firstLock = firstBank.LockV();
+                collect(firstBank);
+                PrepareLevel0Tile(firstTile, firstBank);
+            }
+            // MTE3 can write this bank while V processes the last bank.
+            FinishLevel0Tile(firstTile, firstBank);
+        } else {
+            collect(lastBank);
+        }
+        PrepareLevel0Tile(lastTile, lastBank);
+    }
+    FinishLevel0Tile(lastTile, lastBank);
 }
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
-                                                EnableLevel0_>::NormalizeTile(const RotateQuantTileContext& tile,
-                                                                              const Level0Params& level0)
+                                                EnableLevel0_>::PrepareLevel0Tile(const RotateQuantTileContext& tile,
+                                                                                  const Gemm::BufferSlot& bank)
 {
-    auto collectLayout = Gemm::MakeNDExtLayout<bfloat16_t>(1, level0.tileRows * NORMALIZED_COLS,
-                                                           level0.tileRows * NORMALIZED_COLS);
-    auto collect = asc::te::make_tensor(
-        asc::te::make_mem_ptr<asc::te::location::ub, bfloat16_t>(ubBaseOffset_ + level0.collectUbOffset),
-        collectLayout);
-    auto inputLayout = Gemm::MakeNDExtLayout<bfloat16_t>(tile.rows, NORMALIZED_COLS, NORMALIZED_COLS);
+    ubBaseOffset_ = bank.Addr();
+    auto input = reinterpret_cast<__ubuf__ bfloat16_t*>(ubBaseOffset_);
+    if (tile.validCols < NORMALIZED_COLS) {
+        asc_vf_call<PadTailVf>(input, tile.rows, tile.validCols);
+    }
+    AscendC::PipeBarrier<PIPE_V>();
+    ClampNormalizedInput(tile.rows, level0_);
+    if constexpr (AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value) {
+        auto scale = reinterpret_cast<__ubuf__ float*>(ubBaseOffset_ + level0_.level0ScaleUbOffset);
+        asc_vf_call<NormalizeVf>(input, scale, tile.rows);
+        ComputeNormalizedTile(tile);
+    } else {
+        // Reuse MX scratch for maxima and the per-row exact-division flags.
+        auto scratch = reinterpret_cast<__ubuf__ float*>(ubBaseOffset_ + LIMIT_UB_OFFSET);
+        asc_vf_call<MaximaVf>(input, scratch, tile.rows);
+        AscendC::PipeBarrier<PIPE_V>();
+        asc_vf_call<ScalesVf>(scratch, tile.rows);
+    }
+}
+
+template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
+__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
+                                                EnableLevel0_>::FinishLevel0Tile(const RotateQuantTileContext& tile,
+                                                                                 const Gemm::BufferSlot& bank)
+{
+    if constexpr (!AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value) {
+        uint32_t exactRows;
+        {
+            auto lock = bank.Lock<PIPE_S>();
+            exactRows = ReadExactRowMask(tile.rows);
+        }
+        {
+            auto lock = bank.LockV();
+            NormalizeFp8(tile.rows, exactRows);
+            ComputeNormalizedTile(tile);
+        }
+    }
+    auto lock = bank.LockMte3();
+    StoreLevel0Scale(tile, level0_);
+    StoreNormalizedTile(tile);
+}
+
+template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
+__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
+                                                EnableLevel0_>::ConsumeFolded(int64_t firstElement, uint32_t halfRows)
+{
+    const auto input = WaitForFixpipe();
+    const uint32_t width = Gemm::Min<int64_t>(shape_.n, NORMALIZED_COLS);
+    const uint32_t blocks = halfRows * level0_.rotK / width;
+    auto collect = [&](const Gemm::BufferSlot& firstBank) __aicore__ {
+        {
+            auto lock = input.LockV();
+            auto src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.Addr());
+            auto dst = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr());
+            if (blocks > 0) {
+                asc_vf_call<CopyPanelVf>(src, dst, Gemm::Min(blocks, MAX_NORMALIZED_ROWS), width, width);
+            }
+            if (blocks > MAX_NORMALIZED_ROWS) {
+                auto next = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr() + level0_.workspaceStride);
+                asc_vf_call<CopyPanelVf>(src + MAX_NORMALIZED_ROWS * width, next, blocks - MAX_NORMALIZED_ROWS, width,
+                                         width);
+            }
+        }
+        auto lock = input.LockMte3();
+        AcknowledgeFixpipe(input);
+    };
+    auto getTile = [&](uint32_t row) __aicore__ {
+        const int64_t pos = firstElement + row * width;
+        return RotateQuantTileContext{pos / shape_.n, pos % shape_.n, Gemm::Min(blocks - row, MAX_NORMALIZED_ROWS),
+                                      width, width == NORMALIZED_COLS};
+    };
+    ProcessLevel0Banks(blocks, collect, getTile);
+}
+
+template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
+__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
+                                                EnableLevel0_>::ClampNormalizedInput(uint32_t rows,
+                                                                                     const Level0Params& level0)
+{
+    if (!level0.needClamp) {
+        return;
+    }
+    auto inputLayout = Gemm::MakeNDExtLayout<bfloat16_t>(rows, NORMALIZED_COLS, NORMALIZED_COLS);
     auto input = asc::te::make_tensor(
         asc::te::make_mem_ptr<asc::te::location::ub, bfloat16_t>(ubBaseOffset_ + X_UB_OFFSET), inputLayout);
-    auto scaleLayout = Gemm::MakeNDExtLayout<float>(tile.rows, 1, SCALE_ROW_BYTES / sizeof(float));
-    auto scale = asc::te::make_tensor(
-        asc::te::make_mem_ptr<asc::te::location::ub, float>(ubBaseOffset_ + level0.level0ScaleUbOffset), scaleLayout);
     auto inputAddr = reinterpret_cast<__ubuf__ bfloat16_t*>(input.data().get());
-
-    // The collect allocation includes a full vector read guard for K=32/64 loads.
-    asc_vf_call<GatherVf>(reinterpret_cast<__ubuf__ bfloat16_t*>(collect.data().get()), inputAddr, tile.rows,
-                          level0.tileRows, level0.rotK, tile.validCols);
+    auto groupLayout = Gemm::MakeNDExtLayout<int8_t>(1, rows * GROUPS_PER_BLOCK, rows * GROUPS_PER_BLOCK);
+    auto limit = asc::te::make_tensor(
+        asc::te::make_mem_ptr<asc::te::location::ub, bfloat16_t>(ubBaseOffset_ + LIMIT_UB_OFFSET), groupLayout);
+    auto maxExp = asc::te::make_tensor(
+        asc::te::make_mem_ptr<asc::te::location::ub, uint16_t>(ubBaseOffset_ + MAX_EXP_UB_OFFSET), groupLayout);
+    Tile::MxQuant<DataTypeOut> mx;
+    // Only the BF16 limits are consumed here; MX computes its own exponents after level0.
+    mx.GroupMaxExp(input, maxExp, limit, rows * NORMALIZED_COLS, level0.alpha, false);
     AscendC::PipeBarrier<PIPE_V>();
-
-    if (level0.needClamp) {
-        auto groupLayout = Gemm::MakeNDExtLayout<int8_t>(1, tile.rows * GROUPS_PER_BLOCK, tile.rows * GROUPS_PER_BLOCK);
-        auto limit = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::ub, bfloat16_t>(ubBaseOffset_ + LIMIT_UB_OFFSET), groupLayout);
-        auto maxExp = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::ub, uint16_t>(ubBaseOffset_ + MAX_EXP_UB_OFFSET), groupLayout);
-        Tile::MxQuant<DataTypeOut> mx;
-        // Only the BF16 limits are consumed here; MX computes its own exponents after level0.
-        mx.GroupMaxExp(input, maxExp, limit, tile.rows * NORMALIZED_COLS, level0.alpha, false);
-        AscendC::PipeBarrier<PIPE_V>();
-        asc_vf_call<ClampVf>(inputAddr, reinterpret_cast<__ubuf__ bfloat16_t*>(limit.data().get()), tile.rows * 2);
-        AscendC::PipeBarrier<PIPE_V>();
-    }
-
-    asc_vf_call<NormalizeVf>(inputAddr, reinterpret_cast<__ubuf__ float*>(scale.data().get()), tile.rows);
-    // MX re-reads the BF16 normalization output from the same UB region.
+    asc_vf_call<ClampVf>(inputAddr, reinterpret_cast<__ubuf__ bfloat16_t*>(limit.data().get()),
+                         rows * (NORMALIZED_COLS / CLAMP_ELEMENTS_PER_ITERATION));
     AscendC::PipeBarrier<PIPE_V>();
 }
 
@@ -1168,7 +1594,8 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
                                tile.nStart / NORMALIZED_COLS) *
                               sizeof(float);
     auto ubLayout = Gemm::MakeNDExtLayout<int8_t>(tile.rows, sizeof(float), SCALE_ROW_BYTES);
-    auto gmLayout = Gemm::MakeNDExtLayout<int8_t>(tile.rows, sizeof(float), level0.scalesPerRow * sizeof(float));
+    auto gmLayout = Gemm::MakeNDExtLayout<int8_t>(tile.rows, sizeof(float),
+                                                  (tile.contiguousBlocks ? 1 : level0.scalesPerRow) * sizeof(float));
     auto src = asc::te::make_tensor(
         asc::te::make_mem_ptr<asc::te::location::ub, int8_t>(ubBaseOffset_ + level0.level0ScaleUbOffset), ubLayout);
     auto dst = asc::te::make_tensor(
@@ -1176,6 +1603,7 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
         gmLayout);
     asc::te::copy(asc::te::make_copy(asc::te::copy_ub_to_gm{}), dst, src);
 }
+#endif // __NPU_ARCH__
 
 } // namespace Block
 } // namespace Epilogue

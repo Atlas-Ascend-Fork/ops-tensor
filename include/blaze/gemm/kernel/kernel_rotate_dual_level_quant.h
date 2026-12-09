@@ -24,8 +24,7 @@ namespace Blaze {
 namespace Gemm {
 namespace Kernel {
 
-// Schedule original rows and complete 512-column level0 blocks. Only individual
-// K-wide Fixpipe results alternate slots; the quantization workspace is private.
+// Schedule complete Level0 blocks in private UB, using folded RQ panels when available.
 template <class ProblemShape_, class BlockMmad_, class BlockEpilogue_, class BlockScheduler_>
 class GemmUniversal<ProblemShape_, BlockMmad_, BlockEpilogue_, BlockScheduler_,
                     AscendC::Std::enable_if_t<AscendC::Std::is_same_v<
@@ -61,6 +60,7 @@ public:
         typename BlockScheduler::Params schedulerParams{};
         GM_ADDR groupListGmAddr{nullptr};
         typename BlockEpilogue::Params epilogueParams{};
+        bool foldedGroupPanels{false}; // Shared-rotation folded panels in ordinary or grouped mode.
     };
 
     __aicore__ inline void operator()(const Params& params)
@@ -85,7 +85,13 @@ public:
                 }
             }
             if constexpr (IS_GROUPED) {
-                ProcessGroups<BlockScheduler>(params, blockMmad, epilogue, core, coreCount);
+                if (params.foldedGroupPanels) {
+                    ProcessGroups<true>(params, blockMmad, epilogue, core, coreCount);
+                } else {
+                    ProcessGroups<false>(params, blockMmad, epilogue, core, coreCount);
+                }
+            } else if (params.foldedGroupPanels) {
+                ProcessNormalFoldedPanels(params, core, coreCount, blockMmad, epilogue);
             } else {
                 const SchedulerShape shape{asc::te::get<MNK_M>(params.problemShape),
                                            asc::te::get<MNK_N>(params.problemShape),
@@ -113,12 +119,12 @@ private:
         uint32_t validCols;
     };
 
-    template <class Scheduler>
+    template <bool FoldedGroupPanels_>
     __aicore__ inline void ProcessGroups(const Params& params, BlockMmad& blockMmad, BlockEpilogue& epilogue,
                                          int64_t core, int64_t coreCount)
     {
         const auto& schedulerParams = params.schedulerParams;
-        Scheduler scheduler(schedulerParams);
+        BlockScheduler scheduler(schedulerParams);
         auto groupList = reinterpret_cast<__gm__ int64_t*>(params.groupListGmAddr);
         int64_t rowStart = 0;
         for (uint32_t group = 0; group < schedulerParams.groupNum; ++group) {
@@ -133,14 +139,75 @@ private:
             const int64_t groupRows = cumulative ? entry - rowStart : entry;
             scheduler.UpdateNextGroup(TupleShape{groupRows, asc::te::get<MNK_N>(params.problemShape),
                                                  asc::te::get<MNK_K>(params.problemShape), 1});
-            ProcessTasks(params, scheduler, scheduler.GetFirstBlockIdx(core), scheduler.GetBlockNums(), rowStart, group,
-                         blockMmad, epilogue, coreCount);
+            if constexpr (FoldedGroupPanels_) {
+                ProcessFoldedGroup(params, scheduler, group, rowStart, groupRows, core, coreCount, blockMmad, epilogue);
+            } else {
+                ProcessTasks(params, scheduler, scheduler.GetFirstBlockIdx(core), scheduler.GetBlockNums(), rowStart,
+                             group, blockMmad, epilogue, coreCount);
+            }
             rowStart += groupRows;
         }
     }
 
-    template <class Scheduler>
-    __aicore__ inline void ProcessTasks(const Params& params, Scheduler& scheduler, int64_t first, int64_t end,
+    template <class Scheduler_>
+    __aicore__ inline void ProcessFoldedGroup(const Params& params, Scheduler_& scheduler, uint32_t group,
+                                              int64_t rowStart, int64_t groupRows, int64_t core, int64_t coreCount,
+                                              BlockMmad& blockMmad, BlockEpilogue& epilogue)
+    {
+        const int64_t n = asc::te::get<MNK_N>(params.problemShape);
+        const int64_t k = asc::te::get<MNK_K>(params.problemShape);
+        const uint32_t width = Min<int64_t>(n, BlockEpilogue::NORMALIZED_COLS);
+        // Full RQ panels split at Level0 boundaries. With one N tile, the group's final task owns the remainder.
+        const bool oddTail = width > k && groupRows % 2 != 0 && params.epilogueParams.level0.scalesPerRow % 2 != 0;
+        const int64_t end = scheduler.GetBlockNums() - static_cast<int64_t>(oddTail);
+        int64_t task = scheduler.GetFirstBlockIdx(core);
+        for (; task < end; task += coreCount) {
+            const auto shape = scheduler.template GetBlockShape<false, BType>(task);
+            const auto coord = scheduler.GetOutputBlockCoord(task);
+            ProcessFoldedPanel(params, group, asc::te::get<MNK_M>(coord), asc::te::get<MNK_M>(shape), blockMmad,
+                               epilogue);
+        }
+        if (oddTail && task == end) {
+            const auto shape = scheduler.template GetBlockShape<false, BType>(task);
+            const auto coord = scheduler.GetOutputBlockCoord(task);
+            const int64_t pairedRows = asc::te::get<MNK_M>(shape) - width / k;
+            if (pairedRows > 0) {
+                ProcessFoldedPanel(params, group, asc::te::get<MNK_M>(coord), pairedRows, blockMmad, epilogue);
+            }
+            // Each K-wide MMAD now has one original row. The same AIV collects the complete last block.
+            ProcessTile(params, {rowStart + groupRows - 1, n - width, 1, width}, group, blockMmad, epilogue);
+        }
+    }
+
+    __aicore__ inline void ProcessNormalFoldedPanels(const Params& params, int64_t core, int64_t coreCount,
+                                                     BlockMmad& blockMmad, BlockEpilogue& epilogue)
+    {
+        const int64_t k = asc::te::get<MNK_K>(params.problemShape);
+        const int64_t slicesPerRow = asc::te::get<MNK_N>(params.problemShape) / k;
+        const int64_t foldedRows = asc::te::get<MNK_M>(params.problemShape) * slicesPerRow;
+        const int64_t panelRows = static_cast<int64_t>(params.mmadParams.mL1);
+        const int64_t stepRows = coreCount * panelRows;
+        for (int64_t firstRow = core * panelRows; firstRow < foldedRows; firstRow += stepRows) {
+            const int64_t rows = Min(panelRows, foldedRows - firstRow);
+            ProcessFoldedPanel(params, /*group=*/0, firstRow, rows, blockMmad, epilogue);
+        }
+    }
+
+    __aicore__ inline void ProcessFoldedPanel(const Params& params, uint32_t group, int64_t firstRow, int64_t rows,
+                                              BlockMmad& blockMmad, BlockEpilogue& epilogue)
+    {
+        const int64_t k = asc::te::get<MNK_K>(params.problemShape);
+        if ASCEND_IS_AIC {
+            Multiply(params, firstRow * k, k, group, rows, blockMmad, epilogue);
+        }
+        if ASCEND_IS_AIV {
+            using BlockCoord = typename BlockEpilogue::BlockCoord;
+            epilogue(TupleShape{rows, k, k, 1}, BlockCoord{firstRow, 0, 0, 0});
+        }
+    }
+
+    template <class Scheduler_>
+    __aicore__ inline void ProcessTasks(const Params& params, Scheduler_& scheduler, int64_t first, int64_t end,
                                         int64_t rowStart, int64_t group, BlockMmad& blockMmad, BlockEpilogue& epilogue,
                                         int64_t coreCount)
     {
@@ -164,9 +231,8 @@ private:
             }
         }
         if ASCEND_IS_AIV {
-            using BlockShape = typename BlockEpilogue::BlockShape;
             using BlockCoord = typename BlockEpilogue::BlockCoord;
-            epilogue(BlockShape{tile.rows, tile.validCols, k, 1}, BlockCoord{tile.mStart, tile.nStart, 0, 0});
+            epilogue(TupleShape{tile.rows, tile.validCols, k, 1}, BlockCoord{tile.mStart, tile.nStart, 0, 0});
         }
     }
 
@@ -177,11 +243,18 @@ private:
         const int64_t k = asc::te::get<MNK_K>(params.problemShape);
         const int64_t rotations = asc::te::get<MNK_B>(params.problemShape);
         const int64_t b = tile.nStart / k + slice;
-        const int64_t rotationOffset = (group * rotations + (rotations == 1 ? 0 : b)) * k * k;
-        auto a = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::gm>(reinterpret_cast<__gm__ AType*>(params.mmadParams.aGmAddr) +
-                                                         tile.mStart * n + b * k),
-            Gemm::MakeNDExtLayout<AType>(tile.rows, k, n));
+        Multiply(params, tile.mStart * n + b * k, n, group * rotations + (rotations == 1 ? 0 : b), tile.rows, blockMmad,
+                 epilogue);
+    }
+
+    __aicore__ inline void Multiply(const Params& params, int64_t inputOffset, int64_t pitch, int64_t rotationIndex,
+                                    uint32_t rows, BlockMmad& blockMmad, const BlockEpilogue& epilogue)
+    {
+        const int64_t k = asc::te::get<MNK_K>(params.problemShape);
+        const int64_t rotationOffset = rotationIndex * k * k;
+        auto a = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(
+                                          reinterpret_cast<__gm__ AType*>(params.mmadParams.aGmAddr) + inputOffset),
+                                      Gemm::MakeNDExtLayout<AType>(rows, k, pitch));
         auto rotation = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::gm>(reinterpret_cast<__gm__ BType*>(params.mmadParams.bGmAddr) +
                                                          rotationOffset),
@@ -190,8 +263,8 @@ private:
         auto bias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(
                                              reinterpret_cast<__gm__ BiasType*>(params.mmadParams.biasGmAddr)),
                                          Gemm::MakeNDExtLayout<BiasType>(1, k, k));
-        auto output = epilogue.GetAccumulatorTensor({tile.rows, k, 0});
-        TupleShape shape{tile.rows, k, k, 1};
+        auto output = epilogue.GetAccumulatorTensor({rows, k, 0});
+        TupleShape shape{rows, k, k, 1};
         blockMmad(a, rotation, bias, output, shape, ENABLE_QUANT);
     }
 };
