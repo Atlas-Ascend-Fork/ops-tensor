@@ -429,6 +429,56 @@ private:
     static constexpr uint64_t GROUP_LIST_TYPE_OFFSET = 0U;
     static constexpr uint64_t K_ALIGNMENT = 64;
 
+    struct TileInfo {
+        uint64_t mSize;
+        uint64_t nSize;
+        uint64_t mOffset;
+        uint64_t nOffset;
+        uint64_t groupMOffset;
+    };
+
+    struct EpilogueContext {
+        const GmmWqgmmMxFinalizeRoutingKernel& kernel;
+        BlockEpilogue& blockEpilogue;
+        uint64_t nSize;
+        uint64_t kSize;
+        TileInfo pendingTile{};
+        bool hasPendingTile = false;
+
+        __aicore__ inline void ProcessPendingTile()
+        {
+            if (!hasPendingTile) {
+                return;
+            }
+            kernel.ReleaseOutputArena();
+            kernel.WaitFixpipeReady();
+            blockEpilogue(
+                typename BlockEpilogue::ProblemShape{0, static_cast<int64_t>(nSize), static_cast<int64_t>(kSize)},
+                typename BlockEpilogue::BlockShape{static_cast<int64_t>(pendingTile.mSize),
+                                                   static_cast<int64_t>(pendingTile.nSize), 0, 0},
+                typename BlockEpilogue::BlockCoord{static_cast<int64_t>(pendingTile.nOffset), 0, 0, 0,
+                                                   static_cast<int64_t>(pendingTile.mOffset),
+                                                   static_cast<int64_t>(pendingTile.mOffset)},
+                typename BlockEpilogue::BlockCoord{0, 0, 0, 0, static_cast<int64_t>(pendingTile.groupMOffset),
+                                                   static_cast<int64_t>(pendingTile.groupMOffset)});
+            hasPendingTile = false;
+        }
+
+        __aicore__ inline void PrefetchAndProcessPendingTile(const TileInfo& currentTile)
+        {
+            blockEpilogue.PrefetchRoutingMetadata(currentTile.mSize, currentTile.mOffset, currentTile.groupMOffset);
+            ProcessPendingTile();
+        }
+    };
+
+    // Preserve the weight prologue's nullary callback interface.
+    struct DrainPrevious {
+        EpilogueContext& epilogueContext;
+        TileInfo currentTile;
+
+        __aicore__ inline void operator()() const { epilogueContext.PrefetchAndProcessPendingTile(currentTile); }
+    };
+
     template <typename GroupListTensor_>
     __aicore__ inline int64_t GetSplitValueFromGroupList(const GroupListTensor_& groupList, uint32_t groupIdx)
     {
@@ -543,13 +593,7 @@ private:
                                                               AscendC::Std::Int<SCALE_C0>>;
         using MakeLayoutBias = asc::te::frame_layout_format<asc::te::nd_ext_layout_ptn>;
 
-        // Deferred epilogue state: the tile whose fixpipe result is pending on this AIV.
-        bool hasPendingTile = false;
-        uint64_t pendingM = 0;
-        uint64_t pendingN = 0;
-        uint64_t pendingMOffset = 0;
-        uint64_t pendingNOffset = 0;
-        uint64_t pendingGroupM = 0;
+        EpilogueContext epilogueContext{*this, blockEpilogue, nSize, kSize};
 
         for (uint32_t groupIdx = 0; groupIdx < groupNum; ++groupIdx) {
             const int64_t groupM = GetSplitValueFromGroupList(gmGroupList, groupIdx);
@@ -624,49 +668,16 @@ private:
                     SetFixpipeReady();
                 }
                 if ASCEND_IS_AIV {
-                    auto drainPrevious = [&]() __aicore__ {
-                        blockEpilogue.PrefetchRoutingMetadata(mL1Size, mOffset, groupMOffset);
-                        if (hasPendingTile) {
-                            ReleaseOutputArena();
-                            WaitFixpipeReady();
-                            blockEpilogue(
-                                typename BlockEpilogue::ProblemShape{0, static_cast<int64_t>(nSize),
-                                                                     static_cast<int64_t>(kSize)},
-                                typename BlockEpilogue::BlockShape{static_cast<int64_t>(pendingM),
-                                                                   static_cast<int64_t>(pendingN), 0, 0},
-                                typename BlockEpilogue::BlockCoord{static_cast<int64_t>(pendingNOffset), 0, 0, 0,
-                                                                   static_cast<int64_t>(pendingMOffset),
-                                                                   static_cast<int64_t>(pendingMOffset)},
-                                typename BlockEpilogue::BlockCoord{0, 0, 0, 0, static_cast<int64_t>(pendingGroupM),
-                                                                   static_cast<int64_t>(pendingGroupM)});
-                            hasPendingTile = false;
-                        }
-                    };
+                    DrainPrevious drainPrevious{epilogueContext, {mL1Size, nL1Size, mOffset, nOffset, groupMOffset}};
                     blockPrologue(weightGmTensor, biasGmTensor, kSize, kbL1Size, nL1Size, nOffset, nAlign,
                                   disableWeightL2, drainPrevious);
-                    pendingM = mL1Size;
-                    pendingN = nL1Size;
-                    pendingMOffset = mOffset;
-                    pendingNOffset = nOffset;
-                    pendingGroupM = groupMOffset;
-                    hasPendingTile = true;
+                    epilogueContext.pendingTile = drainPrevious.currentTile;
+                    epilogueContext.hasPendingTile = true;
                 }
             } while (scheduler.GetTileIdx(blockCoord));
         }
         if ASCEND_IS_AIV {
-            if (hasPendingTile) {
-                ReleaseOutputArena();
-                WaitFixpipeReady();
-                blockEpilogue(
-                    typename BlockEpilogue::ProblemShape{0, static_cast<int64_t>(nSize), static_cast<int64_t>(kSize)},
-                    typename BlockEpilogue::BlockShape{static_cast<int64_t>(pendingM), static_cast<int64_t>(pendingN),
-                                                       0, 0},
-                    typename BlockEpilogue::BlockCoord{static_cast<int64_t>(pendingNOffset), 0, 0, 0,
-                                                       static_cast<int64_t>(pendingMOffset),
-                                                       static_cast<int64_t>(pendingMOffset)},
-                    typename BlockEpilogue::BlockCoord{0, 0, 0, 0, static_cast<int64_t>(pendingGroupM),
-                                                       static_cast<int64_t>(pendingGroupM)});
-            }
+            epilogueContext.ProcessPendingTile();
         }
     }
 
