@@ -45,7 +45,14 @@ __aicore__ inline void Run(GM_ADDR aGm, GM_ADDR bGm, GM_ADDR biasGm, GM_ADDR sca
     using ScaleType = fp8_e8m0_t;
     using CType = OutputType_;
     using BiasType = OutputType_;
-    using DispatchPolicy = Blaze::Gemm::GroupedMatmulWithWeightQuantMx;
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
+    using BlockPrologue = Blaze::Gemm::Kernel::GroupedWeightPrologueMx<AType, BType, BiasType, false, true>;
+    static_assert(AscendC::Std::is_same_v<typename BlockPrologue::DispatchPolicy,
+                                          Blaze::Gemm::GroupedMatmulWithWeightQuantMxSingleAiv>);
+#else
+    using BlockPrologue = Blaze::Gemm::Kernel::GroupedWeightPrologueMx<AType, BType, BiasType>;
+#endif
+    using DispatchPolicy = typename BlockPrologue::DispatchPolicy;
     using LayoutA = asc::te::nd_ext_layout_ptn;
     using LayoutB = asc::te::zn_layout_ptn;
     using LayoutC = asc::te::nd_ext_layout_ptn;
@@ -59,7 +66,6 @@ __aicore__ inline void Run(GM_ADDR aGm, GM_ADDR bGm, GM_ADDR biasGm, GM_ADDR sca
         DispatchPolicy, AscendC::Std::tuple<AType, ScaleType>, AscendC::Std::tuple<LayoutA, LayoutScaleA>,
         AscendC::Std::tuple<BType, ScaleType>, AscendC::Std::tuple<LayoutB, LayoutScaleB>, CType, LayoutC, BiasType,
         LayoutBias>;
-    using BlockPrologue = Blaze::Gemm::Kernel::GroupedWeightPrologueMx<AType, BType, BiasType>;
     using KernelImpl = Blaze::Gemm::Kernel::GmmWeightQuantMxKernel<ProblemShape, BlockMmad, BlockScheduler, void,
                                                                    BlockPrologue, IsSingleMultiSingle_>;
 
@@ -100,7 +106,11 @@ __global__ __aicore__ void GroupedMatmulMxA8W4KernelEntry(GM_ADDR aGm, GM_ADDR b
                                                           GM_ADDR scaleBGm, GM_ADDR cGm, GM_ADDR groupListGm,
                                                           GM_ADDR tilingGm)
 {
+#if defined(__NPU_ARCH__) && ((__NPU_ARCH__ == 9201) || (__NPU_ARCH__ == 9202))
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
     AscendC::InitSocState();
     const auto* tiling = reinterpret_cast<const GroupedMatmulMxA8W4TilingData*>(tilingGm);
     GroupedMatmulMxA8W4UT::Run<WeightType_, OutputType_, IsSingleMultiSingle_>(aGm, bGm, biasGm, scaleAGm, scaleBGm,

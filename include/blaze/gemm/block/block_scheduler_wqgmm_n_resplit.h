@@ -45,10 +45,7 @@ public:
 
     __aicore__ inline explicit BlockSchedulerWqgmmNResplit(const Params& params) : params_(params)
     {
-        cubeBlockIdx_ = AscendC::GetBlockIdx();
-        if ASCEND_IS_AIV {
-            cubeBlockIdx_ >>= 1;
-        }
+        cubeBlockIdx_ = GetCurrentBlockIdx();
         nBlockNum_ = params_.mainBlockCount + params_.firstTailBlockCount + params_.secondTailBlockCount;
         seg01Count_ = params_.mainBlockCount + params_.firstTailBlockCount;
         seg1Base_ = params_.mainBlockCount * params_.mainBlockSize;

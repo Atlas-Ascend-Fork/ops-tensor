@@ -19,6 +19,7 @@
 #include "tikicpulib.h"
 #include "quant_grouped_matmul/quant_grouped_matmul_mx.h"
 #include "quant_grouped_matmul/gmm_fixpipe_quant.h"
+#include "../../grouped_matmul_mx_a8w4/grouped_matmul_mx_a8w4.h"
 #include "qgmm_mx_test_utils.h"
 
 namespace QgmmMxA8W4Test {
@@ -81,10 +82,11 @@ QGMMUT::QgmmTilingData MakeTiling(const std::vector<int64_t>& groupM, int64_t n,
 }
 
 struct CaseBuffers {
-    explicit CaseBuffers(const QGMMUT::QgmmTilingData& t, size_t biasElementBytes)
+    explicit CaseBuffers(const QGMMUT::QgmmTilingData& t, size_t biasElementBytes,
+                         uint64_t weightK0 = Blaze::Gemm::C0_SIZE_B4)
         : scaleK(Blaze::Gemm::CeilDiv<uint64_t>(t.k, SCALE_K_PAIR) * SCALE_PAIR_ELEMENTS),
           bGroupBytes(Blaze::Gemm::CeilAlign<uint64_t>(t.n, Blaze::Gemm::BLOCK_CUBE) *
-                      Blaze::Gemm::CeilAlign<uint64_t>(t.k, Blaze::Gemm::C0_SIZE_B4) / FP4_ELEMENTS_PER_BYTE),
+                      Blaze::Gemm::CeilAlign<uint64_t>(t.k, weightK0) / FP4_ELEMENTS_PER_BYTE),
           a(t.m * t.k),
           b(t.groupNum * bGroupBytes),
           scaleA(t.m * scaleK),
@@ -124,7 +126,8 @@ void PrepareInputs(const CaseBuffers& buffers, const QGMMUT::QgmmTilingData& t, 
     *reinterpret_cast<QGMMUT::QgmmTilingData*>(buffers.tiling.Get()) = t;
 }
 
-void CheckOutput(const float* actual, const QGMMUT::QgmmTilingData& t, const std::vector<int64_t>& groupM)
+template <typename OutputType>
+void CheckOutput(const OutputType* actual, const QGMMUT::QgmmTilingData& t, const std::vector<int64_t>& groupM)
 {
     size_t outputOffset = 0;
     for (size_t group = 0; group < groupM.size(); ++group) {
@@ -132,7 +135,7 @@ void CheckOutput(const float* actual, const QGMMUT::QgmmTilingData& t, const std
         const int64_t scale = group % SCALE_PAIR_ELEMENTS == 0U ? 1 : 2;
         const int64_t expected = t.k * weight * scale + (t.isBias ? weight : 0);
         for (int64_t index = 0; index < groupM[group] * t.n; ++index) {
-            ASSERT_FLOAT_EQ(actual[outputOffset++], static_cast<float>(expected))
+            ASSERT_FLOAT_EQ(static_cast<float>(actual[outputOffset++]), static_cast<float>(expected))
                 << "group=" << group << " index=" << index;
         }
     }
@@ -155,6 +158,75 @@ void RunCase(const std::vector<int64_t>& groupM, int64_t n, int64_t k, bool hasB
     CheckOutput(reinterpret_cast<const float*>(buffers.c.Get()), t, groupM);
 }
 
+class GroupedMatmulMxSingleAivTest : public testing::Test {
+protected:
+    static constexpr size_t LIST_HEADER_WORDS = 3U;
+    static constexpr uint32_t GROUP_COUNT_SHIFT = 32U;
+    static constexpr size_t TENSOR_LIST_COUNT = 2U;
+    static constexpr uint64_t C032_WEIGHT_K0 = 32U;
+    static constexpr uint64_t C032_TEST_K = 96U;
+    static constexpr uint8_t GROUP_LIST_TYPE_LENGTH = 1U;
+    static constexpr uint8_t L0C_SINGLE_BUFFER = 1U;
+
+    static void BuildTensorList(GM_ADDR list, GM_ADDR data, size_t stride, uint32_t groups)
+    {
+        auto* words = reinterpret_cast<uint64_t*>(list);
+        words[0] = LIST_HEADER_WORDS * sizeof(uint64_t);
+        words[1] = static_cast<uint64_t>(groups) << GROUP_COUNT_SHIFT;
+        words[2] = UINT32_MAX;
+        for (uint32_t i = 0; i < groups; ++i) {
+            words[LIST_HEADER_WORDS + i] = reinterpret_cast<uint64_t>(data + i * stride);
+        }
+    }
+
+    template <bool TensorList>
+    void RunSingleAiv(uint32_t n = BASE_N, bool hasBias = false)
+    {
+        const std::vector<int64_t> groupM{8, 0, 16};
+        const auto t = MakeTiling(groupM, n, C032_TEST_K, hasBias, GROUP_LIST_TYPE_LENGTH, L0C_SINGLE_BUFFER);
+        CaseBuffers buffers(t, sizeof(half), C032_WEIGHT_K0);
+        ASSERT_NO_FATAL_FAILURE(PrepareInputs<half>(buffers, t, groupM));
+        GmBuffer tiling(sizeof(GroupedMatmulMxA8W4TilingData));
+        ASSERT_NE(tiling.Get(), nullptr);
+        GroupedMatmulMxA8W4TilingData config{};
+        config.groupNum = t.groupNum;
+        config.coreNum = BLOCK_NUM;
+        config.kSize = C032_TEST_K;
+        config.nSize = n;
+        config.cubeNumBlocksN = 1U;
+        config.mainBlockSize = n;
+        config.mainBlockCount = config.cubeNumBlocksN;
+        config.baseM = BASE_M;
+        config.groupListType = t.groupListType;
+        config.hasBias = t.isBias;
+        *reinterpret_cast<GroupedMatmulMxA8W4TilingData*>(tiling.Get()) = config;
+
+        GM_ADDR weight = buffers.b.Get();
+        GM_ADDR scale = buffers.scaleB.Get();
+        const size_t listBytes = (LIST_HEADER_WORDS + t.groupNum) * sizeof(uint64_t);
+        GmBuffer lists(TENSOR_LIST_COUNT * listBytes);
+        if constexpr (TensorList) {
+            ASSERT_NE(lists.Get(), nullptr);
+            weight = lists.Get();
+            scale = weight + listBytes;
+            BuildTensorList(weight, buffers.b.Get(), buffers.bGroupBytes, t.groupNum);
+            BuildTensorList(scale, buffers.scaleB.Get(), n * buffers.scaleK, t.groupNum);
+        }
+        AscendC::SetKernelMode(KernelMode::MIX_MODE);
+        auto entry = GroupedMatmulMxA8W4KernelEntry<fp4x2_e2m1_t, half, TensorList>;
+        ASSERT_TRUE(KERNEL_RUN_KF(entry, BLOCK_NUM, buffers.a.Get(), weight, hasBias ? buffers.bias.Get() : nullptr,
+                                  buffers.scaleA.Get(), scale, buffers.c.Get(), buffers.groupList.Get(), tiling.Get()));
+        CheckOutput(reinterpret_cast<const half*>(buffers.c.Get()), t, groupM);
+    }
+};
+
+TEST_F(GroupedMatmulMxSingleAivTest, C032Contiguous) { RunSingleAiv<false>(); }
+TEST_F(GroupedMatmulMxSingleAivTest, C032TensorList) { RunSingleAiv<true>(); }
+TEST_F(GroupedMatmulMxSingleAivTest, C032ContiguousWithBiasAcrossNHalves)
+{
+    constexpr uint32_t N_CROSSING_BIAS_SPLIT = 144U;
+    RunSingleAiv<false>(N_CROSSING_BIAS_SPLIT, true);
+}
 } // namespace QgmmMxA8W4Test
 
 TEST(QgmmMxA8W4KernelTest, LengthGroupsWithTailAndNoBias)

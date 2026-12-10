@@ -146,12 +146,13 @@ enum class WeightPrologueMxOutput : std::uint8_t { GM, DEFERRED_UB };
  * @brief MX 权重前处理策略，声明调度类型、K 调度方式、ScaleB 生产方和结果输出方式。
  */
 template <class ScheduleType_, WeightPrologueMxKSchedule KSchedule_, WeightPrologueMxScaleBSource ScaleBSource_,
-          WeightPrologueMxOutput Output_ = WeightPrologueMxOutput::GM>
+          WeightPrologueMxOutput Output_ = WeightPrologueMxOutput::GM, bool SingleAiv_ = false>
 struct WeightQuantMxPolicy {
     using ScheduleType = ScheduleType_;
     static constexpr auto K_SCHEDULE = KSchedule_;
     static constexpr auto SCALE_B_SOURCE = ScaleBSource_;
     static constexpr auto OUTPUT = Output_;
+    static constexpr bool SINGLE_AIV = SingleAiv_;
 };
 
 /**
@@ -177,6 +178,9 @@ struct MatmulWithWeightQuantPergroup {
  */
 using GroupedMatmulWithWeightQuantMx = WeightQuantMxPolicy<KernelWqgmmMxMix, WeightPrologueMxKSchedule::DYNAMIC,
                                                            WeightPrologueMxScaleBSource::AIV>;
+using GroupedMatmulWithWeightQuantMxSingleAiv = WeightQuantMxPolicy<
+    KernelWqgmmMxMix, WeightPrologueMxKSchedule::DYNAMIC, WeightPrologueMxScaleBSource::AIV, WeightPrologueMxOutput::GM,
+    true>;
 
 enum class MxPipelineMode : uint32_t { ParameterDriven = 0U, Aligned = 2U, OperandTriple = 3U, WeightQuad = 4U };
 

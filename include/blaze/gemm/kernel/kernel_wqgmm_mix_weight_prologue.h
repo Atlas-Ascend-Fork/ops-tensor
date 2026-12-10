@@ -50,14 +50,16 @@ struct WeightPrologueMxBlockParams {
 };
 
 // Macro aliases keep this dispatch-policy specialization concise and readable.
-#define WQGMM_MX_PROLOGUE_TEMPLATE_PARAM template <class OutType_, class InType_, class BiasType_, bool V3A8w4Fast>
+#define WQGMM_MX_PROLOGUE_TEMPLATE_PARAM \
+    template <class OutType_, class InType_, class BiasType_, bool V3A8w4Fast, bool SingleAiv>
 
-#define WQGMM_MX_PROLOGUE_CLASS GroupedWeightPrologueMx<OutType_, InType_, BiasType_, V3A8w4Fast>
+#define WQGMM_MX_PROLOGUE_CLASS GroupedWeightPrologueMx<OutType_, InType_, BiasType_, V3A8w4Fast, SingleAiv>
 
-template <class OutType_, class InType_, class BiasType_, bool V3A8w4Fast = false>
+template <class OutType_, class InType_, class BiasType_, bool V3A8w4Fast = false, bool SingleAiv = false>
 class GroupedWeightPrologueMx {
 public:
-    using DispatchPolicy = GroupedMatmulWithWeightQuantMx;
+    using DispatchPolicy = AscendC::Std::conditional_t<SingleAiv, GroupedMatmulWithWeightQuantMxSingleAiv,
+                                                       GroupedMatmulWithWeightQuantMx>;
     using OutType = OutType_;
     using InType = InType_;
     using BiasType = BiasType_;
@@ -330,6 +332,7 @@ private:
     }
 
     static constexpr uint64_t CONTINUOUS_PAIR_SIZE = 2UL;
+    static constexpr uint64_t WEIGHT_SUB_BLOCK_COUNT = 2UL;
     static constexpr uint64_t CONTINUOUS_PAIR_M_THRESHOLD = 256UL;
     static constexpr uint64_t CONTINUOUS_PAIR_CREDIT_LIMIT = DOUBLE_BUFFER_COUNT * CONTINUOUS_PAIR_SIZE;
     static constexpr uint64_t FAST_PACKED_WEIGHT_KB = 64UL;
@@ -357,7 +360,8 @@ private:
                                                         const GMBiasTensorType_& gmBiasTensor);
     template <typename GMScaleBTensorType_>
     __aicore__ inline void HandleMxScale(const WeightPrologueMxBlockParams& offsetParam,
-                                         const GMScaleBTensorType_& gmScaleBTensor, uint64_t kOffset);
+                                         const GMScaleBTensorType_& gmScaleBTensor, uint64_t kOffset,
+                                         uint64_t subBlock);
 
     __aicore__ inline void WaitVectorToMTE2();
     __aicore__ inline void SetVectorToMTE2();
@@ -517,66 +521,74 @@ __aicore__ inline void WQGMM_MX_PROLOGUE_CLASS::ComputeBasicBlockAivNdKnNzNk(con
                                                                              const GMBiasTensorType_& gmBiasTensor)
 {
     // Setup loop constants
-    const uint64_t kMte2BaseSize = param.kbL1Size >> 1;
-    const uint64_t l1SplitOffset = GetSubBlockIdx() * kMte2BaseSize;
+    const uint64_t kMte2BaseSize = param.kbL1Size / WEIGHT_SUB_BLOCK_COUNT;
+    const uint64_t firstSubBlock = SingleAiv ? 0 : GetSubBlockIdx();
+    const uint64_t lastSubBlock = SingleAiv ? WEIGHT_SUB_BLOCK_COUNT : firstSubBlock + 1;
 
     // Main processing loop
     for (uint64_t kOffset = 0; kOffset < param.kSize; kOffset += param.kbL1Size, cvLoopIdx_++) {
         // Calculate K block sizes
         uint64_t l1RealLen = (kOffset + param.kbL1Size) > param.kSize ? param.kSize - kOffset : param.kbL1Size;
-        uint64_t mte2RealK = GetSubBlockIdx() == 0     ? Min(kMte2BaseSize, l1RealLen) :
-                             l1RealLen > kMte2BaseSize ? l1RealLen - kMte2BaseSize :
-                                                         0;
-
         // The paired AIC keeps two tiles in flight.  Match the low-level
         // credit protocol: the first two iterations need no credit, all later
         // iterations consume one completion token before touching L1.
-        if (cvLoopIdx_ > 1) {
+        if (cvLoopIdx_ >= DOUBLE_BUFFER_COUNT) {
             WaitAicToAiv();
         }
 
-        // ScaleB is refreshed once per 4096-K window and shares the quad MTE2
-        // input slots with weight.  Handle it before taking the weight slot.
-        HandleMxScale(param, gmScaleBTensor, kOffset);
-
-        bool isBiasSingleVector = mte2RealK == l1RealLen;
-        uint64_t biasNSize = 0;
-        uint64_t biasNOffset = 0;
-        if (hasBias_ && kOffset == 0) {
-            if (isBiasSingleVector) {
-                biasNSize = param.nL1Size;
-            } else {
-                uint64_t vec0NSize = Min(param.nL1Size, MX_BIAS_SINGLE_VECTOR_SIZE);
-                biasNSize = GetSubBlockIdx() == 0 ? vec0NSize : param.nL1Size - vec0NSize;
-            }
-            biasNOffset = GetSubBlockIdx() * (biasNSize != 0 ? MX_BIAS_SINGLE_VECTOR_SIZE : 0);
+        // Reuse the two existing UB-sized slices on one AIV before signalling the AIC.
+        for (uint64_t subBlock = firstSubBlock; subBlock < lastSubBlock; ++subBlock) {
+            HandleMxScale(param, gmScaleBTensor, kOffset, subBlock);
         }
+        for (uint64_t subBlock = firstSubBlock; subBlock < lastSubBlock; ++subBlock) {
+            uint64_t mte2RealK = subBlock == 0             ? Min(kMte2BaseSize, l1RealLen) :
+                                 l1RealLen > kMte2BaseSize ? l1RealLen - kMte2BaseSize :
+                                                             0;
 
-        // Create tensors using the post-ScaleB MTE2 slot indices.
-        auto weight4BitTensor = MakeWeight4BitTensor(mte2RealK, param.nL1Size);
-        auto weight8BitTensor = MakeWeight8BitTensor(mte2RealK, param.nL1Size);
-        auto l1Tensor = MakeL1WeightTensor(mte2RealK, param.nL1Size, l1SplitOffset);
-        auto biasInTensor = MakeBiasUbTensor(BIAS_UB_INPUT_OFFSET, ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1),
-                                             biasNSize);
-        auto biasOutTensor = MakeBiasUbTensor(BIAS_UB_OUTPUT_OFFSET, ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1),
-                                              biasNSize);
-        auto biasL1Tensor = MakeL1BiasTensor(biasNSize, biasNOffset);
-        bool processBias = hasBias_ && kOffset == 0 && biasNSize != 0;
+            if constexpr (SingleAiv) {
+                if (mte2RealK == 0) {
+                    continue;
+                }
+            }
+            bool isBiasSingleVector = mte2RealK == l1RealLen;
+            uint64_t biasNSize = 0;
+            uint64_t biasNOffset = 0;
+            if (hasBias_ && kOffset == 0) {
+                if (isBiasSingleVector) {
+                    biasNSize = param.nL1Size;
+                } else {
+                    uint64_t vec0NSize = Min(param.nL1Size, MX_BIAS_SINGLE_VECTOR_SIZE);
+                    biasNSize = subBlock == 0 ? vec0NSize : param.nL1Size - vec0NSize;
+                }
+                biasNOffset = subBlock * (biasNSize != 0 ? MX_BIAS_SINGLE_VECTOR_SIZE : 0);
+            }
 
-        // Pipeline: Stage 1 - Wait and Load from GM
-        WaitVectorToMTE2();
+            // Create tensors using the post-ScaleB MTE2 slot indices.
+            auto weight4BitTensor = MakeWeight4BitTensor(mte2RealK, param.nL1Size);
+            auto weight8BitTensor = MakeWeight8BitTensor(mte2RealK, param.nL1Size);
+            auto l1Tensor = MakeL1WeightTensor(mte2RealK, param.nL1Size, subBlock * kMte2BaseSize);
+            auto biasInTensor = MakeBiasUbTensor(BIAS_UB_INPUT_OFFSET, ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1),
+                                                 biasNSize);
+            auto biasOutTensor = MakeBiasUbTensor(BIAS_UB_OUTPUT_OFFSET,
+                                                  ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1), biasNSize);
+            auto biasL1Tensor = MakeL1BiasTensor(biasNSize, biasNOffset);
+            bool processBias = hasBias_ && kOffset == 0 && biasNSize != 0;
 
-        CopyGmToUb(kOffset + GetSubBlockIdx() * kMte2BaseSize, mte2RealK, param, gmWeightTensor, gmBiasTensor,
-                   weight4BitTensor, biasInTensor, biasNOffset, biasNSize, processBias);
+            // Pipeline: Stage 1 - Wait and Load from GM
+            WaitVectorToMTE2();
 
-        // Pipeline: Stage 2 - Compute.  AIC credit was consumed above so the
-        // ScaleB load can overlap the same AIC window as weight conversion.
-        WeightAntiQuantComputeNzNk(weight4BitTensor, weight8BitTensor, biasInTensor, biasOutTensor, processBias);
-        SetVectorToMTE2();
-        ubMte2LoopIdx_++;
+            CopyGmToUb(kOffset + subBlock * kMte2BaseSize, mte2RealK, param, gmWeightTensor, gmBiasTensor,
+                       weight4BitTensor, biasInTensor, biasNOffset, biasNSize, processBias);
 
-        // Pipeline: Stage 3 - Copy to L1 and Signal
-        CopyWeightToL1(mte2RealK, weight8BitTensor, l1Tensor, biasOutTensor, biasL1Tensor, processBias);
+            // Pipeline: Stage 2 - Compute.  AIC credit was consumed above so the
+            // ScaleB load can overlap the same AIC window as weight conversion.
+            WeightAntiQuantComputeNzNk(weight4BitTensor, weight8BitTensor, biasInTensor, biasOutTensor, processBias);
+            SetVectorToMTE2();
+            ubMte2LoopIdx_++;
+
+            // Pipeline: Stage 3 - Copy to L1 and Signal
+            CopyWeightToL1(mte2RealK, weight8BitTensor, l1Tensor, biasOutTensor, biasL1Tensor, processBias);
+        }
         SetAivToAic();
     }
 }
@@ -585,18 +597,20 @@ WQGMM_MX_PROLOGUE_TEMPLATE_PARAM
 template <typename GMScaleBTensorType_>
 __aicore__ inline void WQGMM_MX_PROLOGUE_CLASS::HandleMxScale(const WeightPrologueMxBlockParams& param,
                                                               const GMScaleBTensorType_& gmScaleBTensor,
-                                                              uint64_t kOffset)
+                                                              uint64_t kOffset, uint64_t subBlock)
 {
     if (kOffset % scaleKWindowSize_ != 0) {
         return;
     }
 
     uint64_t scaleL1Buf = scaleL1BufIdx_ & (DOUBLE_BUFFER_COUNT - 1);
-    scaleL1BufIdx_++;
+    if (!SingleAiv || subBlock + 1 == WEIGHT_SUB_BLOCK_COUNT) {
+        scaleL1BufIdx_++;
+    }
     uint64_t vec0NSize = param.nL1Size > BLOCK_CUBE ? CeilAlign(param.nL1Size / 2, static_cast<uint64_t>(BLOCK_CUBE)) :
                                                       param.nL1Size;
-    uint64_t vecNSize = GetSubBlockIdx() == 0 ? vec0NSize : param.nL1Size - vec0NSize;
-    uint64_t vecNOffset = GetSubBlockIdx() * vec0NSize;
+    uint64_t vecNSize = subBlock == 0 ? vec0NSize : param.nL1Size - vec0NSize;
+    uint64_t vecNOffset = subBlock * vec0NSize;
     if (vecNSize == 0) {
         return;
     }
@@ -953,10 +967,13 @@ public:
         HAS_EPILOGUE ||
             AscendC::Std::is_same_v<typename BlockMmad::DispatchPolicy, typename BlockPrologue::DispatchPolicy>,
         "BlockMmad and BlockPrologue must use the same dispatch policy");
-    static_assert(AscendC::Std::is_same_v<typename BlockMmad::DispatchPolicy::ScheduleType, KernelWqgmmMxMix>,
+    using MmadSchedule = typename BlockMmad::DispatchPolicy::ScheduleType;
+    static constexpr bool SINGLE_AIV = BlockMmad::DispatchPolicy::SINGLE_AIV;
+    static_assert(AscendC::Std::is_same_v<MmadSchedule, KernelWqgmmMxMix>,
                   "GMM MX A8W4 requires KernelWqgmmMxMix scheduling");
     static_assert(
         AscendC::Std::is_one_of_v<typename BlockMmad::DispatchPolicy, GroupedMatmulWithWeightQuantMx,
+                                  GroupedMatmulWithWeightQuantMxSingleAiv,
                                   GroupedMatmulFinalizeRoutingWithWeightQuantMx, GroupedMatmulSwigluWithWeightQuantMx>,
         "Mode-specific MX weight pipelines must use GemmUniversal");
 
@@ -1124,6 +1141,7 @@ private:
     static constexpr uint32_t RESULT_READY_FLAG = 2U;
     static constexpr uint32_t RESULT_CONSUMED_FLAG = 3U;
     static constexpr uint32_t PACKED_FP4_ELEMENTS = 2U;
+    static constexpr uint64_t MX_C032_NZ_K0 = 32UL;
     static constexpr uint32_t SWIGLU_HALF_COUNT = 2U;
     static constexpr float WEIGHT_PROLOGUE_INPUT_SCALE = 64.0F;
 
@@ -1366,8 +1384,8 @@ __aicore__ inline void GROUPED_MATMUL_RESPLIT_KERNEL_CLASS::operator()(const Par
                                        (groupListType_ == GROUP_LIST_TYPE_SPARSE ? SPARSE_GROUP_LIST_ITEM_STRIDE : 1U);
         auto tensorGroupListGm = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(groupListGm_),
                                                       TensorLayoutGroupList{}(1, groupListSize));
-        using MakeLayoutB = asc::te::frame_layout_format<
-            typename BlockMmad::LayoutB, AscendC::Std::Int<asc::te::c0_element<typename BlockMmad::AType>>>;
+        constexpr uint64_t WEIGHT_K0 = SINGLE_AIV ? MX_C032_NZ_K0 : asc::te::c0_element<AType>;
+        using MakeLayoutB = asc::te::frame_layout_format<typename BlockMmad::LayoutB, AscendC::Std::Int<WEIGHT_K0>>;
         using MakeLayoutScaleB = asc::te::frame_layout_format<typename BlockMmad::LayoutScaleB,
                                                               AscendC::Std::Int<SCALE_C0>>;
         const auto scaleBLayout = MakeLayoutScaleB{}(scaleKSize, nSize);
@@ -1455,7 +1473,9 @@ __aicore__ inline void GROUPED_MATMUL_RESPLIT_KERNEL_CLASS::operator()(const Par
                         }
                     } else {
                         // Each byte stores two FP4 elements.
-                        groupWeightGm += static_cast<uint64_t>(groupIdx) * ((nSize * kSize) >> 1U);
+                        const uint64_t weightElements = SINGLE_AIV ? nAlign * CeilAlign(kSize, WEIGHT_K0) :
+                                                                     nSize * kSize;
+                        groupWeightGm += static_cast<uint64_t>(groupIdx) * (weightElements / PACKED_FP4_ELEMENTS);
                         groupScaleBGm += static_cast<uint64_t>(groupIdx) * nSize * scaleKSize;
                         if (params.hasBias != 0) {
                             groupBiasGm += static_cast<uint64_t>(groupIdx) * nSize;

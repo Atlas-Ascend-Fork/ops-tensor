@@ -93,8 +93,9 @@ IsSingleMultiSingle=true。
 | groupList | int64_t，ND | grouplisttype 0/1：[groupNum]；grouplisttype 2：[groupNum, 2] | 原始数组地址，不是 TensorList |
 | y | FP16/BF16，ND | [totalM, N] | 所有 expert 沿 M 连续拼接 |
 
-每个字节承载两个 FP4 元素。连续存储模式下，相邻 expert 的 Weight 字节步长为
-K*N/2，ScaleB 元素步长为 N*ceil(K/64)*2，Bias 元素步长为 N。
+每个字节承载两个 FP4 元素。连续存储模式下，双 AIV 的相邻 expert Weight 字节步长为
+`K*N/2`。单 AIV 使用紧凑 NZ C0=32 权重，字节步长为 `Align16(N)*Align32(K)/2`。
+两种路径的 ScaleB 元素步长均为 `N*ceil(K/64)*2`，Bias 元素步长均为 `N`。
 
 TensorList 描述符须覆盖 groupNum 项。Weight、ScaleB 和非空 Bias 使用相同的 expert 顺序。
 
@@ -115,8 +116,8 @@ N 三段 block 必须无遗漏覆盖 N。Kernel 对每个 expert 按 baseM 继�
 
 ## 调用约束
 
-- global kernel 必须使用 KERNEL_TYPE_MIX_AIC_1_2；
-- 当前路径面向 Ascend 950（DAV_3510）；
+- Ascend 950（DAV_3510）的双 AIV 路径使用 `KERNEL_TYPE_MIX_AIC_1_2`。
+- Ascend 960（DAV_9201）的紧凑 NZ C0=32 单 AIV 路径使用 `KERNEL_TYPE_MIX_AIC_1_1`。
 - 所有 expert 共用 K、N、WeightType 和输出类型；
 - hasBias 必须与 bias 地址是否有效一致；
 - packed FP4 和 FP8 UB 布局必须按 Align16(N) 建立物理尾块，不能按 N/8 独立分裂；

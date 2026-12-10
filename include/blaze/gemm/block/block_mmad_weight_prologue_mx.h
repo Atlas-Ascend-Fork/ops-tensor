@@ -276,10 +276,10 @@ static constexpr uint64_t WQGMM_MX_SYNC_MODE = Sync::SYNC_MODE_INTRA;
 static constexpr uint64_t WQGMM_MX_FLAG_ID_MAX = Sync::MIX_FLAG_ID_MAX;
 
 template <class ScheduleType_, WeightPrologueMxKSchedule KSchedule_, WeightPrologueMxScaleBSource ScaleBSource_,
-          WeightPrologueMxOutput Output_, class ATypeTuple_, class LayoutATuple_, class BTypeTuple_,
+          WeightPrologueMxOutput Output_, bool SingleAiv_, class ATypeTuple_, class LayoutATuple_, class BTypeTuple_,
           class LayoutBTuple_, class CType_, class LayoutC_, class BiasType_, class LayoutBias_>
-class BlockMmad<WeightQuantMxPolicy<ScheduleType_, KSchedule_, ScaleBSource_, Output_>, ATypeTuple_, LayoutATuple_,
-                BTypeTuple_, LayoutBTuple_, CType_, LayoutC_, BiasType_, LayoutBias_>
+class BlockMmad<WeightQuantMxPolicy<ScheduleType_, KSchedule_, ScaleBSource_, Output_, SingleAiv_>, ATypeTuple_,
+                LayoutATuple_, BTypeTuple_, LayoutBTuple_, CType_, LayoutC_, BiasType_, LayoutBias_>
     : private Detail::WeightPrologueMxBlockCommon<ATypeTuple_, BTypeTuple_, BiasType_> {
     using Common = Detail::WeightPrologueMxBlockCommon<ATypeTuple_, BTypeTuple_, BiasType_>;
 
@@ -303,7 +303,7 @@ public:
     using LayoutScaleB = typename AscendC::Std::tuple_element<1, LayoutBTuple_>::type;
     using LayoutC = LayoutC_;
     using LayoutBias = LayoutBias_;
-    using DispatchPolicy = WeightQuantMxPolicy<ScheduleType_, KSchedule_, ScaleBSource_, Output_>;
+    using DispatchPolicy = WeightQuantMxPolicy<ScheduleType_, KSchedule_, ScaleBSource_, Output_, SingleAiv_>;
     static constexpr bool DEFERRED_UB = Output_ == WeightPrologueMxOutput::DEFERRED_UB;
     static constexpr bool IS_MATMUL = AscendC::Std::is_same_v<DispatchPolicy, MatmulWithWeightQuantMx>;
     using BlockShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
@@ -321,6 +321,7 @@ public:
     // Accept only the paired kernel/prologue scheduling and output policies.
     static_assert(AscendC::Std::is_same_v<DispatchPolicy, MatmulWithWeightQuantMx> ||
                       AscendC::Std::is_same_v<DispatchPolicy, GroupedMatmulWithWeightQuantMx> ||
+                      AscendC::Std::is_same_v<DispatchPolicy, GroupedMatmulWithWeightQuantMxSingleAiv> ||
                       AscendC::Std::is_same_v<DispatchPolicy, GroupedMatmulSwigluWithWeightQuantMx> ||
                       AscendC::Std::is_same_v<DispatchPolicy, GroupedMatmulFinalizeRoutingWithWeightQuantMx>,
                   "MX weight prologue requires a paired QBMM, GMM or deferred-UB scheduling policy");
@@ -700,12 +701,12 @@ private:
 
     __aicore__ inline void WaitWeightFlag(uint16_t flag) const
     {
-        Sync::WaitForVector<SyncProtocol::MODE, PIPE_MTE1>(flag, true);
+        Sync::WaitForVector<SyncProtocol::MODE, PIPE_MTE1>(flag, !DispatchPolicy::SINGLE_AIV);
     }
 
     __aicore__ inline void SetWeightFlag(uint16_t flag) const
     {
-        Sync::NotifyVector<SyncProtocol::MODE, PIPE_MTE1>(flag, true);
+        Sync::NotifyVector<SyncProtocol::MODE, PIPE_MTE1>(flag, !DispatchPolicy::SINGLE_AIV);
     }
 
     __aicore__ inline uint64_t CalcScaleWindowCols(int64_t kL1Offset, uint64_t scaleKL1Size) const
@@ -1312,12 +1313,13 @@ private:
 
 #define BLAZE_WQGMM_MX_MIX_MMAD_TEMPLATE_PARAM                                                                       \
     template <class ScheduleType_, WeightPrologueMxKSchedule KSchedule_, WeightPrologueMxScaleBSource ScaleBSource_, \
-              WeightPrologueMxOutput Output_, class ATypeTuple_, class LayoutATuple_, class BTypeTuple_,             \
-              class LayoutBTuple_, class CType_, class LayoutC_, class BiasType_, class LayoutBias_>
+              WeightPrologueMxOutput Output_, bool SingleAiv_, class ATypeTuple_, class LayoutATuple_,               \
+              class BTypeTuple_, class LayoutBTuple_, class CType_, class LayoutC_, class BiasType_,                 \
+              class LayoutBias_>
 
-#define BLAZE_WQGMM_MX_MIX_MMAD_CLASS                                                                             \
-    BlockMmad<WeightQuantMxPolicy<ScheduleType_, KSchedule_, ScaleBSource_, Output_>, ATypeTuple_, LayoutATuple_, \
-              BTypeTuple_, LayoutBTuple_, CType_, LayoutC_, BiasType_, LayoutBias_>
+#define BLAZE_WQGMM_MX_MIX_MMAD_CLASS                                                                          \
+    BlockMmad<WeightQuantMxPolicy<ScheduleType_, KSchedule_, ScaleBSource_, Output_, SingleAiv_>, ATypeTuple_, \
+              LayoutATuple_, BTypeTuple_, LayoutBTuple_, CType_, LayoutC_, BiasType_, LayoutBias_>
 
 BLAZE_WQGMM_MX_MIX_MMAD_TEMPLATE_PARAM
 template <typename TensorL0C_>
