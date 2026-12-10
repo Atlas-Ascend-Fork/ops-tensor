@@ -574,3 +574,16 @@ class Gelu<GeluTanhTag> : private GeluImplBase { /* ... */ };
 2. **跨 family 的精度基线**：同一数学操作在不同 Tile 家族允许刻意不同的 cast
    策略（如 dequant 的 16F 缩窄 NO_SAT vs Gelu 的 half-SAT），每个家族保持自己的
    精度基线，**禁止**跨家族统一。
+
+### 2.20 禁止使用lamda表达式声明aicore函数
+
+兼容性要求，在9.2.0之前cann版本，__aicore__是编译器关键字，仅在函数声明位置被接受，放在lamda参数列表之后解析器无法解析。在9.2.0及以后的cann版本，__aicore__被预处理展开为标准GNU属性，clang对lamda声明符尾部位置的GNU属性是支持的
+
+```cpp
+// 错误，9.0.0/9.1.0 cann版本编译失败
+auto collect = [&](const Gemm::BufferSlot& firstBank) __aicore__ {
+}
+
+// 正确，函数声明
+__aicore__ void GetFirstBank() {}
+```
