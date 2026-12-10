@@ -52,10 +52,12 @@ public:
     };
 
 public:
-    __aicore__ inline BlockSchedulerMatmulBasic(const ProblemShape& shape, const Params& params)
+    __aicore__ inline BlockSchedulerMatmulBasic(const ProblemShape& shape, const Params& params,
+                                                bool batchedResident = false)
     {
         k_ = asc::te::get<MNK_K>(shape);
         batch_ = AscendC::Std::max(asc::te::get<MNK_B>(shape), 1L);
+        batchedResident_ = batchedResident;
         innerBatch_ = params.innerBatch;
         mL1_ = params.mL1;
         nL1_ = params.nL1;
@@ -107,7 +109,14 @@ public:
     /**
        获取总的分块数
     */
-    __aicore__ inline int64_t GetBlockNums() { return blockNums_ * batch_; }
+    __aicore__ inline int64_t GetBlockNums()
+    {
+        if (batchedResident_) {
+            // Pad the last batch round so a whole batch stays on one core.
+            return CeilDiv(batch_, blockNum_) * blockNum_ * blockNums_;
+        }
+        return blockNums_ * batch_;
+    }
 
     /**
        获取需要的核数
@@ -129,6 +138,9 @@ public:
         UpdateMNBlockIdx(blockIdx);
         mSplitOffset_ = 0;
         nSplitOffset_ = 0;
+        if (batchedResident_ && residentBatchIdx_ >= batch_) {
+            return {0, 0, k_, batch_};
+        }
         int64_t blkM = mL1_;
         int64_t blkN = nL1_;
         int64_t nAlignSize;
@@ -177,7 +189,12 @@ public:
     {
         UpdateMNBlockIdx(blockIdx);
         int64_t batchIdx = 0;
-        if (batch_ > 1) {
+        if (batchedResident_) {
+            batchIdx = residentBatchIdx_;
+            if (batchIdx >= batch_) {
+                return {0, 0, 0, batchIdx};
+            }
+        } else if (batch_ > 1) {
             batchIdx = BatchInterleaved_ ? blockIdx % batch_ : blockIdx / blockNums_;
         }
 
@@ -203,7 +220,19 @@ private:
         }
         lastBlockIdx_ = tmpBlockIdx;
 
-        int64_t blockIdx = BatchInterleaved_ ? tmpBlockIdx / batch_ : tmpBlockIdx % blockNums_;
+        int64_t blockIdx;
+        if (batchedResident_) {
+            // Kernel still rotates task IDs by core count. Each core finishes the batch's MN tiles before advancing.
+            const int64_t localTask = tmpBlockIdx / blockNum_;
+            const int64_t coreIdx = tmpBlockIdx % blockNum_;
+            residentBatchIdx_ = (localTask / blockNums_) * blockNum_ + coreIdx;
+            if (residentBatchIdx_ >= batch_) {
+                return;
+            }
+            blockIdx = localTask % blockNums_;
+        } else {
+            blockIdx = BatchInterleaved_ ? tmpBlockIdx / batch_ : tmpBlockIdx % blockNums_;
+        }
         if (blockIdx / blockNum_ == (perCoreBlockNums_ - 1) && tailCnt_ > 1) {
             blockIdx = (perCoreBlockNums_ - 1) * blockNum_ + oriBlockIdx_ / tailCnt_;
         }
@@ -235,6 +264,8 @@ private:
     int64_t perCoreBlockNums_{0};
     int64_t blockNum_{0};
     int64_t batch_{0};
+    int64_t residentBatchIdx_{0};
+    bool batchedResident_{false};
     int64_t innerBatch_{0};
     int64_t k_{0};
     int64_t tailL1M_{0};

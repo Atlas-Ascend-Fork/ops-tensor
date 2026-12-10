@@ -87,6 +87,8 @@ public:
         uint64_t splitM{0};
         uint8_t ubDB{1};
         uint64_t rowStride{0};
+        // Zero denotes a broadcast B; nonzero is the B batch stride in elements.
+        uint64_t residentBatchStride{0};
     };
 
 public:
@@ -119,6 +121,8 @@ public:
         ubDB_ = params.ubDB;
         enableL0cPingPong_ = params.l0cStages > 1;
         isBL1Loaded_ = false;
+        residentSlot_ = 0;
+        batchedResident_ = params.residentBatchStride != 0;
         kAlign_ = Blaze::Gemm::CeilAlign(k_, static_cast<uint64_t>(AscendC::BLOCK_CUBE));
         aL1OneBuffer_ = mL1_ * kL1_ * sizeof(AType);
         bL1OneBuffer_ = nL1_ * kAlign_ * sizeof(BType);
@@ -127,6 +131,8 @@ public:
         l0cPingPong_ = 0;
         cvPingPong_ = 0;
 
+        // Batched, 2 non-resident buffers: A0 A1 | B0 B1
+        // Batched, 4 non-resident buffers: A0 A1 A2 A3 | B0 B1
         bL1Buffer_ = aL1OneBuffer_ * l1Stages_;
         biasL1Buffer_ = bL1Buffer_ + bL1OneBuffer_;
         for (uint32_t i = 0; i < l1Stages_; ++i) {
@@ -134,15 +140,16 @@ public:
         }
     }
 
+    // Batched residency reuses the active L1 buffer until the batch ID changes.
     template <typename TensorA, typename TensorB, typename TensorBias, typename TensorC>
     __aicore__ inline void operator()(TensorA& gmA, TensorB& gmB, TensorBias& gmBias, TensorC& tensorC,
-                                      TupleShape& tileShape)
+                                      TupleShape& tileShape, uint64_t batchId = 0)
     {
         uint64_t curM = asc::te::get<MNK_M>(tileShape);
         uint64_t curN = asc::te::get<MNK_N>(tileShape);
         uint64_t curK = asc::te::get<MNK_K>(tileShape);
 
-        auto l1FullLoadTensorTuple = CopyL1FromGMbFullLoad(gmB, gmBias, curK, curN);
+        auto l1FullLoadTensorTuple = CopyL1FromGMbFullLoad(gmB, gmBias, curK, curN, batchId);
         auto tensorB = asc::te::get<0>(l1FullLoadTensorTuple);
         auto tensorBias = asc::te::get<1>(l1FullLoadTensorTuple);
 
@@ -208,30 +215,41 @@ public:
     }
 
 private:
+    // Non-resident L1 stages use locks 0-3. Batched resident buffers use 9-10.
+    static constexpr uint8_t RESIDENT_L1_LOCK_ID_BASE = 9;
+
     __aicore__ inline bool NeedProcessBias(uint64_t kIter0, uint64_t kIter1)
     {
         return isBias_ && kIter0 == 0 && kIter1 == 0;
     }
 
     template <typename TensorB, typename TensorBias>
-    __aicore__ inline auto CopyL1FromGMbFullLoad(TensorB& gmB, TensorBias& gmBias, uint64_t curK, uint64_t curN)
+    __aicore__ inline auto CopyL1FromGMbFullLoad(TensorB& gmB, TensorBias& gmBias, uint64_t curK, uint64_t curN,
+                                                 uint64_t batchId)
     {
         auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
 
         auto layoutBL1 = MakeLayoutBL1{}(curK, curN);
-        auto tensorB = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l1, BType>(bL1Buffer_), layoutBL1);
+        const bool batchChanged = batchedResident_ && batchId != residentBatchId_;
+        if (isBL1Loaded_ && batchChanged) {
+            residentSlot_ ^= 1;
+        }
+        const uint64_t bL1Offset = bL1Buffer_ + residentSlot_ * bL1OneBuffer_;
+        auto tensorB = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l1, BType>(bL1Offset), layoutBL1);
 
         auto layoutBiasL1 = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, curN);
         auto tensorBias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l1, BiasType>(biasL1Buffer_),
                                                layoutBiasL1);
 
-        if (!isBL1Loaded_) {
-            Gemm::LockMte2(L1_BUFFER_ID_BASE);
+        if (!isBL1Loaded_ || batchChanged) {
+            const uint8_t lockId = batchedResident_ ? RESIDENT_L1_LOCK_ID_BASE + residentSlot_ : L1_BUFFER_ID_BASE;
+            Gemm::LockMte2(lockId);
             asc::te::copy(copyGM2L1, tensorB, gmB);
             if (isBias_) {
                 asc::te::copy(copyGM2L1, tensorBias, gmBias);
             }
-            Gemm::UnLockMte2(L1_BUFFER_ID_BASE);
+            Gemm::UnLockMte2(lockId);
+            residentBatchId_ = batchId;
             isBL1Loaded_ = true;
         }
         return AscendC::Std::make_tuple(tensorB, tensorBias);
@@ -286,7 +304,14 @@ private:
                                               layoutBL0);
         auto tensorBlockBL1 = tensorBL1.slice(asc::te::make_coord(bL1KOffset, bL1NOffset),
                                               asc::te::make_shape(curK0, curN));
+        // Pair each resident L1 read with the MTE2 lock for the same buffer.
+        if (batchedResident_) {
+            Gemm::LockMte1(RESIDENT_L1_LOCK_ID_BASE + residentSlot_);
+        }
         asc::te::copy(copyL12L0B, tensorBL0, tensorBlockBL1);
+        if (batchedResident_) {
+            Gemm::UnLockMte1(RESIDENT_L1_LOCK_ID_BASE + residentSlot_);
+        }
 
         uint64_t nL1Align = Blaze::Gemm::CeilAlign(curN, static_cast<int64_t>(AscendC::BLOCK_CUBE));
         auto layoutBiasL0 = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, nL1Align);
@@ -409,6 +434,9 @@ private:
     bool enableL0cPingPong_{false};
     bool splitM_{false};
     bool isBL1Loaded_{false};
+    bool batchedResident_{false};
+    uint64_t residentBatchId_{0};
+    uint16_t residentSlot_{0};
     uint64_t cvPingPong_{0};
 
     uint64_t aL1Buffer_[4] = {0};

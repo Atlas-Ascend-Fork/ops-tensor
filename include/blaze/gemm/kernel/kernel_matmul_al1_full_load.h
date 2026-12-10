@@ -92,7 +92,7 @@ public:
         Init(params);
 
         // 初始化blockScheduler
-        BlockScheduler bs(params.problemShape, params.schParams);
+        BlockScheduler bs(params.problemShape, params.schParams, params.mmadParams.residentBatchStride != 0);
         int64_t curBlockIdx = AscendC::GetBlockIdx();
         int64_t realCoreNums = bs.GetCoreNums();
         if constexpr (HAS_ELEMWISE) {
@@ -128,16 +128,19 @@ public:
     }
 
 private:
-    __aicore__ inline auto MakeLayoutA2D(Params const& params)
+    __aicore__ inline auto MakeResidentLayoutA(Params const& params)
     {
-        auto layoutA = MakeLayoutA{}(m_, k_);
+        const uint64_t batchA = params.mmadParams.residentBatchStride != 0 ? batch_ : 1;
+        auto layoutA = MakeLayoutA{}(batchA, m_, k_);
         if constexpr (!TRANS_A) {
             // 连续场景下rowStride表示k或1, 非连续场景下表示m轴的stride
             uint64_t rowStride = params.mmadParams.rowStride == 0 ? k_ : params.mmadParams.rowStride;
             layoutA = asc::te::make_pattern_layout<LayoutA, asc::te::layout_trait_default<>>(
-                asc::te::make_shape(asc::te::make_shape(asc::te::_1{}, m_), asc::te::make_shape(asc::te::_1{}, k_)),
-                asc::te::make_stride(asc::te::make_stride(asc::te::_0{}, rowStride),
-                                     asc::te::make_stride(asc::te::_0{}, asc::te::_1{})));
+                asc::te::make_shape(batchA, asc::te::make_shape(asc::te::make_shape(asc::te::_1{}, m_),
+                                                                asc::te::make_shape(asc::te::_1{}, k_))),
+                asc::te::make_stride(asc::te::get<0>(layoutA.stride()),
+                                     asc::te::make_stride(asc::te::make_stride(asc::te::_0{}, rowStride),
+                                                          asc::te::make_stride(asc::te::_0{}, asc::te::_1{}))));
         }
         return layoutA;
     }
@@ -148,7 +151,7 @@ private:
                                          BlockScheduler& bs, int64_t curBlockIdx, int64_t coreNums,
                                          int64_t totalBlockNums)
     {
-        auto layoutA = MakeLayoutA2D(params);
+        auto layoutA = MakeResidentLayoutA(params);
         auto layoutB = MakeLayoutB{}(batch_, k_, n_); // ND layout for B
         auto layoutBias = MakeLayoutBias{}(1L, n_);   // ND layout for Bias
         // A,B,Bias Gm Tensor
@@ -159,6 +162,12 @@ private:
         // 使能双页表
         SetL2Cache(gmA, gmB, params.schParams.l2CacheMode);
 
+        // 当前 batch 的 gmA 分片
+        auto gmcurA = asc::te::squeeze<0>(gmA.slice(asc::te::make_coord(0L, asc::te::make_coord(0L, 0L)),
+                                                    asc::te::make_shape(1L, asc::te::make_shape(m_, k_))));
+
+        const bool batchedResident = params.mmadParams.residentBatchStride != 0;
+        uint64_t preBatchIdx = 0;
         // Process tiles in ping-pong mode
         for (int64_t blockIdx = curBlockIdx; blockIdx < totalBlockNums; blockIdx += coreNums) {
             auto blockShape = bs.template GetBlockShape<TRANS_B, BType>(blockIdx);
@@ -192,12 +201,12 @@ private:
                 if ASCEND_IS_AIC {
                     if constexpr (Blaze::Epilogue::Block::HasGetAccumulatorTensor<BlockEpilogue>::value) {
                         auto ubTensor = epilogueOp.GetAccumulatorTensor({shapeM, validShapeN});
-                        blockMmad(gmA, gmBlockB, gmBlockBiasValid, ubTensor, validBlockShape);
+                        blockMmad(gmcurA, gmBlockB, gmBlockBiasValid, ubTensor, validBlockShape);
                     } else {
                         auto layoutUb = MakeLayoutC{}(shapeM, validShapeN);
                         auto ubTensor = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, CType>(0),
                                                              layoutUb);
-                        blockMmad(gmA, gmBlockB, gmBlockBiasValid, ubTensor, validBlockShape);
+                        blockMmad(gmcurA, gmBlockB, gmBlockBiasValid, ubTensor, validBlockShape);
                     }
                 }
                 if ASCEND_IS_AIV {
@@ -209,6 +218,13 @@ private:
                 if (asc::te::get<MNK_M>(blockShape) <= 0 || shapeN <= 0) {
                     continue;
                 }
+
+                if (batchedResident && preBatchIdx != curBatchIdx_) {
+                    gmcurA = asc::te::squeeze<0>(
+                        gmA.slice(asc::te::make_coord(curBatchIdx_, asc::te::make_coord(0L, 0L)),
+                                  asc::te::make_shape(1L, asc::te::make_shape(m_, k_))));
+                    preBatchIdx = curBatchIdx_;
+                }
                 auto layoutC = MakeLayoutC{}(batch_, m_, n_); // ND layout for C
                 auto gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cGmAddr_), layoutC);
                 // Block offset
@@ -219,7 +235,7 @@ private:
                 auto subTensorC = gmC.slice(asc::te::make_coord(curBatchIdx_, asc::te::make_coord(0L, coordN)),
                                             asc::te::make_shape(1L, asc::te::make_shape(m_, shapeN)));
                 auto gmBlockC = asc::te::squeeze<0>(subTensorC);
-                blockMmad(gmA, gmBlockB, gmBlockBias, gmBlockC, blockShape);
+                blockMmad(gmcurA, gmBlockB, gmBlockBias, gmBlockC, blockShape, curBatchIdx_);
             }
         }
     }

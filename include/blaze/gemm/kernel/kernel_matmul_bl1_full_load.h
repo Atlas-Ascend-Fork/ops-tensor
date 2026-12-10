@@ -131,7 +131,7 @@ public:
         Init(params);
 
         // 初始化blockScheduler
-        BlockScheduler bs(params.problemShape, params.schParams);
+        BlockScheduler bs(params.problemShape, params.schParams, params.mmadParams.residentBatchStride != 0);
         int64_t realCoreNums = bs.GetCoreNums();
         if (curBlockIdx >= realCoreNums) {
             return;
@@ -185,16 +185,20 @@ private:
     __aicore__ inline void MatmulProcessOnTheFly(Params const& params, BlockMmad& blockMmad, BlockScheduler& bs,
                                                  int64_t curBlockIdx, int64_t coreNums, int64_t totalBlockNums)
     {
+        const bool batchedResident = params.mmadParams.residentBatchStride != 0;
+        const auto batchB = batchedResident != 0 ? asc::te::get<MNK_B>(params.problemShape) : 1L;
         auto layoutA = MakeLayoutA2D(params);
-        auto layoutB = MakeLayoutB{}(k_, n_);
+        auto layoutB = MakeLayoutB{}(batchB, k_, n_);
         auto layoutC = MakeLayoutC{}(m_, n_);
         auto layoutBias = MakeLayoutBias{}(1L, n_);
         auto gmA = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(aGmAddr_), layoutA);
         auto gmB = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(bGmAddr_), layoutB);
+        auto gmcurB = asc::te::squeeze<0>(gmB.slice(asc::te::make_coord(0L, asc::te::make_coord(0L, 0L)),
+                                                    asc::te::make_shape(1L, asc::te::make_shape(k_, n_))));
         auto gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cGmAddr_), layoutC);
         auto gmBias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(biasGmAddr_), layoutBias);
 
-        SetL2Cache(gmA, gmB, params.schParams.l2CacheMode);
+        SetL2Cache(gmA, gmcurB, params.schParams.l2CacheMode);
 
         uint64_t preBatchIdx = 0;
         for (int64_t blockIdx = curBlockIdx; blockIdx < totalBlockNums; blockIdx += coreNums) {
@@ -210,14 +214,19 @@ private:
             curBatchIdx_ = static_cast<uint64_t>(asc::te::get<MNK_B>(tileCoord));
             if (preBatchIdx != curBatchIdx_) {
                 UpdateBatchOffset(params);
+                if (batchedResident) {
+                    gmcurB = asc::te::squeeze<0>(
+                        gmB.slice(asc::te::make_coord(curBatchIdx_, asc::te::make_coord(0L, 0L)),
+                                  asc::te::make_shape(1L, asc::te::make_shape(k_, n_))));
+                }
                 gmA = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(aGmAddr_), layoutA);
                 gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cGmAddr_), layoutC);
                 preBatchIdx = curBatchIdx_;
-                SetL2Cache(gmA, gmB, params.schParams.l2CacheMode);
+                SetL2Cache(gmA, gmcurB, params.schParams.l2CacheMode);
             }
             auto gmBlockA = gmA.slice(asc::te::make_coord(coordM, 0L), asc::te::make_shape(shapeM, shapeK));
             auto gmBlockC = gmC.slice(asc::te::make_coord(coordM, 0L), asc::te::make_shape(shapeM, n_));
-            blockMmad(gmBlockA, gmB, gmBias, gmBlockC, tileShape);
+            blockMmad(gmBlockA, gmcurB, gmBias, gmBlockC, tileShape, curBatchIdx_);
         }
     }
 

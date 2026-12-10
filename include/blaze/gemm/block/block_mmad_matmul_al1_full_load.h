@@ -79,6 +79,8 @@ public:
         // Defaults keep legacy 13-member aggregate initializers (e.g. CMCT mat_mul_al1_full_load.h) valid.
         uint64_t splitM{0};
         uint8_t ubDB{1};
+        // Zero denotes a broadcast A; nonzero is the A batch stride in elements.
+        uint64_t residentBatchStride{0};
     };
 
 public:
@@ -117,6 +119,11 @@ public:
         bL1LoopCnt_ = 0;
         l0cPingPong_ = 0;
         isAL1Loaded_ = false;
+        residentSlot_ = 0;
+        batchedResident_ = params.residentBatchStride != 0;
+        // Batched, 2 non-resident buffers: A0 | B0 B1 | A1
+        // Batched, 4 non-resident buffers: A0 | B0 B1 B2 B3 | A1
+        residentSecondOffset_ = aL1OneSize + bL1OneSize * l1Stages_;
         // 2 buffer: A | B0 B1 | Bias0 Bias1
         // 4 buffer: A | B0 B1 B2 B3 | Bias0 Bias1 Bias2 Bias3
         for (uint32_t i = 0; i < l1Stages_; ++i) {
@@ -125,9 +132,10 @@ public:
         }
     }
 
+    // Batched residency reuses the active L1 buffer until the batch ID changes.
     template <typename TensorA, typename TensorB, typename TensorBias, typename TensorC>
     __aicore__ inline void operator()(TensorA& gmA, TensorB& gmB, TensorBias& gmBias, TensorC& gmC,
-                                      TupleShape& blockShape)
+                                      TupleShape& blockShape, uint64_t batchId = 0)
     {
         static constexpr uint64_t HALF_L0C_SIZE = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
         uint64_t curM = asc::te::get<MNK_M>(blockShape);
@@ -136,12 +144,19 @@ public:
         // A GM->L1 A全载模式
         auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         auto layoutAL1 = MakeLayoutAL1{}(curM, oriK_);
-        auto tensorAL1 = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l1, AType>(aL1Buffer_),
+        const bool batchChanged = batchedResident_ && batchId != residentBatchId_;
+        if (isAL1Loaded_ && batchChanged) {
+            residentSlot_ ^= 1;
+        }
+        const uint64_t aL1Offset = residentSlot_ == 0 ? 0 : residentSecondOffset_;
+        auto tensorAL1 = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l1, AType>(aL1Offset),
                                               layoutAL1);
-        if (!isAL1Loaded_) {
-            Gemm::LockMte2(L1_BUFFER_ID_BASE);
+        if (!isAL1Loaded_ || batchChanged) {
+            const uint8_t lockId = batchedResident_ ? RESIDENT_L1_LOCK_ID_BASE + residentSlot_ : L1_BUFFER_ID_BASE;
+            Gemm::LockMte2(lockId);
             asc::te::copy(copyGM2L1, tensorAL1, gmA);
-            Gemm::UnLockMte2(L1_BUFFER_ID_BASE);
+            Gemm::UnLockMte2(lockId);
+            residentBatchId_ = batchId;
             isAL1Loaded_ = true;
         }
 
@@ -229,6 +244,9 @@ public:
     }
 
 private:
+    // Non-resident L1 stages use locks 0-3. Batched resident buffers use 9-10.
+    static constexpr uint8_t RESIDENT_L1_LOCK_ID_BASE = 9;
+
     constexpr static uint64_t SPLIT_M_ALIGN = 2UL; // 对齐fixpipe_opti/bl1, 与epilogue的SPLIT_M_ALIGN约定一致
 
     // FUSED(MIX)路径: L0C->UB搬出, 对齐block_mmad_matmul_fixpipe_opti的CopyOutFromL0C2UB
@@ -320,7 +338,14 @@ private:
                                               layoutAL0);
         auto tensorBlockAL1 = tensorAL1.slice(asc::te::make_coord(aL1MOffset, aL1KOffset),
                                               asc::te::make_shape(curM, curK0));
+        // Pair each resident L1 read with the MTE2 lock for the same buffer.
+        if (batchedResident_) {
+            Gemm::LockMte1(RESIDENT_L1_LOCK_ID_BASE + residentSlot_);
+        }
         asc::te::copy(copyL12L0A, tensorAL0, tensorBlockAL1);
+        if (batchedResident_) {
+            Gemm::UnLockMte1(RESIDENT_L1_LOCK_ID_BASE + residentSlot_);
+        }
 
         // B L1->L0B
         auto copyL12L0B = asc::te::make_copy(asc::te::copy_l1_to_l0b{});
@@ -388,8 +413,11 @@ private:
     bool enableL0cPingPong_{false};
     bool splitM_{false};
     bool isAL1Loaded_{false};
+    bool batchedResident_{false};
+    uint64_t residentBatchId_{0};
+    uint16_t residentSlot_{0};
+    uint64_t residentSecondOffset_{0};
 
-    uint64_t aL1Buffer_{0};
     uint64_t bL1Buffer_[4] = {0};
     uint64_t biasL1Buffer_[4] = {0};
 };
