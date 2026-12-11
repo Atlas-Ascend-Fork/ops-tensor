@@ -216,9 +216,12 @@ using GroupedMatmulSwigluWithWeightQuantMx = WeightQuantMxPolicy<KernelWqgmmMxMi
  * @struct GroupedMatmulWithScaleMx
  * @brief Grouped Mx matrix multiplication with scaleA and scaleB
  */
-template <uint64_t FullLoadMode_ = 0, bool AtomicAdd_ = false, class ScheduleType_ = KernelGroupedMmadWithScaleMx>
+template <uint64_t FullLoadMode_ = 0, bool AtomicAdd_ = false, class ScheduleType_ = KernelGroupedMmadWithScaleMx,
+          bool IsDualLevel_ = false>
 struct GroupedMatmulWithScaleMx {
     using ScheduleType = ScheduleType_;
+    static constexpr bool IS_DUAL_LEVEL = IsDualLevel_ ||
+                                          AscendC::Std::is_same_v<ScheduleType_, KernelGroupedMmadWithDualLevelScaleMx>;
     static constexpr uint64_t FULL_LOAD_MODE = FullLoadMode_;
     static constexpr bool IS_ATOMIC_ADD = AtomicAdd_;
 };

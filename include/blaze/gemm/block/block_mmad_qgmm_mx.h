@@ -31,10 +31,10 @@ namespace Blaze {
 namespace Gemm {
 namespace Block {
 
-template <uint64_t FullLoadMode_, bool AtomicAdd_, class ScheduleType_, class AType_, class LayoutA_, class BType_,
-          class LayoutB_, class CType_, class LayoutC_, class BiasType_, class LayoutBias_>
-class BlockMmad<GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_>, AType_, LayoutA_, BType_, LayoutB_,
-                CType_, LayoutC_, BiasType_, LayoutBias_> {
+template <uint64_t FullLoadMode_, bool AtomicAdd_, class ScheduleType_, bool IsDualLevel_, class AType_, class LayoutA_,
+          class BType_, class LayoutB_, class CType_, class LayoutC_, class BiasType_, class LayoutBias_>
+class BlockMmad<GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_, IsDualLevel_>, AType_, LayoutA_,
+                BType_, LayoutB_, CType_, LayoutC_, BiasType_, LayoutBias_> {
 public:
     using AType = AType_;
     using BType = BType_;
@@ -53,7 +53,7 @@ public:
     using LayoutC = LayoutC_;
     using BiasType = BiasType_;
     using LayoutBias = LayoutBias_;
-    using DispatchPolicy = GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_>;
+    using DispatchPolicy = GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_, IsDualLevel_>;
     using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
     using BlockShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
 
@@ -188,7 +188,7 @@ private:
         uint64_t segmentK;
     };
 
-    static constexpr bool DUAL_LEVEL = AscendC::Std::is_same_v<ScheduleType_, KernelGroupedMmadWithDualLevelScaleMx>;
+    static constexpr bool DUAL_LEVEL = DispatchPolicy::IS_DUAL_LEVEL;
     template <typename TensorAL1, typename TensorScaleAL1, typename CopyL12L0A, typename CopyL12L0ScaleA>
     __aicore__ inline auto CopyNoBiasAToL0(const TensorAL1& tensorAL1, const TensorScaleAL1& tensorBlockScaleAL1,
                                            const CopyL12L0A& copyL12L0A, const CopyL12L0ScaleA& copyL12L0ScaleA,
