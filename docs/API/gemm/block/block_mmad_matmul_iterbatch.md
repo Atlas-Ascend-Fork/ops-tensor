@@ -37,4 +37,5 @@ L0C ──(ON_THE_FLY: 多帧 fixpipe→GM / ND_FIXPIPE_1_2: 多帧 fixpipe→UB
 
 - **L1→L0 批量拷贝**：batch 轴折叠为单条多帧 load_data（`copy_l1_to_l0a/l0b`，`batchCnt == 1` 退化为单帧），无逐 batch 回退分支。折叠拷贝要求源数据在 L1 中连续：多 batch 进 L0（`iterBatchL0 > 1`）时 base 块须覆盖全对齐 m/n/k；M/N/K 需要分块时 `iterBatchL0` 必须为 1。此约束由 host tiling 保证。
 - **L0C 多帧**：`iterBatchL0` 个 batch 的结果以 NZ(batch, m, n) 帧布局驻留 L0C，一次 fixpipe 全部搬出。
+- **GM→L1 搬运模式**：host tiling 通过 `aCopyGM2L1Mode` / `bCopyGM2L1Mode` 选择 `ND2NZ`、`MERGE_ND2NZ` 或 `MOV_ALIGN`；`CopyGmToL1ByMode` 在 ND/ND_EXT 布局上分发到 [CopyMergeNd2nzGM2L1](../tile/copy_gm_to_l1.md#copymergend2nzgm2l1) / [CopyAlignGM2L1](../tile/copy_gm_to_l1.md#copyaligngm2l1)，其他布局回退 generic copy。当前仅 9201 下发 Merge/Align，3510 固定 `ND2NZ`。
 - **非连续布局**：MBK A、NBK/KBN B 由 kernel 描述 GM stride，block 通过现有多 batch copy 搬入连续的 L1 帧。

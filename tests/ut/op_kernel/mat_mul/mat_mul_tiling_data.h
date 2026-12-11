@@ -118,6 +118,8 @@ struct MatMulV3IterBatchTilingData {
     L2CacheMode l2CacheDisable = L2CacheMode::L2_CACHE_DEFAULT;
     uint32_t iterBatchL1 = 1;
     uint32_t iterBatchL0 = 1;
+    uint32_t aCopyGM2L1Mode = 0;
+    uint32_t bCopyGM2L1Mode = 0;
     uint32_t broadcastAxisA = 1;
     uint32_t broadcastAxisB = 1;
     uint32_t aBatchDim0 = 1;

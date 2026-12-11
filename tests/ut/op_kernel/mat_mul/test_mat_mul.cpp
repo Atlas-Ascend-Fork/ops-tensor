@@ -1145,3 +1145,74 @@ TEST_F(MatMulV3Test, Test_FP16_IterBatch)
     ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, aGM, bGM, biasGM, cGM, workspaceGM, tilingGM))
         << "Kernel execution failed: one or more cores exited with non-zero status";
 }
+namespace iterbatch_copy_ut {
+class GmBuffer {
+public:
+    explicit GmBuffer(size_t size) : addr_(static_cast<GM_ADDR>(AscendC::GmAlloc(size))) {}
+    ~GmBuffer()
+    {
+        if (addr_ != nullptr) {
+            AscendC::GmFree(addr_);
+        }
+    }
+    GmBuffer(const GmBuffer&) = delete;
+    GmBuffer& operator=(const GmBuffer&) = delete;
+    GM_ADDR Get() const { return addr_; }
+
+private:
+    GM_ADDR addr_;
+};
+
+void RunIterBatchCopyModes(uint32_t aCopyMode, uint32_t bCopyMode, int64_t M, int64_t N, int64_t K)
+{
+    constexpr uint32_t BATCH = 8U;
+    constexpr uint32_t BLOCK_NUM = 1U;
+
+    GmBuffer aGM(BATCH * M * K * sizeof(half));
+    GmBuffer bGM(BATCH * K * N * sizeof(half));
+    GmBuffer biasGM(N * sizeof(float));
+    GmBuffer cGM(BATCH * M * N * sizeof(half));
+    GmBuffer workspaceGM(BLOCK_NUM * WORKSPACE_TILE_SIZE + WORKSPACE_OVERHEAD);
+    GmBuffer tilingGM(sizeof(MatMulV3IterBatchTilingData));
+    ASSERT_NE(aGM.Get(), nullptr);
+    ASSERT_NE(bGM.Get(), nullptr);
+    ASSERT_NE(biasGM.Get(), nullptr);
+    ASSERT_NE(cGM.Get(), nullptr);
+    ASSERT_NE(workspaceGM.Get(), nullptr);
+    ASSERT_NE(tilingGM.Get(), nullptr);
+
+    std::memset(aGM.Get(), 0, BATCH * M * K * sizeof(half));
+    std::memset(bGM.Get(), 0, BATCH * K * N * sizeof(half));
+    std::memset(biasGM.Get(), 0, N * sizeof(float));
+    std::memset(cGM.Get(), 0, BATCH * M * N * sizeof(half));
+
+    auto* tilingData = reinterpret_cast<MatMulV3IterBatchTilingData*>(tilingGM.Get());
+    *tilingData = {};
+    tilingData->m = M;
+    tilingData->n = N;
+    tilingData->k = K;
+    tilingData->mL1 = M;
+    tilingData->nL1 = N;
+    tilingData->kL1 = K;
+    tilingData->baseM = M;
+    tilingData->baseN = N;
+    tilingData->baseK = K;
+    tilingData->iterBatchL1 = 2;
+    tilingData->iterBatchL0 = 1;
+    tilingData->aCopyGM2L1Mode = aCopyMode;
+    tilingData->bCopyGM2L1Mode = bCopyMode;
+    tilingData->aBatchDim3 = BATCH;
+    tilingData->bBatchDim3 = BATCH;
+    tilingData->cBatchDim3 = BATCH;
+
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+    auto kernelFunc = mat_mul_kernel_entry<OP_TYPE_MATMUL_BMM_ITERBATCH, half, half, half, half,
+                                           Blaze::Gemm::MatMulL0C2Out::ON_THE_FLY, 0, 0, MatMulV3IterBatchTilingData>;
+    ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, BLOCK_NUM, aGM.Get(), bGM.Get(), biasGM.Get(), cGM.Get(), workspaceGM.Get(),
+                              tilingGM.Get()));
+}
+} // namespace iterbatch_copy_ut
+
+TEST_F(MatMulV3Test, Test_FP16_IterBatchMergeCopy) { iterbatch_copy_ut::RunIterBatchCopyModes(1U, 1U, 1, 64, 1); }
+
+TEST_F(MatMulV3Test, Test_FP16_IterBatchAlignCopy) { iterbatch_copy_ut::RunIterBatchCopyModes(2U, 2U, 8, 16, 16); }

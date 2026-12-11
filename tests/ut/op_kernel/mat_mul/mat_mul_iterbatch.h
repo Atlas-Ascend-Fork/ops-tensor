@@ -69,8 +69,9 @@ __aicore__ inline void MatMulIterBatchWrapper(GM_ADDR aGM, GM_ADDR bGM, GM_ADDR 
         {aGM, bGM, cGM, biasGM, static_cast<uint64_t>(tilingData.m), static_cast<uint64_t>(tilingData.n),
          static_cast<uint64_t>(tilingData.k), static_cast<uint64_t>(tilingData.baseM),
          static_cast<uint64_t>(tilingData.baseN), static_cast<uint64_t>(tilingData.baseK),
-         static_cast<uint64_t>(tilingData.iterBatchL1), static_cast<uint64_t>(tilingData.iterBatchL0)}, // mmad
-        {},                                                                                             // epilogue
+         static_cast<uint64_t>(tilingData.iterBatchL1), static_cast<uint64_t>(tilingData.iterBatchL0),
+         static_cast<uint32_t>(tilingData.aCopyGM2L1Mode), static_cast<uint32_t>(tilingData.bCopyGM2L1Mode)}, // mmad
+        {}, // epilogue
         {static_cast<uint32_t>(tilingData.baseM), static_cast<uint32_t>(tilingData.baseN),
          static_cast<uint32_t>(tilingData.baseK), static_cast<uint32_t>(tilingData.iterBatchL1),
          static_cast<uint32_t>(tilingData.iterBatchL0), static_cast<uint8_t>(tilingData.isHf32),

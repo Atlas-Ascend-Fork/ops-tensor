@@ -26,6 +26,7 @@
 #include "blaze/gemm/utils/sync.h"
 #include "blaze/gemm/utils/layout_utils.h"
 #include "blaze/gemm/utils/buffer_manager.h"
+#include "blaze/gemm/tile/datamove.h"
 #include "blaze/gemm/policy/dispatch_policy.h"
 #include "blaze/gemm/tile/tile_trait.h"
 #include "blaze/gemm/block/block_mmad_decl.h"
@@ -57,6 +58,11 @@ public:
     // 1:2 flag scheme: ready = slot * FLAG_ID_MAX, release = SYNC_OFFSET.
     static constexpr uint16_t FLAG_ID_MAX = 16;
     static constexpr uint16_t SYNC_OFFSET = 2;
+    enum class CopyGM2L1Mode : uint32_t {
+        ND2NZ = 0U,
+        MERGE_ND2NZ = 1U,
+        MOV_ALIGN = 2U,
+    };
 
     struct Params {
         GM_ADDR aGmAddr{nullptr};
@@ -71,6 +77,8 @@ public:
         uint64_t baseK{0};
         uint64_t iterBatchL1{1};
         uint64_t iterBatchL0{1};
+        uint32_t aCopyGM2L1Mode{0};
+        uint32_t bCopyGM2L1Mode{0};
     };
 
 private:
@@ -102,6 +110,8 @@ public:
         isBias_ = params.biasGmAddr != nullptr;
         mainIterBatchL1_ = params.iterBatchL1;
         mainIterBatchL0_ = params.iterBatchL0;
+        aCopyGM2L1Mode_ = params.aCopyGM2L1Mode;
+        bCopyGM2L1Mode_ = params.bCopyGM2L1Mode;
         loadBufId_ = 0;
         const uint64_t c0Size = BLOCK_BYTE_SIZE / sizeof(AType);
         if constexpr (!TRANS_A) {
@@ -235,6 +245,25 @@ private:
     uint64_t bL1OneBuffer_{0};
     uint64_t aL1BatchStrideElems_{1};
     uint64_t bL1BatchStrideElems_{1};
+    uint32_t aCopyGM2L1Mode_{0};
+    uint32_t bCopyGM2L1Mode_{0};
+
+    template <typename L1Tensor, typename GmTensor>
+    __aicore__ inline void CopyGmToL1ByMode(CopyGM2L1Mode mode, const L1Tensor& l1, const GmTensor& gm)
+    {
+        using Trait = Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation;
+        if (mode == CopyGM2L1Mode::MERGE_ND2NZ) {
+            auto copyGM2L1 = asc::te::make_copy(Blaze::Gemm::Tile::CopyMergeNd2nzGM2L1{}, Trait{});
+            asc::te::copy(copyGM2L1, l1, gm);
+            return;
+        } else if (mode == CopyGM2L1Mode::MOV_ALIGN) {
+            auto copyGM2L1 = asc::te::make_copy(Blaze::Gemm::Tile::CopyAlignGM2L1{}, Trait{});
+            asc::te::copy(copyGM2L1, l1, gm);
+            return;
+        }
+        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Trait{});
+        asc::te::copy(copyGM2L1, l1, gm);
+    }
 
     // One group's GM->L1 load into the given half's slots.
     template <typename TensorA, typename TensorB, typename TensorBias>
@@ -242,17 +271,20 @@ private:
                                         const BufferSlot& biasL1Slot, const TensorA& gmA, const TensorB& gmB,
                                         const TensorBias& gmBias, uint64_t iterBatchL1)
     {
-        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         {
             auto lock = aL1Slot.LockMte2();
-            asc::te::copy(copyGM2L1, MakeL1TensorA(aL1Slot.Addr(), iterBatchL1), gmA);
+            CopyGmToL1ByMode(static_cast<CopyGM2L1Mode>(aCopyGM2L1Mode_), MakeL1TensorA(aL1Slot.Addr(), iterBatchL1),
+                             gmA);
             if (isBias_) {
+                auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{},
+                                                    Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
                 asc::te::copy(copyGM2L1, MakeL1TensorBias(biasL1Slot.Addr()), gmBias);
             }
         }
         {
             auto lock = bL1Slot.LockMte2();
-            asc::te::copy(copyGM2L1, MakeL1TensorB(bL1Slot.Addr(), iterBatchL1), gmB);
+            CopyGmToL1ByMode(static_cast<CopyGM2L1Mode>(bCopyGM2L1Mode_), MakeL1TensorB(bL1Slot.Addr(), iterBatchL1),
+                             gmB);
         }
     }
 

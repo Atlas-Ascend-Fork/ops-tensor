@@ -37,6 +37,8 @@ include/blaze/gemm/tile/
     ├── pad_mx_kl1.h
     ├── scale_mx_bias.h
     └── shift_w4_to_w8.h
+└── arch92/                # 9201 专用实现
+    └── copy_gm_to_l1.h
 ```
 
 ### 2.2 统一 Include 模式
@@ -66,7 +68,7 @@ Tile 层对外提供两个统一入口头文件，**使用者只需 include 这�
 
 ### 2.3 新增 Tile 的注册步骤
 
-1. 在 `arch35/` 下创建实现文件
+1. 在对应架构目录（如 `arch35/`、`arch92/`）下创建实现文件
 2. 根据类别将其 `#include` 添加到 `compute.h` 或 `datamove.h`
 3. 无需创建单独的顶层转发头文件（旧有的 `copy_gm_to_l1.h` 等仅为向后兼容保留）
 

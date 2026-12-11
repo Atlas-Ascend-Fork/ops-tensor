@@ -16,6 +16,7 @@
 
 #if defined(__NPU_ARCH__)
 #include "blaze/gemm/tile/arch35/copy_gm_to_l1.h"
+#include "blaze/gemm/tile/arch92/copy_gm_to_l1.h"
 #include "blaze/gemm/tile/arch35/copy_gm_to_ub.h"
 #include "blaze/gemm/tile/arch35/copy_ub_to_l1.h"
 #include "blaze/gemm/tile/arch35/copy_mx_scale.h"
