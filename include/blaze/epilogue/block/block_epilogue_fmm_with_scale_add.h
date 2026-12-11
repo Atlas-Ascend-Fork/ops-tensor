@@ -199,7 +199,7 @@ template <class DispatchPolicy_, class ElementType_>
 __aicore__ inline auto BlockEpilogueFmmWithScaleAdd<DispatchPolicy_, ElementType_>::GetAccumulatorTensor(
     const AccumulatorTensorParams& params) const
 {
-    return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, L0CDataType>(0),
+    return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, L0CDataType>(params.ubOffsetBytes),
                                 asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(params.rows, params.cols));
 }
 

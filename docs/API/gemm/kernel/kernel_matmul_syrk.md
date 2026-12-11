@@ -7,9 +7,11 @@
 遍历**紧凑上三角槽位空间**（`BlockSchedulerSyrkTriangular`，stride 轮询，每核 slots/核数 ±1；下三角槽位不占索引）。每个被处理槽位：
 
 1. 驱动一次 `BlockMmadSyrk` 调用：nd2nz GM→L1 搬运产出 L1 双视图（对角块一次搬运同时喂 L0A/L0B，非对角块两次），单条 Mmad 链产出 (i, j) 累加器。
-2. 输出路径按 `fill_mode` 分派（`BlockMmadSyrk::CopyOutFromL0C2UB`）：
-   - `full`：fixpipe 双发，`nz2nd` → AIV sub0 的 (i, j) ND 图像、`nz2dn`（硬件转置）→ sub1 的 (j, i) DN 图像；两路写回均无 GM 回读、无软件转置；对角块 (i, i) 只由 sub0 单次写出（镜像即自身）。
-   - `up`/`low`：`DUAL_DST_SPLIT_M` 单图像，两个 AIV 按行对半分写同一个三角 tile。
+2. 输出路径按 `fill_mode` 与 CV 配比分派（`BlockMmadSyrk::CopyOutFromL0C2UB`）：
+   - `full`（DAV_3510，1:2）：fixpipe 双发，`nz2nd` → AIV sub0 的 (i, j) ND 图像、`nz2dn`（硬件转置）→ sub1 的 (j, i) DN 图像；两路写回均无 GM 回读、无软件转置；对角块 (i, i) 只由 sub0 单次写出（镜像即自身）。
+   - `full`（DAV_9201/9202，1:1）：同样双发，但两幅图像都落单 AIV lane 的 UB（镜像在 `mirrorUbOffset`），该 lane 按每镜像一次 ready/free 握手串行消费两幅。
+   - `up`/`low`（DAV_3510）：`DUAL_DST_SPLIT_M` 单图像，两个 AIV 按行对半分写同一个三角 tile。
+   - `up`/`low`（DAV_9201/9202）：单 lane 整幅 ND 图像，**单次 fixpipe、无 split-M**，epilogue 直接按元素级 `triMask` 写目标三角。
 3. scale-add epilogue：`full` 时两个 AIV 各写一个镜像 tile（sub0 写 C[i, j]、sub1 写 C[j, i]）；`up`/`low` 时 sub0、sub1 分行写同一三角 tile。
 
 ## fill_mode（DispatchPolicy 模板参数，编译期）
@@ -20,7 +22,7 @@
 | `up` | 仅 (i, j) ND 图像，`DUAL_DST_SPLIT_M` fixpipe 把行对半分给两个 AIV；对角块按元素粒度三角掩码（`triMask=1`：行 <= 列保留计算值，其余恢复原 C） |
 | `low` | kernel 层交换 A/B tile 先算出 (j, i) 转置 tile，再走与 up 相同的 split-M 输出；对角块 `triMask=2`（行 >= 列保留） |
 
-`up`/`low` 固定走 split-M 双 AIV 输出：`SPLIT_M` 由 `FILL_MODE` 编译期派生，不经 Params 传递。
+`SPLIT_M` 由 `FILL_MODE` 与 `MIX_CV_RATIO` 编译期派生（不经 Params 传递）：DAV_3510 的 `up`/`low` 走 split-M 双 AIV 输出；DAV_9201/9202 为单 AIV 整幅输出，`SPLIT_M == false`。
 
 ## 三角掩码（triMask）
 
@@ -34,7 +36,7 @@ x3 staging 与输出复用同一 UB 区。每块写前等两个方向（`MTE3→
 
 ## Host tiling 契约
 
-见 [BlockMmadSyrk](../block/block_mmad_matmul_syrk.md)：`mL1 == nL1 == baseM == baseN == baseBlock`（对称方块）、每轴单尾块、16 对齐、L1 双缓冲；`baseBlock² × sizeof(float)` 受 L0C 预算约束——`full` 取 L0C/2 上限，`up`/`low` 单图像取全量 L0C 预算。
+见 [BlockMmadSyrk](../block/block_mmad_matmul_syrk.md)：`mL1 == nL1 == baseM == baseN == baseBlock`（对称方块）、每轴单尾块、16 对齐、L1 双缓冲。`baseBlock² × sizeof(float)` 的 L0C 预算：DAV_3510 的 `full` 取 L0C/2，`up`/`low` 取全量 L0C；DAV_9201/9202 两种模式都取全量 L0C，`full` 另受单 lane 双镜像 UB 可行性约束（fp16/bf16 上限 192、fp32 上限 176），`up`/`low` 单镜像上限 256。
 
 ## 数据流
 
@@ -49,4 +51,4 @@ GM(A) ─→ [BlockMmadSyrk: nd2nz(对角1次/非对角2次) → L1镜像 → L0
                                     [epilogue] 写 C[i,j]                              [epilogue] 写 C[j,i]
 ```
 
-`fill_mode == up`/`low`：`DUAL_DST_SPLIT_M` 单图像到 UB，两个 AIV 按行对半分写同一个三角 tile（`low` 先在 kernel 层交换 A/B tile 得到 (j, i) 转置结果）。
+`fill_mode == up`/`low`：`low` 先在 kernel 层交换 A/B tile 得到 (j, i) 转置结果。DAV_3510 用 `DUAL_DST_SPLIT_M` 单图像到 UB、两个 AIV 按行对半分写同一个三角 tile；DAV_9201/9202 单 AIV 整幅写出（单次 fixpipe、无 split-M），对角块由 `triMask` 逐元素限定。

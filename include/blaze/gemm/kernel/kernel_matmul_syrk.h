@@ -75,8 +75,6 @@ public:
     using LayoutA = typename BlockMmad::LayoutA;
     using LayoutC = typename BlockMmad::LayoutC;
     using BlockShape = typename BlockScheduler::BlockShape;
-    static constexpr uint8_t FILL_MODE = BlockMmad::DispatchPolicy::FILL_MODE;
-    static constexpr bool SPLIT_M = FILL_MODE != SYRK_FILL_MODE_FULL;
     using TupleShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
     using MakeLayoutA = asc::te::frame_layout_format<LayoutA, AscendC::Std::Int<asc::te::c0_element<AType>>>;
     using MakeLayoutC = asc::te::frame_layout_format<LayoutC, AscendC::Std::Int<asc::te::c0_element<CType>>>;
@@ -92,14 +90,18 @@ public:
     __aicore__ inline GemmUniversal()
     {
         if ASCEND_IS_AIV {
-            Sync::NotifyCube<MIX_SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
+            for (uint32_t cycle = 0U; cycle < IMAGES_PER_LANE; ++cycle) {
+                Sync::NotifyCube<MIX_SYNC_MODE, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
+            }
         }
     }
 
     __aicore__ inline ~GemmUniversal()
     {
         if ASCEND_IS_AIC {
-            Sync::WaitForVector<MIX_SYNC_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG, true);
+            for (uint32_t cycle = 0U; cycle < IMAGES_PER_LANE; ++cycle) {
+                Sync::WaitForVector<MIX_SYNC_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG, true);
+            }
         }
     }
 
@@ -133,6 +135,16 @@ public:
     }
 
 private:
+    static constexpr uint8_t FILL_MODE = BlockMmad::DispatchPolicy::FILL_MODE;
+    // DUAL_DST_SPLIT_M is only used by the 1:2 pairing; the 1:1 single lane
+    // consumes one whole image and masks the triangle element-wise.
+    static constexpr bool SPLIT_M = (FILL_MODE != SYRK_FILL_MODE_FULL) && (MIX_CV_RATIO != 1U);
+    // Initial free / final drain credits per AIV lane and slot. "full" has
+    // two accumulator images ((i,j) and (j,i)); up/low emits a single image.
+    static constexpr uint32_t IMAGES_PER_SLOT = 2U;
+    static constexpr uint32_t IMAGES_PER_LANE = (FILL_MODE == SYRK_FILL_MODE_FULL) ? (IMAGES_PER_SLOT / MIX_CV_RATIO) :
+                                                                                     1U;
+
     __aicore__ inline void MatmulProcess(const Params& params, BlockEpilogue& epilogueOp, BlockMmad& blockMmad,
                                          BlockScheduler& bs, int64_t curBlockIdx, int64_t coreNums,
                                          int64_t totalBlockNums)
@@ -187,16 +199,27 @@ private:
                 splitRows1 * Blaze::Gemm::CeilAlign(static_cast<uint64_t>(shapeMA), C0_ALIGN) * sizeof(float));
             const int64_t accBase0 = splitM ? accBytes0Split : accBytes0;
             const int64_t accBase1 = splitM ? accBytes1Split : accBytes1;
-            const int64_t staging0Base = accBase0;
-            const int64_t staging0Bytes = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE) - accBase0 -
+            // With the 1:1 pairing the single lane hosts BOTH full-mode images;
+            // up/low emits one image, so the staging starts right after it.
+            constexpr bool DUAL_IMAGE_SINGLE_LANE = (FILL_MODE == SYRK_FILL_MODE_FULL) && (MIX_CV_RATIO == 1U);
+            const int64_t mirrorUbOffset = DUAL_IMAGE_SINGLE_LANE ? accBytes0 : 0;
+            int64_t staging0Base = accBase0;
+            int64_t staging1Base = accBase1;
+            if constexpr (DUAL_IMAGE_SINGLE_LANE) {
+                staging0Base = accBytes0 + accBytes1;
+                staging1Base = staging0Base;
+            }
+            const int64_t staging0Bytes = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE) - staging0Base -
                                           UB_TOP_RESERVED_BYTES;
-            const int64_t staging1Base = accBase1;
-            const int64_t staging1Bytes = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE) - accBase1 -
+            const int64_t staging1Bytes = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE) - staging1Base -
                                           UB_TOP_RESERVED_BYTES;
             auto ubTensorC = epilogueOp.GetAccumulatorTensor({shapeMA, shapeN});
-            auto ubTensorCT = epilogueOp.GetAccumulatorTensor({shapeN, shapeMA});
+            auto ubTensorCT = epilogueOp.GetAccumulatorTensor(
+                {shapeN, shapeMA, 0U, 1L, static_cast<uint64_t>(mirrorUbOffset)});
             if ASCEND_IS_AIC {
-                Sync::WaitForVector<MIX_SYNC_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG, true);
+                for (uint32_t cycle = 0U; cycle < IMAGES_PER_LANE; ++cycle) {
+                    Sync::WaitForVector<MIX_SYNC_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG, true);
+                }
                 if constexpr (FILL_MODE == SYRK_FILL_MODE_LOW) {
                     // "low" writes C^T at (coordN, coordM): fetch the two row
                     // blocks swapped so the cube accumulates the transposed
@@ -204,30 +227,33 @@ private:
                     // across the AIVs (NZ2DN + dual-dst is unsupported).
                     TupleShape tileShapeT{shapeN, shapeMA, shapeK, 1};
                     TupleShape tileCoordT{coordN, coordM, 0, batchIdx};
-                    blockMmad(gmA, ubTensorCT, tileShapeT, tileCoordT, isDiagonal);
+                    blockMmad(gmA, ubTensorCT, tileShapeT, tileCoordT, isDiagonal, mirrorUbOffset);
                 } else {
-                    blockMmad(gmA, ubTensorC, tileShape, tileCoord, isDiagonal);
+                    blockMmad(gmA, ubTensorC, tileShape, tileCoord, isDiagonal, mirrorUbOffset);
                 }
-                Sync::NotifyVector<MIX_SYNC_MODE, PIPE_FIX>(AIC_SYNC_AIV_FLAG, true);
+                for (uint32_t cycle = 0U; cycle < IMAGES_PER_LANE; ++cycle) {
+                    Sync::NotifyVector<MIX_SYNC_MODE, PIPE_FIX>(AIC_SYNC_AIV_FLAG, true);
+                }
             }
             if ASCEND_IS_AIV {
-                // "up"/"low" always run the DUAL_DST_SPLIT_M epilogue (SPLIT_M
-                // is compile-time true here); the single-dst sub-0 fallback
-                // is dead code and intentionally dropped.
+                // up/low emits a single image; on the 1:2 pairing both lanes
+                // split its rows (splitM), on the 1:1 single lane one call
+                // covers the whole tile and the epilogue masks the diagonal.
                 if constexpr (FILL_MODE == SYRK_FILL_MODE_UP) {
                     const uint8_t triMask = isDiagonal ? 1 : 0;
-                    epilogueOp(ubTensorC, tileShape, offsetC, true, params.schParams.block, params.schParams.block,
+                    epilogueOp(ubTensorC, tileShape, offsetC, splitM, params.schParams.block, params.schParams.block,
                                staging0Base, staging0Bytes, false, triMask);
                 } else if constexpr (FILL_MODE == SYRK_FILL_MODE_LOW) {
                     const TupleShape tileShapeT{shapeN, shapeMA, shapeK, 1};
                     const uint8_t triMask = isDiagonal ? 2 : 0;
-                    epilogueOp(ubTensorCT, tileShapeT, offsetCTransposed, true, params.schParams.block,
+                    epilogueOp(ubTensorCT, tileShapeT, offsetCTransposed, splitM, params.schParams.block,
                                params.schParams.block, staging1Base, staging1Bytes, false, triMask);
                 } else {
                     if (AscendC::GetSubBlockIdx() == 0) {
                         epilogueOp(ubTensorC, tileShape, offsetC, false, params.schParams.block, params.schParams.block,
                                    staging0Base, staging0Bytes, false, 0);
-                    } else {
+                    }
+                    if (AscendC::GetSubBlockIdx() == 1 || MIX_CV_RATIO == 1U) {
                         const TupleShape tileShapeT{shapeN, shapeMA, shapeK, 1};
                         const bool diagonalSkip = isDiagonal;
                         epilogueOp(ubTensorCT, tileShapeT, offsetCTransposed, false, params.schParams.block,

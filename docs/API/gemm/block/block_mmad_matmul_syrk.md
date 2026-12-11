@@ -10,7 +10,7 @@
 - L0B ← 行块 J 的 ZN 视图（`CopyL12L0B`）
 - 对角块（i == j）一次搬运同时喂 L0A 与 L0B
 
-镜像 tile (j, i) 不在本 Block 内计算：`CopyOutFromL0C2UB` 在 `FILL_MODE == FULL` 时把单个 L0C 累加器 fixpipe 两次——`nz2nd` 出 (i, j) 的 ND 图像、`nz2dn`（硬件转置）出 (j, i) 的 DN 图像；up/low 只发单图像 `DUAL_DST_SPLIT_M` split-M fixpipe（详见下方「输出路径」小节）。两种情况每个槽位对都只消耗**单条 Mmad 链**（cube 计算量减半，nB(nB+1)/2）。
+镜像 tile (j, i) 不在本 Block 内计算：`CopyOutFromL0C2UB` 在 `FILL_MODE == FULL` 时把单个 L0C 累加器 fixpipe 两次——`nz2nd` 出 (i, j) 的 ND 图像、`nz2dn`（硬件转置）出 (j, i) 的 DN 图像；up/low 只发目标三角的单个图像。CV 配比由 `MIX_CV_RATIO` 编译期决定：DAV_3510（1:2）的 up/low 用 `DUAL_DST_SPLIT_M` 把单图像行对半分给两个 AIV；DAV_9201/9202（1:1）只有单 AIV，整幅消费单图像（**单次 fixpipe、无需 split-M**），full 模式的两个镜像则在单 lane UB 内前后排布（`mirrorUbOffset`）。两种情况每个槽位对都只消耗**单条 Mmad 链**（cube 计算量减半，nB(nB+1)/2）。
 
 ## 调度策略
 
@@ -43,14 +43,16 @@ using MatmulSyrk = MatmulSyrkFill<SYRK_FILL_MODE_FULL>;
 
 ## 输出路径（CopyOutFromL0C2UB）
 
-- `FILL_MODE == FULL`：`nz2nd` + `nz2dn` 双图像（完整对称输出）。
-- `FILL_MODE != FULL`（up/low）：`DUAL_DST_SPLIT_M` 单图像，行对半分给两个 AIV。硬件要求 `m_size` 为偶数，奇数尾块在源（L0C NZ）与目的（UB ND）两侧 layout 各补一行 padding（AIC err 169 的修复），epilogue 按 ceil/floor 分行只读有效行。
+- `FILL_MODE == FULL`：`nz2nd` + `nz2dn` 双图像（完整对称输出）。DAV_3510 分落 sub0/sub1 的 UB；DAV_9201/9202 单 lane 内两幅图前后排布，镜像在图一之后（`mirrorUbOffset`），fixpipe 目的 sub_block_id 取 `MIX_CV_RATIO - 1`。
+- `FILL_MODE != FULL`（up/low）且 `MIX_CV_RATIO == 2`：`DUAL_DST_SPLIT_M` 单图像，行对半分给两个 AIV。硬件要求 `m_size` 为偶数，奇数尾块在源（L0C NZ）与目的（UB ND）两侧 layout 各补一行 padding（AIC err 169 的修复），epilogue 按 ceil/floor 分行只读有效行。
+- `FILL_MODE != FULL` 且 `MIX_CV_RATIO == 1`：单 lane 整幅 ND 图像，普通（非 split-M）fixpipe 且直接消费 MMAD unit flag；三角由 epilogue 的元素级 `triMask` 限定。
 
 ## Kernel 侧使用契约（host tiling 强制）
 
 - 块几何坍缩为一个对称方块尺寸：`mL1 == nL1 == baseM == baseN == baseBlock`。
 - 每轴单尾块（`mTailCnt == nTailCnt == 1`，不做核间尾块切分）。
-- L0C 单累加器槽（无 ping-pong）；UB 容纳 fp32 累加器镜像与两个 AIV 的 staging。
+- L0C 单累加器槽（无 ping-pong）；UB 容纳 fp32 累加器镜像与本 lane 的 staging。
+  1:2 时每个 AIV lane 容纳 1 幅镜像；1:1 且 full 时单 lane 容纳 2 幅（含 `mirrorUbOffset`），up/low 只容纳 1 幅。
 - L1 双缓冲（`SYRK_L1_STAGES = 2`），`kL1` 使一个 stage 的 A 图 + B 图各占 L1 一半。
 
 ## 数据流

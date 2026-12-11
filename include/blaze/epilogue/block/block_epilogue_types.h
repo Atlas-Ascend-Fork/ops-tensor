@@ -28,6 +28,10 @@ struct AccumulatorTensorParams {
     int64_t cols{0};
     uint32_t slot{0};
     int64_t batch{1};
+    // Optional byte offset of the accumulator image inside the AIV's UB.
+    // With the 1:1 CV pairing the single lane hosts the (i, j) and (j, i)
+    // images back to back, so the mirror image starts after the primary one.
+    uint64_t ubOffsetBytes{0};
 };
 
 } // namespace Blaze::Epilogue::Block
