@@ -130,13 +130,35 @@ private:
         bool contiguousBlocks{false};
     };
 
+    struct FoldedTileContext {
+        int64_t firstElement;
+        uint32_t width;
+        uint32_t rows; // Number of normalized blocks.
+    };
+
     __aicore__ inline void ConfigureMx(const MxParams& params);
     __aicore__ inline void RunLevel0Tile(const RotateQuantTileContext& tile);
-    template <typename CollectPanels, typename GetTile>
-    __aicore__ inline void ProcessLevel0Banks(uint32_t rows, const CollectPanels& collect, const GetTile& getTile);
+    template <typename TileContext>
+    __aicore__ inline void ProcessLevel0Banks(const TileContext& tile, const Gemm::BufferSlot& input);
+    __aicore__ inline void CollectLevel0Panels(const RotateQuantTileContext& tile, const Gemm::BufferSlot& firstInput,
+                                               const Gemm::BufferSlot& firstBank);
+    __aicore__ inline void CollectLevel0Panels(const FoldedTileContext& tile, const Gemm::BufferSlot& input,
+                                               const Gemm::BufferSlot& firstBank);
     __aicore__ inline void PrepareLevel0Tile(const RotateQuantTileContext& tile, const Gemm::BufferSlot& bank);
     __aicore__ inline void FinishLevel0Tile(const RotateQuantTileContext& tile, const Gemm::BufferSlot& bank);
     __aicore__ inline void ConsumeFolded(int64_t firstElement, uint32_t halfRows);
+
+    __aicore__ inline RotateQuantTileContext GetLevel0Tile(const RotateQuantTileContext& tile, uint32_t row) const
+    {
+        return {tile.mStart + row, tile.nStart, Gemm::Min(tile.rows - row, MAX_NORMALIZED_ROWS), tile.validCols};
+    }
+
+    __aicore__ inline RotateQuantTileContext GetLevel0Tile(const FoldedTileContext& tile, uint32_t row) const
+    {
+        const int64_t pos = tile.firstElement + row * tile.width;
+        return {pos / shape_.n, pos % shape_.n, Gemm::Min(tile.rows - row, MAX_NORMALIZED_ROWS), tile.width,
+                tile.width == NORMALIZED_COLS};
+    }
 
     __aicore__ inline void StoreLevel0Scale(const RotateQuantTileContext& tile, const Level0Params& level0);
     __aicore__ inline void ComputeNormalizedTile(const RotateQuantTileContext& tile);
@@ -1405,75 +1427,77 @@ __simd_vf__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, Data
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
+                                                EnableLevel0_>::CollectLevel0Panels(const RotateQuantTileContext& tile,
+                                                                                    const Gemm::BufferSlot& firstInput,
+                                                                                    const Gemm::BufferSlot& firstBank)
+{
+    auto input = firstInput;
+    uint32_t col = 0;
+    for (;;) {
+        {
+            auto lock = input.LockV();
+            auto src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.Addr());
+            for (uint32_t row = 0; row < tile.rows; row += MAX_NORMALIZED_ROWS) {
+                const uint32_t bankOffset = (row / MAX_NORMALIZED_ROWS) * level0_.workspaceStride;
+                auto dst = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr() + bankOffset);
+                asc_vf_call<CopyPanelVf>(src + row * level0_.inputPitch, dst + col,
+                                         Gemm::Min(tile.rows - row, MAX_NORMALIZED_ROWS), level0_.inputPitch,
+                                         level0_.rotK);
+            }
+        }
+        {
+            auto lock = input.LockMte3();
+            AcknowledgeFixpipe(input);
+        }
+        col += level0_.rotK;
+        if (col >= tile.validCols) {
+            break;
+        }
+        input = WaitForFixpipe();
+    }
+}
+
+template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
+__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
                                                 EnableLevel0_>::RunLevel0Tile(const RotateQuantTileContext& tile)
 {
     if (tile.validCols == 0) {
         return;
     }
     const auto firstInput = WaitForFixpipe();
-    auto collect = [&](const Gemm::BufferSlot& firstBank) __aicore__ {
-        auto input = firstInput;
-        uint32_t col = 0;
-        for (;;) {
-            {
-                auto lock = input.LockV();
-                auto src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.Addr());
-                for (uint32_t row = 0; row < tile.rows; row += MAX_NORMALIZED_ROWS) {
-                    const uint32_t bankOffset = (row / MAX_NORMALIZED_ROWS) * level0_.workspaceStride;
-                    auto dst = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr() + bankOffset);
-                    asc_vf_call<CopyPanelVf>(src + row * level0_.inputPitch, dst + col,
-                                             Gemm::Min(tile.rows - row, MAX_NORMALIZED_ROWS), level0_.inputPitch,
-                                             level0_.rotK);
-                }
-            }
-            {
-                auto lock = input.LockMte3();
-                AcknowledgeFixpipe(input);
-            }
-            col += level0_.rotK;
-            if (col >= tile.validCols) {
-                break;
-            }
-            input = WaitForFixpipe();
-        }
-    };
-    auto getTile = [&](uint32_t row) __aicore__ {
-        return RotateQuantTileContext{tile.mStart + row, tile.nStart, Gemm::Min(tile.rows - row, MAX_NORMALIZED_ROWS),
-                                      tile.validCols};
-    };
-    ProcessLevel0Banks(tile.rows, collect, getTile);
+    ProcessLevel0Banks(tile, firstInput);
 }
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
-template <typename CollectPanels, typename GetTile>
+template <typename TileContext>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
-                                                EnableLevel0_>::ProcessLevel0Banks(uint32_t rows,
-                                                                                   const CollectPanels& collect,
-                                                                                   const GetTile& getTile)
+                                                EnableLevel0_>::ProcessLevel0Banks(const TileContext& tile,
+                                                                                   const Gemm::BufferSlot& input)
 {
+    const uint32_t rows = tile.rows;
     const bool twoBanks = rows > MAX_NORMALIZED_ROWS;
     const uint32_t lastIndex = twoBanks ? 1U : (level0_.workspaceStride ? nextLevel0Bank_ : 0U);
     const auto lastBank = GetLevel0Bank(lastIndex);
     nextLevel0Bank_ ^= 1U;
     if (rows == 0) {
-        collect(lastBank); // Both AIVs must acknowledge even when only one received rows.
+        CollectLevel0Panels(tile, input, lastBank); // Both AIVs must acknowledge even when only one received rows.
         return;
     }
-    const auto lastTile = getTile(twoBanks ? MAX_NORMALIZED_ROWS : 0U);
+    const auto lastTile = GetLevel0Tile(tile, twoBanks ? MAX_NORMALIZED_ROWS : 0U);
     {
         auto lastLock = lastBank.LockV();
         if (twoBanks) {
             const auto firstBank = GetLevel0Bank(0);
-            const auto firstTile = getTile(0);
+            const auto firstTile = GetLevel0Tile(tile, 0);
             {
                 auto firstLock = firstBank.LockV();
-                collect(firstBank);
+                CollectLevel0Panels(tile, input, firstBank);
                 PrepareLevel0Tile(firstTile, firstBank);
             }
             // MTE3 can write this bank while V processes the last bank.
             FinishLevel0Tile(firstTile, firstBank);
         } else {
-            collect(lastBank);
+            CollectLevel0Panels(tile, input, lastBank);
         }
         PrepareLevel0Tile(lastTile, lastBank);
     }
@@ -1529,34 +1553,37 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
+                                                EnableLevel0_>::CollectLevel0Panels(const FoldedTileContext& tile,
+                                                                                    const Gemm::BufferSlot& input,
+                                                                                    const Gemm::BufferSlot& firstBank)
+{
+    const uint32_t width = tile.width;
+    const uint32_t blocks = tile.rows;
+    {
+        auto lock = input.LockV();
+        auto src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.Addr());
+        auto dst = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr());
+        if (blocks > 0) {
+            asc_vf_call<CopyPanelVf>(src, dst, Gemm::Min(blocks, MAX_NORMALIZED_ROWS), width, width);
+        }
+        if (blocks > MAX_NORMALIZED_ROWS) {
+            auto next = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr() + level0_.workspaceStride);
+            asc_vf_call<CopyPanelVf>(src + MAX_NORMALIZED_ROWS * width, next, blocks - MAX_NORMALIZED_ROWS, width,
+                                     width);
+        }
+    }
+    auto lock = input.LockMte3();
+    AcknowledgeFixpipe(input);
+}
+
+template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
+__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
                                                 EnableLevel0_>::ConsumeFolded(int64_t firstElement, uint32_t halfRows)
 {
     const auto input = WaitForFixpipe();
     const uint32_t width = Gemm::Min<int64_t>(shape_.n, NORMALIZED_COLS);
     const uint32_t blocks = halfRows * level0_.rotK / width;
-    auto collect = [&](const Gemm::BufferSlot& firstBank) __aicore__ {
-        {
-            auto lock = input.LockV();
-            auto src = reinterpret_cast<__ubuf__ bfloat16_t*>(input.Addr());
-            auto dst = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr());
-            if (blocks > 0) {
-                asc_vf_call<CopyPanelVf>(src, dst, Gemm::Min(blocks, MAX_NORMALIZED_ROWS), width, width);
-            }
-            if (blocks > MAX_NORMALIZED_ROWS) {
-                auto next = reinterpret_cast<__ubuf__ bfloat16_t*>(firstBank.Addr() + level0_.workspaceStride);
-                asc_vf_call<CopyPanelVf>(src + MAX_NORMALIZED_ROWS * width, next, blocks - MAX_NORMALIZED_ROWS, width,
-                                         width);
-            }
-        }
-        auto lock = input.LockMte3();
-        AcknowledgeFixpipe(input);
-    };
-    auto getTile = [&](uint32_t row) __aicore__ {
-        const int64_t pos = firstElement + row * width;
-        return RotateQuantTileContext{pos / shape_.n, pos % shape_.n, Gemm::Min(blocks - row, MAX_NORMALIZED_ROWS),
-                                      width, width == NORMALIZED_COLS};
-    };
-    ProcessLevel0Banks(blocks, collect, getTile);
+    ProcessLevel0Banks(FoldedTileContext{firstElement, width, blocks}, input);
 }
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
