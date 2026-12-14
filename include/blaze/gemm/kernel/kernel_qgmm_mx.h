@@ -240,6 +240,8 @@ public:
         int8_t groupType;
         uint8_t groupListType;
         uint8_t singleW;
+        // The standard MX path accepts a bias TensorList when singleBias is 0.
+        uint8_t singleBias{1};
     };
 
     struct Params {
@@ -438,6 +440,9 @@ private:
         if (gmmParams.isBias == 1) {
             biasBasePtr_ = reinterpret_cast<__gm__ BiasType*>(params.mmadParams.biasGmAddr);
             isBias_ = true;
+            if constexpr (!DUAL_LEVEL) {
+                singleBias_ = gmmParams.singleBias == 1;
+            }
         }
         const ProblemShape initProblemShape{gmmParams.m, gmmParams.n, gmmParams.k, 0};
         problemShape_ = initProblemShape;
@@ -634,7 +639,10 @@ private:
         if constexpr (ENABLE_ATOMIC_ADD && IS_SAME_WIDTH_INPUT && !IsHif4<AType>()) {
             gmC.set_l2_cache_hint(asc::te::cache_mode::disable);
         }
-        auto biasPtr = isBias_ ? (biasBasePtr_ + biasOffset_) : nullptr;
+        __gm__ BiasType* biasPtr = nullptr;
+        if (isBias_) {
+            biasPtr = singleBias_ ? biasBasePtr_ + biasOffset_ : GetTensorAddrFromTensorList(groupIdx, biasBasePtr_);
+        }
         auto layoutBias = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(static_cast<int64_t>(1), problemN);
         auto gmBias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(biasPtr), layoutBias);
 
@@ -750,6 +758,7 @@ private:
     uint32_t baseN_{0};
     uint8_t groupListType_{GROUP_LIST_TYPE_OFFSET};
     bool isBias_{false};
+    bool singleBias_{true};
     bool singleW_{true};
 };
 
