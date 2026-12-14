@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-option(ROTATE_QUANT_UT_REAL_EPILOGUE "Test MX output with a simulator that supports Cube and MX RegBase instructions" OFF)
+option(ROTATE_QUANT_UT_REAL_EPILOGUE "Test MX and HIF4 outputs with a simulator that supports their RegBase instructions" OFF)
 set(rotate_quant_ut_flags "")
 if(ROTATE_QUANT_UT_REAL_EPILOGUE)
     set(rotate_quant_ut_flags "-DROTATE_QUANT_UT_REAL_EPILOGUE=1")

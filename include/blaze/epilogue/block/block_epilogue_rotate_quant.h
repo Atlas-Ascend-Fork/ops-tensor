@@ -19,6 +19,9 @@
 #else
 #include "kernel_operator.h"
 #endif
+#if !defined(ASC_DEVKIT_VERSION_NUM) && __has_include("version/asc_devkit_version.h")
+#include "version/asc_devkit_version.h"
+#endif
 #include "blaze/epilogue/block/block_epilogue_types.h"
 #include "blaze/gemm/utils/sync.h"
 #include "blaze/gemm/utils/buffer_manager.h"
@@ -50,12 +53,15 @@ public:
     static constexpr uint32_t NORMALIZED_WORKSPACE_BYTES = 54 * 1024;
     static_assert(AscendC::IsSameType<DataTypeIn, bfloat16_t>::value,
                   "BlockEpilogueRotateQuant requires BF16 input from Fixpipe.");
-    static_assert(sizeof(DataTypeScale) == sizeof(int8_t), "RotateQuant requires one-byte MX scales.");
+    static constexpr bool IS_HIF4 = Gemm::IsHif4<DataTypeOut>();
+    static_assert(sizeof(DataTypeScale) == (IS_HIF4 ? sizeof(uint32_t) : sizeof(uint8_t)),
+                  "RotateQuant requires four-byte HiF4 scales or one-byte MX scales.");
+    static_assert(!EnableLevel0_ || !IS_HIF4, "Level0 requires MX output.");
 
-    static_assert(AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value ||
+    static_assert(IS_HIF4 || AscendC::IsSameType<DataTypeOut, fp4x2_e2m1_t>::value ||
                       AscendC::IsSameType<DataTypeOut, fp8_e4m3fn_t>::value ||
                       AscendC::IsSameType<DataTypeOut, fp8_e5m2_t>::value,
-                  "BlockEpilogueRotateQuant requires MX FP4/FP8 output.");
+                  "BlockEpilogueRotateQuant requires HiF4 or MX FP4/FP8 output.");
 
     using BlockShape = AscendC::Te::Shape<int64_t, int64_t, int64_t, int64_t>;
     using BlockCoord = AscendC::Te::Coord<int64_t, int64_t, int64_t, int64_t>;
@@ -112,11 +118,9 @@ private:
     __aicore__ inline void ConsumeGroupTailBlock(int64_t row, int64_t col, uint32_t width)
     {
         static_assert(EnableLevel0_, "A group tail block requires Level0 quantization.");
-#ifdef __NPU_ARCH__
         // Mainline Fixpipe sends a one-row MMAD to AIV0. Both AIVs acknowledge every K-wide slice.
         const uint32_t localRows = AscendC::GetSubBlockIdx() == 0 ? 1U : 0U;
         RunLevel0Tile({row, col, localRows, width});
-#endif
     }
 
     __aicore__ inline void ClampNormalizedInput(uint32_t rows, const Level0Params& level0);
@@ -166,6 +170,9 @@ private:
 
     __aicore__ inline static constexpr uint32_t WorkspaceBytes(uint32_t maxRows)
     {
+        if constexpr (IS_HIF4) {
+            return HIF4_WORKSPACE_BYTES;
+        }
         return (SCALE_BLOCK_UB_OFFSET + maxRows * SCALE_STORE_STRIDE + SCALE_STORE_STRIDE - 1) / SCALE_STORE_STRIDE *
                SCALE_STORE_STRIDE;
     }
@@ -278,7 +285,6 @@ private:
                                                             << BF16_MANTISSA_BITS;
     static constexpr uint32_t FP32_MIN_EXACT_AMAX_BITS = static_cast<uint32_t>(EXPONENT_BIAS + EXACT_MIN_AMAX_EXPONENT)
                                                          << FP32_MANTISSA_BITS;
-#ifdef __NPU_ARCH__
     static __simd_vf__ inline void PadScaleVf(__ubuf__ int8_t* scaleAddr, __ubuf__ int8_t* scaleBlkAddr,
                                               uint32_t nKRatio, uint16_t firstNum, uint16_t lastNum,
                                               uint16_t rowLoopNum);
@@ -286,6 +292,353 @@ private:
                                                            uint16_t paddingColumn);
     static __simd_callee__ inline void DataCopyByCount(__ubuf__ int8_t* dstAddr, __ubuf__ int8_t* srcAddr,
                                                        uint32_t count);
+
+    // A single Fixpipe slot covers 16K BF16 values. The scale packer reads 256 groups per register pass.
+    static constexpr uint32_t HIF4_GROUP_SIZE = 64;
+    static constexpr uint32_t HIF4_GROUPS = MN_SIZE / HIF4_GROUP_SIZE;
+    static constexpr uint32_t HIF4_SCALE_BYTES = sizeof(uint32_t);
+    static constexpr int64_t HIF4_ROTATION_K_64 = 64;
+    static constexpr int64_t HIF4_ROTATION_K_128 = 128;
+    static constexpr int64_t HIF4_ROTATION_K_256 = 256;
+    static constexpr uint32_t HIF4_E8 = X_UB_OFFSET + MN_SIZE * sizeof(bfloat16_t);
+    static constexpr uint32_t HIF4_E1P8 = HIF4_E8 + HIF4_GROUPS * sizeof(uint16_t);
+    static constexpr uint32_t HIF4_E1P16 = HIF4_E1P8 + HIF4_GROUPS * sizeof(uint32_t);
+    static constexpr uint32_t HIF4_MAX4 = HIF4_E1P16 + HIF4_GROUPS * sizeof(uint16_t);
+    static constexpr uint32_t HIF4_MAX8 = HIF4_MAX4 + MN_SIZE / 4 * sizeof(bfloat16_t);
+    static constexpr uint32_t HIF4_TMP = HIF4_MAX8 + MN_SIZE / 8 * sizeof(bfloat16_t);
+    static constexpr uint32_t HIF4_Y = HIF4_TMP + MN_SIZE / 2 * sizeof(bfloat16_t);
+    static constexpr uint32_t HIF4_SCALE = HIF4_Y + MN_SIZE / 2;
+    static constexpr uint32_t HIF4_WORKSPACE_BYTES = HIF4_SCALE + HIF4_GROUPS * HIF4_SCALE_BYTES;
+    static_assert(HIF4_GROUPS == 256 && HIF4_WORKSPACE_BYTES == 72704, "HiF4 Host/epilogue workspace mismatch");
+
+    // The host pass does not provide the Reg types used by these members.
+#ifdef __NPU_ARCH__
+    // CANN 9.2 does not declare the E6M2 scale type or the required Reg conversions.
+#if !defined(ASC_DEVKIT_VERSION_NUM) || ASC_DEVKIT_VERSION_NUM < 90300000
+    static_assert(!IS_HIF4, "RotateQuant HiF4 requires SDK support for E6M2 Cast and ReciprocalCast.");
+#else
+    using Hif4MainScaleCode = AscendC::Std::conditional_t<IS_HIF4, fp8_e6m2_t, void>;
+
+    static constexpr uint32_t HIF4_VECTOR_BYTES = 256; // One register in the scale packing sequence.
+    static_assert(X_UB_OFFSET + HIF4_GROUPS * SCALE_STORE_STRIDE <= HIF4_E8,
+                  "Aligned scale rows must fit the consumed input buffer.");
+    static_assert(HIF4_MAX4 + HIF4_GROUPS * HIF4_SCALE_BYTES + HIF4_VECTOR_BYTES <= HIF4_MAX8,
+                  "Packed scales and vector read-ahead must fit the consumed MAX4 buffer.");
+    static constexpr uint32_t HIF4_BF16_LANES = HIF4_VECTOR_BYTES / sizeof(bfloat16_t);
+    static constexpr uint32_t HIF4_SUBGROUP_SIZE = 8;
+    static constexpr uint32_t HIF4_MICROGROUP_SIZE = 4;
+    static constexpr uint32_t HIF4_SUBGROUPS_PER_GROUP = HIF4_GROUP_SIZE / HIF4_SUBGROUP_SIZE;
+    static constexpr uint32_t HIF4_MICROGROUPS_PER_GROUP = HIF4_GROUP_SIZE / HIF4_MICROGROUP_SIZE;
+    static constexpr uint32_t HIF4_MAX8_GROUPS_PER_LOOP = HIF4_BF16_LANES / HIF4_SUBGROUPS_PER_GROUP;
+    static constexpr uint32_t HIF4_MAX4_GROUPS_PER_LOOP = HIF4_BF16_LANES / HIF4_MICROGROUPS_PER_GROUP;
+    static constexpr uint32_t HIF4_EC_BYTES_PER_LOOP = HIF4_BF16_LANES / 8; // One bit per microgroup lane.
+    static constexpr uint32_t HIF4_PAIR_LOAD_STEP = HIF4_VECTOR_BYTES / sizeof(float) * 2;
+    static constexpr uint32_t HIF4_PACKED_STORE_STEP = HIF4_VECTOR_BYTES / sizeof(int32_t) / 4;
+    static constexpr uint32_t HIF4_SCALE_LOAD_STEP = HIF4_VECTOR_BYTES / sizeof(float);
+    static constexpr uint32_t HIF4_E8_STEP = HIF4_VECTOR_BYTES * 2;
+
+    template <typename T>
+    __aicore__ inline auto Hif4Ub(uint32_t offset) const
+    {
+        return asc::te::make_mem_ptr<asc::te::location::ub, T>(ubBaseOffset_ + offset).get();
+    }
+
+    __aicore__ inline void ClearHif4Bytes(uint32_t offset, uint32_t bytes)
+    {
+        auto layout = Gemm::MakeNDExtLayout<int8_t>(1, bytes, bytes);
+        auto tensor = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, int8_t>(ubBaseOffset_ + offset),
+                                           layout);
+        Gemm::Tile::FillUb<int8_t>::FillWithValue(tensor, 0);
+    }
+
+    static __simd_vf__ inline void AlignHif4ScaleRows(__ubuf__ int8_t* packed, __ubuf__ int8_t* aligned, uint16_t rows,
+                                                      uint32_t rowBytes)
+    {
+        for (uint16_t row = 0; row < rows; ++row) {
+            DataCopyByCount(aligned + row * SCALE_STORE_STRIDE, packed + row * rowBytes, rowBytes);
+        }
+    }
+
+    __aicore__ inline void QuantizeHif4Tile(int64_t rows, int64_t k)
+    {
+        static_assert(HIF4_WORKSPACE_BYTES <= AscendC::TOTAL_UB_SIZE, "HiF4 workspace must fit the UB");
+        static_assert(AscendC::VECTOR_REG_WIDTH == HIF4_VECTOR_BYTES,
+                      "HiF4 scale packing requires 256-byte vector registers");
+        const bool validK = k == HIF4_ROTATION_K_64 || k == HIF4_ROTATION_K_128 || k == HIF4_ROTATION_K_256;
+        const bool valid = validK && rows > 0 && rows <= MN_SIZE / k;
+        ASCENDC_ASSERT(valid, { KERNEL_LOG(KERNEL_ERROR, "Invalid RotateQuant HiF4 tile"); });
+        const uint32_t elements = static_cast<uint32_t>(rows * k);
+        const uint32_t groups = elements / HIF4_GROUP_SIZE;
+        const uint16_t max8Loops = Gemm::CeilDiv<uint32_t>(groups, HIF4_MAX8_GROUPS_PER_LOOP);
+        const uint32_t paddedGroups = max8Loops * HIF4_MAX8_GROUPS_PER_LOOP;
+        const uint16_t max4Loops = paddedGroups / HIF4_MAX4_GROUPS_PER_LOOP;
+        const uint32_t padded = paddedGroups * HIF4_GROUP_SIZE;
+        if (elements < padded) {
+            ClearHif4Bytes(elements * sizeof(bfloat16_t), (padded - elements) * sizeof(bfloat16_t));
+        }
+        if (padded < MN_SIZE) {
+            // The four-byte scale interleave loads whole registers, including inactive groups.
+            ClearHif4Bytes(HIF4_E8, HIF4_MAX4 - HIF4_E8);
+        }
+        // TBMM and GMM select USE_API (CTRL[60] = 0) for the AIV epilogue.
+        asc_vf_call<Hif4MaxPer4>(max4Loops, Hif4Ub<float>(X_UB_OFFSET), Hif4Ub<uint16_t>(HIF4_MAX4));
+        asc_vf_call<Hif4MaxPer8>(max8Loops, Hif4Ub<uint16_t>(HIF4_MAX4), Hif4Ub<uint16_t>(HIF4_E8),
+                                 Hif4Ub<uint16_t>(HIF4_MAX8));
+        asc_vf_call<Hif4SubgroupScales>(max4Loops, Hif4Ub<uint16_t>(HIF4_MAX4), Hif4Ub<uint16_t>(HIF4_MAX8),
+                                        Hif4Ub<uint16_t>(HIF4_E8), Hif4Ub<uint32_t>(HIF4_E1P8),
+                                        Hif4Ub<uint8_t>(HIF4_E1P16), Hif4Ub<uint16_t>(HIF4_TMP));
+        // MAX4 is dead after SubgroupScales and provides vector read-ahead for unaligned scale rows.
+        const bool strided = shape_.b > 1 && rows > 1;
+        const uint32_t packedScale = strided ? HIF4_MAX4 : HIF4_SCALE;
+        asc_vf_call<PackHif4Scales>(uint16_t{1}, Hif4Ub<uint8_t>(HIF4_E8), Hif4Ub<uint8_t>(HIF4_E1P8),
+                                    Hif4Ub<uint8_t>(HIF4_E1P16), Hif4Ub<uint16_t>(packedScale));
+        const uint16_t valueLoops = Gemm::CeilDiv<uint32_t>(groups, 2);
+        asc_vf_call<PackHif4Values>(valueLoops, Hif4Ub<bfloat16_t>(X_UB_OFFSET), Hif4Ub<uint16_t>(HIF4_TMP),
+                                    Hif4Ub<int32_t>(HIF4_Y));
+        if (strided) {
+            // Fixpipe input is consumed. Reuse its UB region for MTE3's 32-byte source row pitch.
+            const uint32_t scaleRowBytes = k / HIF4_GROUP_SIZE * HIF4_SCALE_BYTES;
+            asc_vf_call<AlignHif4ScaleRows>(Hif4Ub<int8_t>(packedScale), Hif4Ub<int8_t>(X_UB_OFFSET),
+                                            static_cast<uint16_t>(rows), scaleRowBytes);
+        }
+    }
+
+    __aicore__ inline void StoreHif4Tile(uint64_t offset, int64_t rows, int64_t k)
+    {
+        const uint32_t elements = static_cast<uint32_t>(rows * k);
+        const uint32_t groups = elements / HIF4_GROUP_SIZE;
+        const bool strided = shape_.b > 1 && rows > 1;
+        const uint64_t start = offset * k;
+        auto* y = cGlobal_ + start / 2;
+        auto* scale = scaleGlobal_ + start / HIF4_GROUP_SIZE * HIF4_SCALE_BYTES;
+        if (strided) {
+            const uint32_t scaleRowBytes = k / HIF4_GROUP_SIZE * HIF4_SCALE_BYTES;
+            CopyUbToGm(y, HIF4_Y, rows, k / 2, k / 2, shape_.n / 2);
+            CopyUbToGm(scale, X_UB_OFFSET, rows, scaleRowBytes, SCALE_STORE_STRIDE,
+                       shape_.n / HIF4_GROUP_SIZE * HIF4_SCALE_BYTES);
+        } else {
+            const uint32_t yBytes = elements / 2;
+            const uint32_t scaleBytes = groups * HIF4_SCALE_BYTES;
+            CopyUbToGm(y, HIF4_Y, 1, yBytes, yBytes, yBytes);
+            CopyUbToGm(scale, HIF4_SCALE, 1, scaleBytes, scaleBytes, scaleBytes);
+        }
+    }
+
+    static __simd_vf__ inline void Hif4MaxPer4(uint16_t regLoop, __ubuf__ float* xAddr1,
+                                               __ubuf__ uint16_t* maxPer4BufAddr)
+    {
+        AscendC::Reg::RegTensor<bfloat16_t> vregIn1;
+        AscendC::Reg::RegTensor<bfloat16_t> vregIn2;
+        AscendC::Reg::RegTensor<bfloat16_t> vregIn3;
+        AscendC::Reg::RegTensor<bfloat16_t> vregIn4;
+        AscendC::Reg::RegTensor<bfloat16_t> vregMax1;
+        AscendC::Reg::RegTensor<bfloat16_t> vregMax2;
+        AscendC::Reg::RegTensor<bfloat16_t> vregOut;
+        AscendC::Reg::RegTensor<uint16_t> expMaskBF16;
+        AscendC::Reg::Duplicate(expMaskBF16, 0x7fff);
+        AscendC::Reg::MaskReg maskAll = AscendC::Reg::CreateMask<uint8_t>();
+        for (uint16_t loopIdx = 0; loopIdx < regLoop; loopIdx++) {
+            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_DINTLV_B32>(
+                reinterpret_cast<AscendC::Reg::RegTensor<float>&>(vregIn1),
+                reinterpret_cast<AscendC::Reg::RegTensor<float>&>(vregIn2), xAddr1, HIF4_PAIR_LOAD_STEP);
+            AscendC::Reg::And(reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregIn1),
+                              reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregIn1), expMaskBF16, maskAll);
+            AscendC::Reg::And(reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregIn2),
+                              reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregIn2), expMaskBF16, maskAll);
+            AscendC::Reg::LoadAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_DINTLV_B32>(
+                reinterpret_cast<AscendC::Reg::RegTensor<float>&>(vregIn3),
+                reinterpret_cast<AscendC::Reg::RegTensor<float>&>(vregIn4), xAddr1, HIF4_PAIR_LOAD_STEP);
+            AscendC::Reg::And(reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregIn3),
+                              reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregIn3), expMaskBF16, maskAll);
+            AscendC::Reg::And(reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregIn4),
+                              reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregIn4), expMaskBF16, maskAll);
+            AscendC::Reg::Max(vregMax1, vregIn1, vregIn2, maskAll);
+            AscendC::Reg::Max(vregMax2, vregIn3, vregIn4, maskAll);
+            AscendC::Reg::DeInterleave(vregMax1, vregMax2, vregMax1, vregMax2);
+            AscendC::Reg::Max(vregOut, vregMax1, vregMax2, maskAll);
+            AscendC::Reg::StoreAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
+                maxPer4BufAddr, reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregOut), HIF4_BF16_LANES,
+                maskAll);
+        }
+    }
+
+    static __simd_vf__ inline void Hif4MaxPer8(uint16_t maxPer8RegLoop, __ubuf__ uint16_t* maxPer4BufReadAddr,
+                                               __ubuf__ uint16_t* e8BufAddr, __ubuf__ uint16_t* maxPer8BufAddr)
+    {
+        AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper4;
+        AscendC::Reg::RegTensor<bfloat16_t> vreg1Maxper4;
+        AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper8;
+        AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper64;
+        AscendC::Reg::RegTensor<bfloat16_t> vreg1Maxper64;
+        AscendC::Reg::RegTensor<uint16_t> vreg0E6m2;
+        AscendC::Reg::RegTensor<uint16_t> vreg1E6m2;
+        AscendC::Reg::RegTensor<uint16_t> vregBf16E6M2ScaleBias;
+        AscendC::Reg::Duplicate(vregBf16E6M2ScaleBias, 0x3e12);
+        AscendC::Reg::UnalignRegForStore ureg1;
+        AscendC::Reg::MaskReg maskAll = AscendC::Reg::CreateMask<uint8_t>();
+        static constexpr AscendC::Reg::CastTrait castTraitE6M2 = {
+            AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::SAT, AscendC::Reg::MaskMergeMode::ZEROING,
+            AscendC::RoundMode::CAST_RINT};
+        for (uint16_t loopIdx = 0; loopIdx < maxPer8RegLoop; loopIdx++) {
+            AscendC::Reg::LoadAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_DINTLV_B16>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg0Maxper4),
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg1Maxper4), maxPer4BufReadAddr,
+                HIF4_BF16_LANES * 2);
+            AscendC::Reg::Max(vreg0Maxper8, vreg0Maxper4, vreg1Maxper4, maskAll);
+            AscendC::Reg::Interleave(vreg0Maxper4, vreg1Maxper4, vreg0Maxper4, vreg1Maxper4);
+
+            AscendC::Reg::ReduceMaxWithDataBlock<uint16_t>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg0Maxper64),
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg0Maxper4), maskAll);
+            AscendC::Reg::ReduceMaxWithDataBlock<uint16_t>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg1Maxper64),
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg1Maxper4), maskAll);
+
+            AscendC::Reg::Mul(vreg0Maxper64, vreg0Maxper64,
+                              reinterpret_cast<AscendC::Reg::RegTensor<bfloat16_t>&>(vregBf16E6M2ScaleBias), maskAll);
+            AscendC::Reg::Mul(vreg1Maxper64, vreg1Maxper64,
+                              reinterpret_cast<AscendC::Reg::RegTensor<bfloat16_t>&>(vregBf16E6M2ScaleBias), maskAll);
+
+            AscendC::Reg::Cast<Hif4MainScaleCode, bfloat16_t, castTraitE6M2>(
+                reinterpret_cast<AscendC::Reg::RegTensor<Hif4MainScaleCode>&>(vreg0E6m2), vreg0Maxper64, maskAll);
+            AscendC::Reg::Cast<Hif4MainScaleCode, bfloat16_t, castTraitE6M2>(
+                reinterpret_cast<AscendC::Reg::RegTensor<Hif4MainScaleCode>&>(vreg1E6m2), vreg1Maxper64, maskAll);
+
+            AscendC::Reg::StoreAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
+                maxPer8BufAddr, reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg0Maxper8), HIF4_BF16_LANES,
+                maskAll);
+            AscendC::Reg::StoreUnAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(e8BufAddr, vreg0E6m2,
+                                                                                              ureg1, 8);
+            AscendC::Reg::StoreUnAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(e8BufAddr, vreg1E6m2,
+                                                                                              ureg1, 8);
+        }
+        AscendC::Reg::StoreUnAlignPost(e8BufAddr, ureg1, 0);
+    }
+
+    static __simd_vf__ inline void Hif4SubgroupScales(uint16_t regLoop, __ubuf__ uint16_t* maxPer4BufRead2Addr,
+                                                      __ubuf__ uint16_t* maxPer8BufReadAddr,
+                                                      __ubuf__ uint16_t* e8BufRead1Addr, __ubuf__ uint32_t* e1p8BufAddr,
+                                                      __ubuf__ uint8_t* e1p16BufAddr, __ubuf__ uint16_t* tmpScaleAddr)
+    {
+        AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper4;
+        AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper8;
+        AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper64;
+        AscendC::Reg::RegTensor<bfloat16_t> eaReciprocal;
+        AscendC::Reg::RegTensor<bfloat16_t> vregTmpScale;
+
+        float number1 = 1.0;
+        AscendC::Reg::RegTensor<bfloat16_t> vregNum1;
+        AscendC::Reg::Duplicate(vregNum1, number1);
+        float numberhalf = 0.5;
+        AscendC::Reg::RegTensor<bfloat16_t> vregNumhalf;
+        AscendC::Reg::Duplicate(vregNumhalf, static_cast<bfloat16_t>(numberhalf));
+
+        AscendC::Reg::MaskReg vb1E8Comp;
+        AscendC::Reg::MaskReg vb1E16Comp;
+        AscendC::Reg::UnalignRegForStore ureg1;
+        static constexpr AscendC::Reg::CastTrait castTraitReciprocalCast = {
+            AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::SAT, AscendC::Reg::MaskMergeMode::ZEROING,
+            AscendC::RoundMode::CAST_RINT};
+
+        AscendC::Reg::MaskReg maskAll = AscendC::Reg::CreateMask<uint8_t>();
+        for (uint16_t loopIdx = 0; loopIdx < regLoop; loopIdx++) {
+            AscendC::Reg::LoadAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_E2B_B16>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg0Maxper64), e8BufRead1Addr,
+                HIF4_MAX4_GROUPS_PER_LOOP);
+            AscendC::Reg::LoadAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_US_B16>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg0Maxper8), maxPer8BufReadAddr, 64);
+            AscendC::Reg::LoadAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_NORM>(
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg0Maxper4), maxPer4BufRead2Addr, 128);
+
+            AscendC::Reg::ReciprocalCast<bfloat16_t, Hif4MainScaleCode, castTraitReciprocalCast>(
+                eaReciprocal, reinterpret_cast<AscendC::Reg::RegTensor<Hif4MainScaleCode>&>(vreg0Maxper64), maskAll);
+            AscendC::Reg::Mul(vreg0Maxper8, vreg0Maxper8, eaReciprocal, maskAll);
+            AscendC::Reg::CompareScalar<bfloat16_t, AscendC::CMPMODE::GE>(vb1E8Comp, vreg0Maxper8, 4, maskAll);
+            AscendC::Reg::Select(vreg0Maxper8, vregNumhalf, vregNum1, vb1E8Comp);
+            AscendC::Reg::Mul(vreg0Maxper4, vreg0Maxper4, eaReciprocal, maskAll);
+            AscendC::Reg::Mul(vreg0Maxper4, vreg0Maxper4, vreg0Maxper8, maskAll);
+            AscendC::Reg::CompareScalar<bfloat16_t, AscendC::CMPMODE::GE>(vb1E16Comp, vreg0Maxper4, 2, maskAll);
+            AscendC::Reg::Select(vreg0Maxper4, vregNumhalf, vregNum1, vb1E16Comp);
+            AscendC::Reg::Mul(vreg0Maxper4, vreg0Maxper4, vreg0Maxper8, maskAll);
+            AscendC::Reg::Mul(vregTmpScale, vreg0Maxper4, eaReciprocal, maskAll);
+
+            AscendC::Reg::StoreAlign<uint16_t, AscendC::Reg::StoreDist::DIST_INTLV_B16>(
+                tmpScaleAddr + loopIdx * HIF4_VECTOR_BYTES,
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregTmpScale),
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregTmpScale), maskAll);
+
+            AscendC::Reg::StoreUnAlign<uint32_t>(e1p8BufAddr, vb1E8Comp, ureg1);
+            AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                     AscendC::Reg::MaskDist::DIST_PACK>(e1p16BufAddr, vb1E16Comp,
+                                                                        HIF4_EC_BYTES_PER_LOOP);
+        }
+        AscendC::Reg::StoreUnAlignPost<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(e1p8BufAddr, ureg1, 0);
+    }
+
+    static __simd_vf__ inline void PackHif4Scales(uint16_t scaleRegLoop, __ubuf__ uint8_t* e8BufRead2Addr,
+                                                  __ubuf__ uint8_t* e1p8BufReadAddr, __ubuf__ uint8_t* e1p16BufReadAddr,
+                                                  __ubuf__ uint16_t* scaleAddr)
+    {
+        AscendC::Reg::RegTensor<uint8_t> vregE8;
+        AscendC::Reg::RegTensor<uint8_t> vreg1E8;
+        AscendC::Reg::RegTensor<uint8_t> vreg1E16First;
+        AscendC::Reg::RegTensor<uint8_t> vreg1E16Second;
+
+        AscendC::Reg::MaskReg maskAll = AscendC::Reg::CreateMask<uint8_t>();
+        for (uint16_t loopIdx = 0; loopIdx < scaleRegLoop; loopIdx++) {
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_DS_B8>(vregE8, e8BufRead2Addr, HIF4_E8_STEP);
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg1E8, e1p8BufReadAddr, HIF4_VECTOR_BYTES);
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg1E16First, e1p16BufReadAddr,
+                                                                       HIF4_VECTOR_BYTES);
+            AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_NORM>(vreg1E16Second, e1p16BufReadAddr,
+                                                                       HIF4_VECTOR_BYTES);
+
+            AscendC::Reg::Interleave<uint8_t>(vregE8, vreg1E8, vregE8, vreg1E8);
+            AscendC::Reg::StoreAlign<uint16_t, AscendC::Reg::StoreDist::DIST_INTLV_B16>(
+                scaleAddr + loopIdx * HIF4_E8_STEP, reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vregE8),
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg1E16First), maskAll);
+            AscendC::Reg::StoreAlign<uint16_t, AscendC::Reg::StoreDist::DIST_INTLV_B16>(
+                scaleAddr + loopIdx * HIF4_E8_STEP + HIF4_VECTOR_BYTES,
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg1E8),
+                reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(vreg1E16Second), maskAll);
+        }
+    }
+
+    static __simd_vf__ inline void PackHif4Values(uint16_t outRegLoop, __ubuf__ bfloat16_t* xAddr2,
+                                                  __ubuf__ uint16_t* tmpScaleReadAddr, __ubuf__ int32_t* yAddr)
+    {
+        AscendC::Reg::RegTensor<uint16_t> vregScaleTmp;
+        static constexpr AscendC::Reg::CastTrait castTrait = {
+            AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
+            AscendC::RoundMode::CAST_RINT};
+        AscendC::Reg::RegTensor<fp4x2_e1m2_t> vbOut;
+        AscendC::Reg::RegTensor<bfloat16_t> vregOutbf16;
+        AscendC::Reg::MaskReg maskAll = AscendC::Reg::CreateMask<uint8_t>();
+        for (uint16_t loopIdx = 0; loopIdx < outRegLoop; loopIdx++) {
+            AscendC::Reg::LoadAlign<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_NORM>(vregOutbf16, xAddr2, HIF4_BF16_LANES);
+            AscendC::Reg::LoadAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                    AscendC::Reg::LoadDist::DIST_US_B16>(vregScaleTmp, tmpScaleReadAddr,
+                                                                         HIF4_SCALE_LOAD_STEP);
+            AscendC::Reg::Mul(vregOutbf16, vregOutbf16,
+                              reinterpret_cast<AscendC::Reg::RegTensor<bfloat16_t>&>(vregScaleTmp), maskAll);
+            AscendC::Reg::Cast<fp4x2_e1m2_t, bfloat16_t, castTrait>(vbOut, vregOutbf16, maskAll);
+            AscendC::Reg::StoreAlign<int32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                     AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+                yAddr, reinterpret_cast<AscendC::Reg::RegTensor<int32_t>&>(vbOut), HIF4_PACKED_STORE_STEP, maskAll);
+        }
+    }
+#endif // ASC_DEVKIT_VERSION_NUM
 
     static constexpr AscendC::Reg::DivSpecificMode DUAL_LEVEL_DIV_MODE = {AscendC::Reg::MaskMergeMode::ZEROING, false,
                                                                           AscendC::DivAlgo::PRECISION_0ULP_FTZ_FALSE};
@@ -413,68 +766,68 @@ private:
                                                            __ubuf__ uint16_t* reciprocals, uint32_t totalScale,
                                                            float dstTypeMax)
     {
-        namespace Reg = AscendC::Reg;
         constexpr uint32_t LANES = asc_get_vf_len() / sizeof(float);
-        Reg::RegTensor<float> maximum;
-        Reg::RegTensor<float> divisor;
-        Reg::RegTensor<uint16_t> unpacked;
-        Reg::RegTensor<uint16_t> packed;
-        Reg::RegTensor<uint32_t> exponent;
-        Reg::RegTensor<uint32_t> fraction;
-        Reg::RegTensor<uint32_t> nextExponent;
-        Reg::RegTensor<uint32_t> code;
-        Reg::RegTensor<uint32_t> inverse;
-        Reg::RegTensor<uint32_t> fractionMask;
-        Reg::RegTensor<uint32_t> zero;
-        Reg::RegTensor<uint32_t> nanCode;
-        Reg::RegTensor<uint32_t> nanInverse;
-        Reg::RegTensor<uint32_t> inverseBias;
-        Reg::MaskReg finite;
-        Reg::MaskReg nonzero;
-        Reg::MaskReg roundUp;
-        Reg::MaskReg predicate;
-        Reg::Duplicate(divisor, dstTypeMax);
-        Reg::Duplicate(fractionMask, FP32_FRACTION_MASK);
-        Reg::Duplicate(zero, 0U);
-        Reg::Duplicate(nanCode, E8M0_NAN_CODE);
-        Reg::Duplicate(nanInverse, BF16_NAN_INVERSE_BITS);
-        Reg::Duplicate(inverseBias, BF16_INVERSE_BIAS_BITS);
+        AscendC::Reg::RegTensor<float> maximum;
+        AscendC::Reg::RegTensor<float> divisor;
+        AscendC::Reg::RegTensor<uint16_t> unpacked;
+        AscendC::Reg::RegTensor<uint16_t> packed;
+        AscendC::Reg::RegTensor<uint32_t> exponent;
+        AscendC::Reg::RegTensor<uint32_t> fraction;
+        AscendC::Reg::RegTensor<uint32_t> nextExponent;
+        AscendC::Reg::RegTensor<uint32_t> code;
+        AscendC::Reg::RegTensor<uint32_t> inverse;
+        AscendC::Reg::RegTensor<uint32_t> fractionMask;
+        AscendC::Reg::RegTensor<uint32_t> zero;
+        AscendC::Reg::RegTensor<uint32_t> nanCode;
+        AscendC::Reg::RegTensor<uint32_t> nanInverse;
+        AscendC::Reg::RegTensor<uint32_t> inverseBias;
+        AscendC::Reg::MaskReg finite;
+        AscendC::Reg::MaskReg nonzero;
+        AscendC::Reg::MaskReg roundUp;
+        AscendC::Reg::MaskReg predicate;
+        AscendC::Reg::Duplicate(divisor, dstTypeMax);
+        AscendC::Reg::Duplicate(fractionMask, FP32_FRACTION_MASK);
+        AscendC::Reg::Duplicate(zero, 0U);
+        AscendC::Reg::Duplicate(nanCode, E8M0_NAN_CODE);
+        AscendC::Reg::Duplicate(nanInverse, BF16_NAN_INVERSE_BITS);
+        AscendC::Reg::Duplicate(inverseBias, BF16_INVERSE_BIAS_BITS);
 
         for (uint32_t offset = 0; offset < totalScale; offset += LANES) {
             uint32_t remaining = totalScale - offset;
             uint32_t storeCount = remaining < LANES ? remaining : LANES;
-            auto storeMask = Reg::UpdateMask<uint16_t>(storeCount);
-            auto mask = Reg::UpdateMask<uint32_t>(remaining);
-            Reg::LoadAlign<uint16_t, Reg::LoadDist::DIST_UNPACK_B16>(unpacked, maxima + offset);
-            Reg::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
-                maximum, reinterpret_cast<Reg::RegTensor<bfloat16_t>&>(unpacked), mask);
-            auto& bits = reinterpret_cast<Reg::RegTensor<uint32_t>&>(maximum);
-            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(finite, bits, FP32_INF_BITS, mask);
-            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(nonzero, bits, 0U, mask);
-            Reg::Div<float, &DUAL_LEVEL_DIV_MODE>(maximum, maximum, divisor, mask);
+            auto storeMask = AscendC::Reg::UpdateMask<uint16_t>(storeCount);
+            auto mask = AscendC::Reg::UpdateMask<uint32_t>(remaining);
+            AscendC::Reg::LoadAlign<uint16_t, AscendC::Reg::LoadDist::DIST_UNPACK_B16>(unpacked, maxima + offset);
+            AscendC::Reg::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
+                maximum, reinterpret_cast<AscendC::Reg::RegTensor<bfloat16_t>&>(unpacked), mask);
+            auto& bits = reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(maximum);
+            AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(finite, bits, FP32_INF_BITS, mask);
+            AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(nonzero, bits, 0U, mask);
+            AscendC::Reg::Div<float, &DUAL_LEVEL_DIV_MODE>(maximum, maximum, divisor, mask);
 
-            Reg::ShiftRights(exponent, bits, FP32_MANTISSA_BITS, mask);
-            Reg::And(fraction, bits, fractionMask, mask);
+            AscendC::Reg::ShiftRights(exponent, bits, FP32_MANTISSA_BITS, mask);
+            AscendC::Reg::And(fraction, bits, fractionMask, mask);
             // FP4 rounds up only normalized, in-range quotients with a nonzero fraction.
-            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::GT>(roundUp, exponent, 0U, mask);
-            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(predicate, exponent, E8M0_MAX_FINITE_CODE, mask);
-            Reg::MaskAnd(roundUp, roundUp, predicate, mask);
-            Reg::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(predicate, fraction, 0U, mask);
-            Reg::MaskAnd(roundUp, roundUp, predicate, mask);
-            Reg::Adds(nextExponent, exponent, 1U, mask);
-            Reg::Select(code, nextExponent, exponent, roundUp);
-            Reg::Select(code, code, nanCode, finite);
-            Reg::Select(code, code, zero, nonzero);
-            Reg::Pack<uint16_t, uint32_t, Reg::HighLowPart::LOWEST>(packed, code);
-            Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_PACK_B16>(
+            AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::GT>(roundUp, exponent, 0U, mask);
+            AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(predicate, exponent, E8M0_MAX_FINITE_CODE,
+                                                                        mask);
+            AscendC::Reg::MaskAnd(roundUp, roundUp, predicate, mask);
+            AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(predicate, fraction, 0U, mask);
+            AscendC::Reg::MaskAnd(roundUp, roundUp, predicate, mask);
+            AscendC::Reg::Adds(nextExponent, exponent, 1U, mask);
+            AscendC::Reg::Select(code, nextExponent, exponent, roundUp);
+            AscendC::Reg::Select(code, code, nanCode, finite);
+            AscendC::Reg::Select(code, code, zero, nonzero);
+            AscendC::Reg::Pack<uint16_t, uint32_t, AscendC::Reg::HighLowPart::LOWEST>(packed, code);
+            AscendC::Reg::StoreAlign<uint16_t, AscendC::Reg::StoreDist::DIST_PACK_B16>(
                 reinterpret_cast<__ubuf__ uint16_t*>(scales + offset), packed, storeMask);
 
-            Reg::ShiftLefts(inverse, code, BF16_MANTISSA_BITS, mask);
-            Reg::Sub(inverse, inverseBias, inverse, mask);
-            Reg::Select(inverse, inverse, nanInverse, finite);
-            Reg::Select(inverse, inverse, zero, nonzero);
-            Reg::Pack<uint16_t, uint32_t, Reg::HighLowPart::LOWEST>(packed, inverse);
-            Reg::StoreAlign<uint16_t>(reciprocals + offset, packed, storeMask);
+            AscendC::Reg::ShiftLefts(inverse, code, BF16_MANTISSA_BITS, mask);
+            AscendC::Reg::Sub(inverse, inverseBias, inverse, mask);
+            AscendC::Reg::Select(inverse, inverse, nanInverse, finite);
+            AscendC::Reg::Select(inverse, inverse, zero, nonzero);
+            AscendC::Reg::Pack<uint16_t, uint32_t, AscendC::Reg::HighLowPart::LOWEST>(packed, inverse);
+            AscendC::Reg::StoreAlign<uint16_t>(reciprocals + offset, packed, storeMask);
         }
     }
 
@@ -562,96 +915,98 @@ private:
     // Keep the real maximum for those rows: the exact path also needs the same scale.
     static __simd_vf__ inline void MaximaVf(__ubuf__ bfloat16_t* input, __ubuf__ float* scratch, uint32_t rows)
     {
-        namespace R = AscendC::Reg;
-        auto mask = R::CreateMask<uint16_t, R::MaskPattern::ALL>();
-        R::RegTensor<uint16_t> magnitude;
-        R::RegTensor<uint16_t> maximum;
-        R::RegTensor<uint16_t> hazard;
-        R::RegTensor<uint16_t> zero;
-        R::RegTensor<uint16_t> one;
-        R::RegTensor<uint16_t> absMask;
-        R::RegTensor<float> result;
-        R::Duplicate(absMask, ABS_MASK);
-        R::Duplicate(zero, static_cast<uint16_t>(0));
-        R::Duplicate(one, BF16_ONE_BITS);
-        R::UnalignRegForStore maxStream;
-        R::UnalignRegForStore flagStream;
+        auto mask = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::RegTensor<uint16_t> magnitude;
+        AscendC::Reg::RegTensor<uint16_t> maximum;
+        AscendC::Reg::RegTensor<uint16_t> hazard;
+        AscendC::Reg::RegTensor<uint16_t> zero;
+        AscendC::Reg::RegTensor<uint16_t> one;
+        AscendC::Reg::RegTensor<uint16_t> absMask;
+        AscendC::Reg::RegTensor<float> result;
+        AscendC::Reg::Duplicate(absMask, ABS_MASK);
+        AscendC::Reg::Duplicate(zero, static_cast<uint16_t>(0));
+        AscendC::Reg::Duplicate(one, BF16_ONE_BITS);
+        AscendC::Reg::UnalignRegForStore maxStream;
+        AscendC::Reg::UnalignRegForStore flagStream;
         auto maxima = scratch;
         auto flags = scratch + FLAGS_SCRATCH_OFFSET;
         for (uint16_t row = 0; row < rows; ++row) {
-            R::Duplicate(maximum, static_cast<uint16_t>(0));
-            R::Duplicate(hazard, static_cast<uint16_t>(0));
+            AscendC::Reg::Duplicate(maximum, static_cast<uint16_t>(0));
+            AscendC::Reg::Duplicate(hazard, static_cast<uint16_t>(0));
             for (uint16_t col = 0; col < NORMALIZED_COLS; col += VECTOR_ELEMENTS) {
-                R::LoadAlign(magnitude, reinterpret_cast<__ubuf__ uint16_t*>(input) + row * NORMALIZED_COLS + col);
-                R::And(magnitude, magnitude, absMask, mask);
-                R::MaskReg small;
-                R::MaskReg nonzero;
-                R::MaskReg nonfinite;
-                R::CompareScalar<uint16_t, AscendC::CMPMODE::LT>(small, magnitude, BF16_MIN_REGULAR_INPUT_BITS, mask);
-                R::CompareScalar<uint16_t, AscendC::CMPMODE::NE>(nonzero, magnitude, 0, mask);
-                R::MaskAnd(small, small, nonzero, mask);
-                R::CompareScalar<uint16_t, AscendC::CMPMODE::GE>(nonfinite, magnitude, BF16_INF, mask);
-                R::Select(magnitude, zero, magnitude, nonfinite);
-                R::MaskOr(small, small, nonfinite, mask);
-                R::Select(hazard, one, hazard, small);
-                R::Max(maximum, maximum, magnitude, mask);
+                AscendC::Reg::LoadAlign(magnitude,
+                                        reinterpret_cast<__ubuf__ uint16_t*>(input) + row * NORMALIZED_COLS + col);
+                AscendC::Reg::And(magnitude, magnitude, absMask, mask);
+                AscendC::Reg::MaskReg small;
+                AscendC::Reg::MaskReg nonzero;
+                AscendC::Reg::MaskReg nonfinite;
+                AscendC::Reg::CompareScalar<uint16_t, AscendC::CMPMODE::LT>(small, magnitude,
+                                                                            BF16_MIN_REGULAR_INPUT_BITS, mask);
+                AscendC::Reg::CompareScalar<uint16_t, AscendC::CMPMODE::NE>(nonzero, magnitude, 0, mask);
+                AscendC::Reg::MaskAnd(small, small, nonzero, mask);
+                AscendC::Reg::CompareScalar<uint16_t, AscendC::CMPMODE::GE>(nonfinite, magnitude, BF16_INF, mask);
+                AscendC::Reg::Select(magnitude, zero, magnitude, nonfinite);
+                AscendC::Reg::MaskOr(small, small, nonfinite, mask);
+                AscendC::Reg::Select(hazard, one, hazard, small);
+                AscendC::Reg::Max(maximum, maximum, magnitude, mask);
             }
-            R::Reduce<R::ReduceType::MAX>(maximum, maximum, mask);
-            R::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
-                result, reinterpret_cast<R::RegTensor<bfloat16_t>&>(maximum), mask);
-            R::StoreUnAlign<float, R::PostLiteral::POST_MODE_UPDATE>(maxima, result, maxStream, 1);
-            R::Reduce<R::ReduceType::MAX>(hazard, hazard, mask);
-            R::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
-                result, reinterpret_cast<R::RegTensor<bfloat16_t>&>(hazard), mask);
-            R::StoreUnAlign<float, R::PostLiteral::POST_MODE_UPDATE>(flags, result, flagStream, 1);
+            AscendC::Reg::Reduce<AscendC::Reg::ReduceType::MAX>(maximum, maximum, mask);
+            AscendC::Reg::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
+                result, reinterpret_cast<AscendC::Reg::RegTensor<bfloat16_t>&>(maximum), mask);
+            AscendC::Reg::StoreUnAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(maxima, result, maxStream,
+                                                                                           1);
+            AscendC::Reg::Reduce<AscendC::Reg::ReduceType::MAX>(hazard, hazard, mask);
+            AscendC::Reg::Cast<float, bfloat16_t, CAST_BF16_TO_FP32_ZERO>(
+                result, reinterpret_cast<AscendC::Reg::RegTensor<bfloat16_t>&>(hazard), mask);
+            AscendC::Reg::StoreUnAlign<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(flags, result, flagStream,
+                                                                                           1);
         }
-        R::StoreUnAlignPost<float, R::PostLiteral::POST_MODE_UPDATE>(maxima, maxStream, 0);
-        R::StoreUnAlignPost<float, R::PostLiteral::POST_MODE_UPDATE>(flags, flagStream, 0);
+        AscendC::Reg::StoreUnAlignPost<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(maxima, maxStream, 0);
+        AscendC::Reg::StoreUnAlignPost<float, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(flags, flagStream, 0);
     }
 
     static __simd_vf__ inline void ScalesVf(__ubuf__ float* scratch, uint32_t rows)
     {
-        namespace R = AscendC::Reg;
-        auto mask = R::UpdateMask<float>(rows);
-        R::RegTensor<float> maxima;
-        R::RegTensor<float> one;
-        R::RegTensor<float> divisor;
-        R::RegTensor<float> scale;
-        R::RegTensor<float> inverse;
-        R::RegTensor<float> safeScale;
-        R::RegTensor<uint32_t> zeroBits;
-        R::RegTensor<uint32_t> oneBits;
-        R::RegTensor<uint32_t> flags;
-        R::MaskReg large;
-        R::MaskReg exact;
-        R::MaskReg test;
-        R::LoadAlign(maxima, scratch);
+        auto mask = AscendC::Reg::UpdateMask<float>(rows);
+        AscendC::Reg::RegTensor<float> maxima;
+        AscendC::Reg::RegTensor<float> one;
+        AscendC::Reg::RegTensor<float> divisor;
+        AscendC::Reg::RegTensor<float> scale;
+        AscendC::Reg::RegTensor<float> inverse;
+        AscendC::Reg::RegTensor<float> safeScale;
+        AscendC::Reg::RegTensor<uint32_t> zeroBits;
+        AscendC::Reg::RegTensor<uint32_t> oneBits;
+        AscendC::Reg::RegTensor<uint32_t> flags;
+        AscendC::Reg::MaskReg large;
+        AscendC::Reg::MaskReg exact;
+        AscendC::Reg::MaskReg test;
+        AscendC::Reg::LoadAlign(maxima, scratch);
         auto flagAddr = reinterpret_cast<__ubuf__ uint32_t*>(scratch + FLAGS_SCRATCH_OFFSET);
-        R::LoadAlign(flags, flagAddr);
-        R::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(exact, flags, 0, mask);
-        auto& bits = reinterpret_cast<R::RegTensor<uint32_t>&>(maxima);
-        R::CompareScalar<uint32_t, AscendC::CMPMODE::GE>(large, bits, FP32_MIN_EXACT_AMAX_BITS, mask);
-        R::MaskOr(exact, exact, large, mask);
-        R::CompareScalar<uint32_t, AscendC::CMPMODE::EQ>(test, bits, 0, mask);
-        R::MaskOr(exact, exact, test, mask);
-        R::Duplicate(zeroBits, 0U);
-        R::Duplicate(oneBits, 1U);
-        R::Select(flags, oneBits, zeroBits, exact);
-        R::StoreAlign(flagAddr, flags, mask);
-        R::Reduce<R::ReduceType::MAX>(flags, flags, mask);
-        R::StoreAlign<uint32_t, R::StoreDist::DIST_FIRST_ELEMENT_B32>(reinterpret_cast<__ubuf__ uint32_t*>(scratch),
-                                                                      flags, mask);
+        AscendC::Reg::LoadAlign(flags, flagAddr);
+        AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::NE>(exact, flags, 0, mask);
+        auto& bits = reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(maxima);
+        AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::GE>(large, bits, FP32_MIN_EXACT_AMAX_BITS, mask);
+        AscendC::Reg::MaskOr(exact, exact, large, mask);
+        AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::EQ>(test, bits, 0, mask);
+        AscendC::Reg::MaskOr(exact, exact, test, mask);
+        AscendC::Reg::Duplicate(zeroBits, 0U);
+        AscendC::Reg::Duplicate(oneBits, 1U);
+        AscendC::Reg::Select(flags, oneBits, zeroBits, exact);
+        AscendC::Reg::StoreAlign(flagAddr, flags, mask);
+        AscendC::Reg::Reduce<AscendC::Reg::ReduceType::MAX>(flags, flags, mask);
+        AscendC::Reg::StoreAlign<uint32_t, AscendC::Reg::StoreDist::DIST_FIRST_ELEMENT_B32>(
+            reinterpret_cast<__ubuf__ uint32_t*>(scratch), flags, mask);
 
-        R::Duplicate(one, 1.0f);
-        R::Duplicate(divisor, MAX_VALUE);
-        R::Div<float, &DUAL_LEVEL_DIV_MODE>(scale, maxima, divisor, mask);
-        R::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(test, reinterpret_cast<R::RegTensor<uint32_t>&>(scale),
-                                                         FP32_MIN_NORMAL, mask);
-        R::Select<float>(scale, reinterpret_cast<R::RegTensor<float>&>(zeroBits), scale, test);
-        R::Select(safeScale, one, scale, exact);
-        R::Div<float, &DUAL_LEVEL_DIV_MODE>(inverse, one, safeScale, mask);
-        R::StoreAlign(scratch + SCALE_SCRATCH_OFFSET, scale, mask);
-        R::StoreAlign(scratch + INVERSE_SCRATCH_OFFSET, inverse, mask);
+        AscendC::Reg::Duplicate(one, 1.0f);
+        AscendC::Reg::Duplicate(divisor, MAX_VALUE);
+        AscendC::Reg::Div<float, &DUAL_LEVEL_DIV_MODE>(scale, maxima, divisor, mask);
+        AscendC::Reg::CompareScalar<uint32_t, AscendC::CMPMODE::LT>(
+            test, reinterpret_cast<AscendC::Reg::RegTensor<uint32_t>&>(scale), FP32_MIN_NORMAL, mask);
+        AscendC::Reg::Select<float>(scale, reinterpret_cast<AscendC::Reg::RegTensor<float>&>(zeroBits), scale, test);
+        AscendC::Reg::Select(safeScale, one, scale, exact);
+        AscendC::Reg::Div<float, &DUAL_LEVEL_DIV_MODE>(inverse, one, safeScale, mask);
+        AscendC::Reg::StoreAlign(scratch + SCALE_SCRATCH_OFFSET, scale, mask);
+        AscendC::Reg::StoreAlign(scratch + INVERSE_SCRATCH_OFFSET, inverse, mask);
     }
 
     static __simd_callee__ inline void CorrectQuotient(AscendC::Reg::RegTensor<float>& x,
@@ -716,17 +1071,17 @@ private:
     static __simd_vf__ inline void NormalizeExactVf(__ubuf__ bfloat16_t* input, __ubuf__ float* scales,
                                                     __ubuf__ float* scratch, uint16_t rows)
     {
-        namespace R = AscendC::Reg;
-        R::RegTensor<float> scale;
-        R::RegTensor<bfloat16_t> value;
-        auto mask = R::CreateMask<float, R::MaskPattern::ALL>();
+        AscendC::Reg::RegTensor<float> scale;
+        AscendC::Reg::RegTensor<bfloat16_t> value;
+        auto mask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
         for (uint16_t row = 0; row < rows; ++row) {
-            R::LoadAlign<float, R::LoadDist::DIST_BRC_B32>(scale, scratch + SCALE_SCRATCH_OFFSET + row);
-            R::StoreAlign<float, R::StoreDist::DIST_FIRST_ELEMENT_B32>(scales + row * (SCALE_ROW_BYTES / sizeof(float)),
-                                                                       scale, mask);
+            AscendC::Reg::LoadAlign<float, AscendC::Reg::LoadDist::DIST_BRC_B32>(scale,
+                                                                                 scratch + SCALE_SCRATCH_OFFSET + row);
+            AscendC::Reg::StoreAlign<float, AscendC::Reg::StoreDist::DIST_FIRST_ELEMENT_B32>(
+                scales + row * (SCALE_ROW_BYTES / sizeof(float)), scale, mask);
             for (uint16_t col = 0; col < NORMALIZED_COLS; col += VECTOR_ELEMENTS) {
                 auto addr = input + row * NORMALIZED_COLS + col;
-                R::LoadAlign(value, addr);
+                AscendC::Reg::LoadAlign(value, addr);
                 NormalizeVector(addr, value, scale);
             }
         }
@@ -806,7 +1161,6 @@ private:
     uint64_t inputSequence_{0};
 };
 
-#ifdef __NPU_ARCH__
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void
 BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_, EnableLevel0_>::ComputeNormalizedTile(
@@ -871,7 +1225,6 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     CopyScaleFromUbToGm(scaleOffset, SCALE_BLOCK_UB_OFFSET, static_cast<uint16_t>(tile.rows),
                         validScales + static_cast<uint32_t>(padLastScale), storedScalesPerRow, SCALE_STORE_STRIDE);
 }
-#endif
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
@@ -926,17 +1279,13 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     } else {
         const uint32_t slotBytes = params.ubDB == DOUBLE_BUFFER_SLOTS ? AscendC::TOTAL_UB_SIZE / DOUBLE_BUFFER_SLOTS :
                                                                         AscendC::TOTAL_UB_SIZE;
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
-        const bool validInput = (params.ubDB == 1 || params.ubDB == DOUBLE_BUFFER_SLOTS) && !params.splitM;
-#else
-        const bool validInput = params.ubDB == 1 || params.ubDB == DOUBLE_BUFFER_SLOTS;
-#endif
-        const bool validWorkspace = validInput && WorkspaceBytes(0) <= slotBytes;
-        ASCENDC_ASSERT(validWorkspace, {
+        const bool validSlots = params.ubDB == 1 || params.ubDB == DOUBLE_BUFFER_SLOTS;
+        const bool validWorkspace = validSlots && WorkspaceBytes(0) <= slotBytes;
+        ASCENDC_ASSERT(validWorkspace && (!params.splitM || AscendC::GetTaskRation() == AIVS_PER_SPLIT_M_TILE), {
             KERNEL_LOG(
                 KERNEL_ERROR,
-                "Invalid RotateQuant epilogue workspace: ubDB %u, splitM %d, workspace bytes %lu, slot bytes %lu, "
-                "ubDB must be 1 or 2 and workspace bytes must not exceed slot bytes",
+                "Invalid RotateQuant epilogue configuration: ubDB %u, splitM %d, workspace bytes %lu, slot bytes %lu, "
+                "ubDB must be 1 or 2, splitM requires two AIVs, and workspace bytes must not exceed slot bytes",
                 params.ubDB, params.splitM ? 1 : 0, static_cast<uint64_t>(WorkspaceBytes(0)),
                 static_cast<uint64_t>(slotBytes));
         });
@@ -958,7 +1307,6 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
                     params.dstTypeMax, params.invDstTypeMax);
 }
 
-#ifdef __NPU_ARCH__
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline Gemm::BufferSlot
 BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_, EnableLevel0_>::WaitForFixpipe() const
@@ -1051,6 +1399,8 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
                                                 EnableLevel0_>::operator()(const BlockShape& blockShape,
                                                                            const BlockCoord& blockCoord)
 {
+    // The host pass only needs the callback signature.
+#ifdef __NPU_ARCH__
     const int64_t fullM = asc::te::get<Gemm::MNK_M>(blockShape);
     const int64_t rowsPerAiv = splitM_ ? Gemm::CeilDiv(fullM, AIVS_PER_SPLIT_M_TILE) : fullM;
     const int64_t rowStart = static_cast<int64_t>(AscendC::GetSubBlockIdx()) * rowsPerAiv;
@@ -1081,25 +1431,27 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
         {
             auto lock = input.LockV();
             if (localRows > 0) {
-                QuantizeRqTile(offset, localRows, k);
+                if constexpr (IS_HIF4) {
+                    this->QuantizeHif4Tile(localRows, k);
+                } else {
+                    QuantizeRqTile(offset, localRows, k);
+                }
             }
         }
         {
             auto lock = input.LockMte3();
             if (localRows > 0) {
-                StoreRqTile(offset, localRows, k);
+                if constexpr (IS_HIF4) {
+                    this->StoreHif4Tile(offset, localRows, k);
+                } else {
+                    StoreRqTile(offset, localRows, k);
+                }
             }
             AcknowledgeFixpipe(input);
         }
     }
+#endif // __NPU_ARCH__
 }
-#else
-// The host pass only needs the callback signature.
-template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
-__aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
-                                                EnableLevel0_>::operator()(const BlockShape&, const BlockCoord&)
-{}
-#endif
 
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
@@ -1148,7 +1500,6 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
     }
 }
 
-#ifdef __NPU_ARCH__
 template <typename DataTypeIn_, typename DataTypeOut_, typename DataTypeScale_, typename FusionOp_, bool EnableLevel0_>
 __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataTypeScale_, FusionOp_,
                                                 EnableLevel0_>::CopyUbToGm(__gm__ int8_t* dst, uint32_t srcUbOffset,
@@ -1630,7 +1981,6 @@ __aicore__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, DataT
         gmLayout);
     asc::te::copy(asc::te::make_copy(asc::te::copy_ub_to_gm{}), dst, src);
 }
-#endif // __NPU_ARCH__
 
 } // namespace Block
 } // namespace Epilogue

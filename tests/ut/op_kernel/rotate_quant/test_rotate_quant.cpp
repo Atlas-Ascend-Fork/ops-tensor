@@ -127,8 +127,9 @@ void CheckPublicAssembly()
     static_assert(std::is_same_v<typename SmokeTypes::BlockEpilogue::Params, typename BlockEpilogue::Params>);
 
     typename Kernel::Params params{};
-    constexpr float dstTypeMax = 6.0f;
-    constexpr int64_t rotationSize = 32;
+    constexpr bool isHif4 = Blaze::Gemm::IsHif4<YType_>();
+    constexpr float dstTypeMax = isHif4 ? 0.0f : 6.0f;
+    constexpr int64_t rotationSize = isHif4 ? 64 : 32;
     constexpr int64_t originalN = 3 * rotationSize;
     params.epilogueParams = {nullptr,
                              nullptr,
@@ -137,9 +138,9 @@ void CheckPublicAssembly()
                              false,
                              -1,
                              RotateQuantUT::ROUND_MODE_RINT,
-                             2,
+                             isHif4 ? 0 : 2,
                              dstTypeMax,
-                             1.0f / 6.0f,
+                             isHif4 ? 0.0f : 1.0f / 6.0f,
                              PipelineStages_,
                              SplitM_};
     if constexpr (EnableGrouped_) {
@@ -527,6 +528,112 @@ void CheckMxFp4Output()
         EXPECT_EQ(scaleValues[scaleBytes + i], SENTINEL_BYTE);
     }
 }
+
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+constexpr size_t HIF4_VALUES_PER_BLOCK = 64;
+constexpr size_t HIF4_PACKED_BYTES = HIF4_VALUES_PER_BLOCK / 2;
+constexpr size_t HIF4_SCALE_BYTES = 4;
+constexpr int64_t HIF4_FIRST_GROUP_ROWS = 3;
+constexpr int64_t HIF4_COVERED_ROWS = 21;
+
+size_t Hif4Subgroup(size_t block, size_t column)
+{
+    const size_t subgroup = column / 4;
+    return block % 2 == 0 ? subgroup : 15 - subgroup;
+}
+
+template <typename XType_, bool Grouped_, uint32_t Slots_ = 1>
+void CheckHif4Output(TilingData tiling)
+{
+    ASSERT_EQ(tiling.hasAlpha, 0);
+    constexpr size_t guardBytes = RotateQuantUT::CAPTURE_GUARD_BYTES;
+    constexpr std::array<int64_t, 3> counts{HIF4_FIRST_GROUP_ROWS, 0, HIF4_COVERED_ROWS - HIF4_FIRST_GROUP_ROWS};
+    constexpr std::array<int64_t, 3> ends{HIF4_FIRST_GROUP_ROWS, HIF4_FIRST_GROUP_ROWS, HIF4_COVERED_ROWS};
+    const size_t elements = static_cast<size_t>(tiling.m) * tiling.n;
+    const size_t blocksPerRow = tiling.n / HIF4_VALUES_PER_BLOCK;
+    const size_t blocks = elements / HIF4_VALUES_PER_BLOCK;
+    const size_t rotationCount = (Grouped_ ? counts.size() : 1) * tiling.b;
+    const size_t rotationSize = tiling.k * tiling.k;
+    const size_t yBytes = blocks * HIF4_PACKED_BYTES;
+    const size_t scaleBytes = blocks * HIF4_SCALE_BYTES;
+    GmBuffer x(elements * sizeof(XType_));
+    GmBuffer rotation(rotationCount * rotationSize * sizeof(XType_));
+    GmBuffer groupList(sizeof(counts));
+    GmBuffer y(yBytes + guardBytes);
+    GmBuffer scale(scaleBytes + guardBytes);
+    GmBuffer tilingGm(sizeof(tiling));
+    ASSERT_NE(x.Get(), nullptr);
+    ASSERT_NE(rotation.Get(), nullptr);
+    ASSERT_NE(groupList.Get(), nullptr);
+    ASSERT_NE(y.Get(), nullptr);
+    ASSERT_NE(scale.Get(), nullptr);
+    ASSERT_NE(tilingGm.Get(), nullptr);
+
+    auto* xValues = reinterpret_cast<XType_*>(x.Get());
+    for (size_t block = 0; block < blocks; ++block) {
+        for (size_t column = 0; column < HIF4_VALUES_PER_BLOCK; ++column) {
+            const size_t subgroup = Hif4Subgroup(block, column);
+            const float magnitude = subgroup == 0 ? 7.0f : (subgroup < 3 ? 2.0f : 1.0f);
+            const float blockFactor = block % 2 == 0 ? 1.0f : 2.0f;
+            const float sign = column % 2 == 0 ? 1.0f : -1.0f;
+            xValues[block * HIF4_VALUES_PER_BLOCK + column] = XType_(sign * magnitude * blockFactor);
+        }
+    }
+    auto* rotValues = reinterpret_cast<XType_*>(rotation.Get());
+    std::fill_n(rotValues, rotationCount * rotationSize, XType_(0.0f));
+    for (size_t matrix = 0; matrix < rotationCount; ++matrix) {
+        const float factor = static_cast<float>(1U << matrix);
+        const XType_ diagonal = XType_(matrix % 2 == 0 ? factor : -factor);
+        for (int64_t col = 0; col < tiling.k; ++col) {
+            rotValues[matrix * rotationSize + col * tiling.k + col] = diagonal;
+        }
+    }
+    if constexpr (Grouped_) {
+        tiling.groupNum = counts.size();
+        const auto& groups = tiling.groupListType == GROUP_LIST_COUNT ? counts : ends;
+        std::memcpy(groupList.Get(), groups.data(), sizeof(counts));
+    }
+    std::memcpy(tilingGm.Get(), &tiling, sizeof(tiling));
+    std::memset(y.Get(), SENTINEL_BYTE, yBytes + guardBytes);
+    std::memset(scale.Get(), SENTINEL_BYTE, scaleBytes + guardBytes);
+    auto kernel = RotateQuantSingleAivKernelEntry<XType_, hifloat4x2_t, float, asc::te::nd_ext_layout_ptn, Grouped_,
+                                                  Slots_, true>;
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+    ASSERT_TRUE(KERNEL_RUN_KF(kernel, 1, x.Get(), rotation.Get(), nullptr, Grouped_ ? groupList.Get() : nullptr,
+                              y.Get(), scale.Get(), tilingGm.Get()));
+
+    // Magnitudes [7, 2, 2, 1, ...] per four values yield Ea=1, Eb bit 0,
+    // and Ec bits 0 and 2. Reversing the subgroups and doubling them yields
+    // Ea=2, Eb bit 7, and Ec bits 15 and 13.
+    constexpr std::array<std::array<uint8_t, HIF4_SCALE_BYTES>, 2> records{
+        {{0xC0, 0x01, 0x05, 0x00}, {0xC4, 0x80, 0x00, 0xA0}}};
+    const auto* yValues = reinterpret_cast<const uint8_t*>(y.Get());
+    const auto* scaleValues = reinterpret_cast<const uint8_t*>(scale.Get());
+    for (size_t block = 0; block < blocks; ++block) {
+        const int64_t row = static_cast<int64_t>(block / blocksPerRow);
+        const size_t group = Grouped_ && row >= HIF4_FIRST_GROUP_ROWS ? 2 : 0;
+        const size_t segment = (block % blocksPerRow) * HIF4_VALUES_PER_BLOCK / tiling.k;
+        const size_t matrix = group * tiling.b + (tiling.b > 1 ? segment : 0);
+        const bool untouched = Grouped_ && row >= HIF4_COVERED_ROWS;
+        for (size_t i = 0; i < HIF4_SCALE_BYTES; ++i) {
+            // A power-of-two rotation changes only the Ea exponent.
+            const uint8_t expected = records[block % 2][i] + (i == 0 ? 4 * matrix : 0);
+            ASSERT_EQ(scaleValues[block * HIF4_SCALE_BYTES + i], untouched ? SENTINEL_BYTE : expected)
+                << "scale block=" << block << ", byte=" << i;
+        }
+        for (size_t i = 0; i < HIF4_PACKED_BYTES; ++i) {
+            const uint8_t value = Hif4Subgroup(block, i * 2) == 0 ? 0xF7 : 0xC4;
+            const uint8_t expected = matrix % 2 == 0 ? value : (value ^ 0x88);
+            ASSERT_EQ(yValues[block * HIF4_PACKED_BYTES + i], untouched ? SENTINEL_BYTE : expected)
+                << "y block=" << block << ", byte=" << i;
+        }
+    }
+    for (size_t i = 0; i < guardBytes; ++i) {
+        EXPECT_EQ(yValues[yBytes + i], SENTINEL_BYTE);
+        EXPECT_EQ(scaleValues[scaleBytes + i], SENTINEL_BYTE);
+    }
+}
+#endif
 #endif
 
 struct SchedulerCaseConfig {
@@ -916,6 +1023,51 @@ TEST(RotateQuantSingleAivTest, MxFp4WritesOutputAndScale)
     CheckMxFp4Output<false, false>();
     CheckMxFp4Output<true, false>();
 }
+#endif
+
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+TEST(RotateQuantSingleAivTest, AssembleHif4Outputs)
+{
+    CheckPublicAssembly<half, hifloat4x2_t, false, false, 1, float>();
+    CheckPublicAssembly<bfloat16_t, hifloat4x2_t, true, false, 1, float>();
+}
+
+#if defined(ROTATE_QUANT_UT_REAL_EPILOGUE)
+class RotateQuantHif4Test : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        bool singleAiv = false;
+        ASSERT_TRUE(ProbeSingleAivLaunch(singleAiv));
+        if (!singleAiv) {
+            GTEST_SKIP() << "CPU runner does not honor MIX_AIC_1_1";
+        }
+    }
+};
+
+TEST_F(RotateQuantHif4Test, SharedRotationK64) { CheckHif4Output<bfloat16_t, false>({19, 192, 64, 1}); }
+
+TEST_F(RotateQuantHif4Test, PerSegmentRotationK128) { CheckHif4Output<half, false>({17, 256, 128, 2}); }
+
+TEST_F(RotateQuantHif4Test, GroupedSharedRotationK256Count) { CheckHif4Output<bfloat16_t, true>({23, 512, 256, 1}); }
+
+TEST_F(RotateQuantHif4Test, DoubleBufferedSharedRotationK64)
+{
+    CheckHif4Output<bfloat16_t, false, 2>({19, 192, 64, 1});
+}
+
+TEST_F(RotateQuantHif4Test, DoubleBufferedGroupedPerSegmentRotation)
+{
+    CheckHif4Output<half, true, 2>({23, 128, 64, 2});
+}
+
+TEST_F(RotateQuantHif4Test, GroupedPerSegmentRotationCumsum)
+{
+    TilingData tiling{23, 128, 64, 2};
+    tiling.groupListType = GROUP_LIST_CUMSUM;
+    CheckHif4Output<half, true>(tiling);
+}
+#endif
 #endif
 
 TEST_F(RotateQuantBlazeTest, AssembleTwoStageEpilogue)
