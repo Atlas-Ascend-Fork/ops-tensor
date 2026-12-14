@@ -262,7 +262,6 @@ private:
                 preBatchIdx = curBatchIdx_;
                 SetL2Cache(gmA, gmB, params.schParams.l2CacheMode);
             }
-            int64_t offsetC = coordM * n_ + coordN;
             shapeN = AscendC::Std::min(shapeN, static_cast<int64_t>(n_) - coordN);
             if (shapeM <= 0 || shapeN <= 0) {
                 continue;
@@ -281,6 +280,11 @@ private:
                 }
             }
             if ASCEND_IS_AIV {
+                // B全载: B跨batch共享(batchB==1由tiling保证), A/C按batch切; 融合epilogue的C/x3寻址依赖
+                // offsetC携带batch分量(对齐al1 HAS_ELEMWISE与fixpipe_opti batch约定), MM batch=1时不变.
+                int64_t offsetC = (static_cast<int64_t>(curBatchIdx_) * static_cast<int64_t>(m_)) *
+                                      static_cast<int64_t>(n_) +
+                                  coordM * n_ + coordN;
                 epilogueOp(validBlockShape, offsetC, params.mmadParams.splitM, params.schParams.baseM,
                            params.schParams.baseN, params.mmadParams.ubDB);
             }

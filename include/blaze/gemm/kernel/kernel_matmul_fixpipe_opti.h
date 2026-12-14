@@ -202,7 +202,7 @@ private:
             auto blockCoord = bs.GetBlockCoord(blockIdx); // (m_, n_, k_, b)
             auto coordM = asc::te::get<MNK_M>(blockCoord);
             auto coordN = asc::te::get<MNK_N>(blockCoord);
-            int64_t offsetC = coordM * n_ + coordN;
+            auto coordB = asc::te::get<MNK_B>(blockCoord);
             auto shapeM = asc::te::get<MNK_M>(blockShape);
             auto shapeN = asc::te::get<MNK_N>(blockShape);
             auto shapeK = asc::te::get<MNK_K>(blockShape);
@@ -212,8 +212,14 @@ private:
             }
             TupleShape validBlockShape{shapeM, shapeN, shapeK, asc::te::get<MNK_B>(blockShape)};
 
-            auto gmBlockA = MakeBlockA(gmA, params, coordM, shapeM, shapeK);
-            auto gmBlockB = gmB.slice(AscendC::MakeCoord(0L, coordN), AscendC::MakeShape(shapeK, shapeN));
+            // Batch offsets (element units, no-op when batch_ == 1 for MM):
+            // pointer arithmetic on typed __gm__ pointers, inline at the tensor construction site.
+            auto gmABatch = asc::te::make_tensor(
+                asc::te::make_mem_ptr<asc::te::location::gm>(aGmAddr_ + coordB * m_ * k_), layoutA);
+            auto gmBBatch = asc::te::make_tensor(
+                asc::te::make_mem_ptr<asc::te::location::gm>(bGmAddr_ + coordB * k_ * n_), layoutB);
+            auto gmBlockA = MakeBlockA(gmABatch, params, coordM, shapeM, shapeK);
+            auto gmBlockB = gmBBatch.slice(AscendC::MakeCoord(0L, coordN), AscendC::MakeShape(shapeK, shapeN));
 
             auto gmBlockBias = gmBias.slice(AscendC::MakeCoord(0L, coordN), AscendC::MakeShape(1L, shapeN));
             if ASCEND_IS_AIC {
@@ -236,6 +242,9 @@ private:
                 }
             }
             if ASCEND_IS_AIV {
+                // offsetC carries the batch component (element units): C is [B, M, N] densely packed.
+                int64_t offsetC = static_cast<int64_t>(coordB) * static_cast<int64_t>(m_) * static_cast<int64_t>(n_) +
+                                  coordM * n_ + coordN;
                 epilogueOp(validBlockShape, offsetC, params.mmadParams.splitM, params.schParams.baseM,
                            params.schParams.baseN, params.mmadParams.ubDB);
             }
