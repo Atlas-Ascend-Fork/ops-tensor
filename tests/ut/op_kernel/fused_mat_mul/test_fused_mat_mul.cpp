@@ -395,8 +395,8 @@ TEST_F(FusedMatMulTest, Test_FP16_ScaleAdd_BothScales_NTail) { RunScaleAddCase<h
 
 TEST_F(FusedMatMulTest, Test_FP16_ScaleAdd_BothScales_M1Sync)
 {
-    // 使用较小batch覆盖[8176, 1, 3] * [8176, 3, 16]场景中第二个AIV无有效行时的同步流程。
-    RunScaleAddCase<half>({8, 1, 16, 3, 16, 3.687209F, 2.067589F});
+    // 单核连续处理 64 个 batch，第二个 AIV 每轮均无有效行。
+    RunScaleAddCase<half>({64, 1, 16, 3, 16, 3.687209F, 2.067589F});
 }
 
 TEST_F(FusedMatMulTest, Test_FP16_ScaleAdd_AlphaOnly_MultiNTile)
@@ -415,7 +415,7 @@ TEST_F(FusedMatMulTest, Test_FP16_Sigmoid_NN_NoBias_MNKTail)
 
 TEST_F(FusedMatMulTest, Test_FP16_Sigmoid_TN_FP32Bias_M1Sync)
 {
-    RunSigmoidCase<half, float, true, false>({1, 17, 19, 16, true});
+    RunSigmoidCase<half, float, true, false>({1, 513, 19, 16, true});
 }
 
 TEST_F(FusedMatMulTest, Test_BF16_Sigmoid_NT_BF16Bias_OddM)
@@ -451,6 +451,12 @@ TEST_F(FusedMatMulTest, Test_BF16_Mul_1V2_HighPrecise_NN)
 {
     RunAddMulCase<bfloat16_t, Blaze::Gemm::OP_TYPE_MUL, Blaze::Gemm::ND_ALIG_1V2_FIXPIPE,
                   Blaze::Gemm::NONE_FULL_LOAD_MODE, true, false, false>({17, 19, 23, 32});
+}
+
+TEST_F(FusedMatMulTest, Test_BF16_Mul_1V2_HighPrecise_NN_M1Sync)
+{
+    RunAddMulCase<bfloat16_t, Blaze::Gemm::OP_TYPE_MUL, Blaze::Gemm::ND_ALIG_1V2_FIXPIPE,
+                  Blaze::Gemm::NONE_FULL_LOAD_MODE, true, false, false>({1, 513, 23, 16});
 }
 
 // ----------------- add/mul high performance (element-domain fusion, AccType == ElementType) --------
