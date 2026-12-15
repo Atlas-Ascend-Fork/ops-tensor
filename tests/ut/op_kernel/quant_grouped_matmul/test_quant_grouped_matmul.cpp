@@ -166,7 +166,7 @@ void FillTiling(QGMMUT::QgmmTilingData& tiling, bool withBias, uint8_t dbL0C, ui
 
 template <typename AType, typename BType, typename LayoutB, bool MultiTensor = false>
 void RunQgmmCase(const std::string& dtypeA, const std::string& dtypeB, const std::string& weightFormat,
-                 uint8_t groupListType = 1, bool withBias = false, uint8_t dbL0C = 1)
+                 uint8_t groupListType = 1, bool withBias = false, uint8_t dbL0C = 1, bool separatedBias = false)
 {
     using LayoutA = asc::te::nd_ext_layout_ptn;
     constexpr size_t totalM = M0 + M1;
@@ -204,9 +204,28 @@ void RunQgmmCase(const std::string& dtypeA, const std::string& dtypeB, const std
 
     auto* t = reinterpret_cast<QGMMUT::QgmmTilingData*>(tiling.Get());
     FillTiling<MultiTensor>(*t, withBias, dbL0C, groupListType);
+    GM_ADDR biasAddr = bias.Get();
+    std::unique_ptr<GmBuffer> biasList;
+    std::vector<std::unique_ptr<GmBuffer>> expertBias;
+    if (separatedBias) {
+        biasList = std::make_unique<GmBuffer>((GROUP_NUM + 1UL) * sizeof(uint64_t));
+        ASSERT_NE(biasList->Get(), nullptr);
+        auto* entries = reinterpret_cast<uint64_t*>(biasList->Get());
+        entries[0] = sizeof(uint64_t);
+        const auto* packedBias = reinterpret_cast<const float*>(bias.Get());
+        for (uint32_t expert = 0; expert < GROUP_NUM; ++expert) {
+            expertBias.emplace_back(std::make_unique<GmBuffer>(N * sizeof(float)));
+            const auto expertAddr = expertBias.back()->Get();
+            ASSERT_NE(expertAddr, nullptr);
+            std::copy_n(packedBias + expert * N, N, reinterpret_cast<float*>(expertAddr));
+            entries[expert + 1] = reinterpret_cast<uint64_t>(expertAddr);
+        }
+        t->singleBias = 0;
+        biasAddr = biasList->Get();
+    }
     AscendC::SetKernelMode(KernelMode::MIX_MODE);
     auto fn = qgmm_mx_kernel_entry<AType, BType, float, float, LayoutA, LayoutB>;
-    ASSERT_TRUE(KERNEL_RUN_KF(fn, BLOCK_NUM, a.Get(), weights.b->Get(), scaleA.Get(), weights.scaleB->Get(), bias.Get(),
+    ASSERT_TRUE(KERNEL_RUN_KF(fn, BLOCK_NUM, a.Get(), weights.b->Get(), scaleA.Get(), weights.scaleB->Get(), biasAddr,
                               c.Get(), groupList.Get(), tiling.Get()));
 }
 
@@ -400,6 +419,13 @@ TEST_F(QgmmMxKernelTest, MxFp8ZnSingleTensor)
 TEST_F(QgmmMxKernelTest, MxFp8NzMultiTensor)
 {
     RunQgmmCase<fp8_e4m3fn_t, fp8_e4m3fn_t, asc::te::nz_layout_ptn, true>("mxfp8_e4m3", "mxfp8_e4m3", "nz");
+}
+
+TEST_F(QgmmMxKernelTest, MxFp8NzMultiTensorWithSeparatedBias)
+{
+    // CPU debug covers the TensorList launch. MX MMAD and Fixpipe numerics are checked on device.
+    RunQgmmCase<fp8_e4m3fn_t, fp8_e4m3fn_t, asc::te::nz_layout_ptn, true>("mxfp8_e4m3", "mxfp8_e4m3", "nz", 1, true, 1,
+                                                                          true);
 }
 
 TEST_F(QgmmMxKernelTest, MxFp4NzMultiTensor)

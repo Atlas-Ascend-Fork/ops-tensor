@@ -164,6 +164,7 @@ struct GMMTiling {
     int8_t groupType;
     uint8_t groupListType;
     uint8_t singleW;
+    uint8_t singleBias{1};
 };
 ```
 
@@ -182,6 +183,7 @@ struct GMMTiling {
 | `groupType` | GMM tiling 兼容保留字段；当前 kernel 未读取该字段，split 方向由 `LayoutA` 对应的 `TRANS_A` 编译期路径决定（`!TRANS_A` 按 M，`TRANS_A` 按 K） |
 | `groupListType` | offset、length 或 sparse |
 | `singleW` | `1` 表示权重/权重 scale 是单个连续 Tensor；`0` 表示按 TensorList 逐 group 解引用 |
+| `singleBias` | 标准 MX 路径中，默认 `1` 表示连续 bias；`0` 表示 `biasGmAddr` 是按 expert 索引读取的 TensorList 描述符。二级量化路径使用连续 bias |
 
 `kAL1/kBL1/scaleKAL1/scaleKBL1` 需满足 BlockMmad 的 L1 参数约束：`kAL1` 与 `kBL1` 的较大值作为外层 K 窗口，较大值需为较小值的整数倍；tiling 需传入一致的 `scaleKAL1` 和 `scaleKBL1`。普通覆盖模式要求该值不小于外层窗口且为其整数倍，并直接用作 `scaleKL1`；原地累加模式按前述规则对齐共享窗口。
 

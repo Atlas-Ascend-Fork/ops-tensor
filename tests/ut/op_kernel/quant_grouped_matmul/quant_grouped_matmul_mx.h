@@ -60,6 +60,7 @@ struct QgmmTilingData {
     int8_t groupType;
     uint8_t groupListType;
     uint8_t singleW;
+    uint8_t singleBias{1};
 };
 #pragma pack(pop)
 
@@ -85,8 +86,9 @@ __aicore__ inline void RunQgmmMx(GM_ADDR a, GM_ADDR b, GM_ADDR scaleA, GM_ADDR s
     p.mmadParams.scaleBGmAddr = scaleB;
     p.groupListGmAddr = groupList;
     p.gmmParams = {
-        t.groupNum,  t.m,         t.n,      t.k,     t.baseM,         t.baseN,     t.baseK,         t.kAL1,   t.kBL1,
-        t.scaleKAL1, t.scaleKBL1, t.isBias, t.dbL0C, t.l1BufferStage, t.groupType, t.groupListType, t.singleW};
+        t.groupNum, t.m,         t.n,         t.k,      t.baseM, t.baseN,         t.baseK,     t.kAL1,
+        t.kBL1,     t.scaleKAL1, t.scaleKBL1, t.isBias, t.dbL0C, t.l1BufferStage, t.groupType, t.groupListType,
+        t.singleW,  t.singleBias};
     Kernel kernel;
     kernel(p);
 }
