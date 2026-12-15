@@ -37,6 +37,7 @@ public:
         uint64_t cubeNumBlocksN;
         int32_t baseM;
         uint64_t nSize;
+        uint64_t mAlignment{1UL};
     };
 
     using BlockShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
@@ -65,6 +66,14 @@ public:
         } else {
             // Keep legacy scheduling arithmetic; an empty expert has no blocks to enumerate.
             mStep_ = mBlkNum_ == 0 ? 0 : CeilDiv(mSize_, mBlkNum_);
+        }
+        if (params_.mAlignment > 1UL && mBlkNum_ > 0UL) {
+            const uint64_t alignedBaseM = baseM / params_.mAlignment * params_.mAlignment;
+            if (alignedBaseM > 0UL) {
+                const uint64_t alignedStep = CeilAlign(mStep_, params_.mAlignment);
+                mStep_ = alignedStep < alignedBaseM ? alignedStep : alignedBaseM;
+                mBlkNum_ = CeilDiv(mSize_, mStep_);
+            }
         }
         blockNums_ = mBlkNum_ * nBlockNum_;
 

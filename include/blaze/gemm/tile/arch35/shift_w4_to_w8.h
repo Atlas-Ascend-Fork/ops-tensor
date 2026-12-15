@@ -71,7 +71,6 @@ public:
             "InType must be fp4x2_e2m1_t or fp4x2_e1m2_t");
 
         ShiftW4ToW8Params weightParams = MakeWeightParams(weight4BitTensor, weight8BitTensor);
-
         using BiasType = typename asc::te::get_attribute_element_type<typename BiasInTensor::element_type*>;
         typename ScaleMxBias<BiasType>::ScaleMxBiasParams biasParams{};
         if (processBias) {
@@ -87,7 +86,6 @@ public:
     }
 
 private:
-    __aicore__ inline ShiftW4ToW8() = default;
     using OutType = OutType_;
     using InType = InType_;
 
@@ -202,17 +200,6 @@ private:
         if constexpr (ProcessBias) {
             ScaleMxBias<BiasType>::ScaleMxBiasCallee(biasParams);
         }
-    }
-
-    static __simd_callee__ inline void DecodeFastWeight(
-        AscendC::Reg::RegTensor<int8_t>& decoded, AscendC::Reg::RegTensor<int8_t>& shifted,
-        AscendC::Reg::RegTensor<int8_t>& rightShifted, AscendC::Reg::RegTensor<int8_t>& packed,
-        AscendC::Reg::RegTensor<int8_t>& laneShift, AscendC::Reg::RegTensor<int8_t>& rightShift,
-        AscendC::Reg::RegTensor<int8_t>& mask, AscendC::Reg::MaskReg& active)
-    {
-        AscendC::Reg::ShiftLeft(shifted, packed, laneShift, active);
-        AscendC::Reg::ShiftRight(rightShifted, shifted, rightShift, active);
-        AscendC::Reg::And(decoded, rightShifted, mask, active);
     }
 
     static __simd_callee__ inline void ShiftW4ToW8Callee(ShiftW4ToW8Params params)

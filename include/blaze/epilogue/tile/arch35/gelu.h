@@ -215,8 +215,9 @@ public:
     // kPreciseDiv: tanh-only division mode (true = error-compensation division).
     // kPadToMxGroup: widen the 16F store mask to nAligned so the ZEROING cast
     // zero-fills the tail of the final MX group; requires bfloat16_t output.
-    template <bool kPreciseDiv = false, bool kPadToMxGroup = false, typename SrcTensor, typename DstTensor>
-    __aicore__ inline static void Run(const SrcTensor& srcTensor, const DstTensor& dstTensor)
+    template <bool kPreciseDiv = false, bool kPadToMxGroup = false, typename SrcTensor, typename DstTensor,
+              bool RestoreWeightScale = false>
+    __aicore__ inline static void Run(const SrcTensor& srcTensor, const DstTensor& dstTensor, float inputScale = 1.0F)
     {
         CheckGeluTensors<SrcTensor, DstTensor>();
         if ASCEND_IS_AIC {
@@ -228,9 +229,11 @@ public:
                       "MX tail padding requires BF16 output with a zeroing cast.");
         auto params = MakeGeluVfParams(srcTensor, dstTensor);
         if (params.nSize % params.sizePerRepeat == 0) {
-            asc_vf_call<GeluTanhVf<DataTypeOut, DataTypeIn, kPreciseDiv, kPadToMxGroup, true>>(params);
+            asc_vf_call<GeluTanhVf<DataTypeOut, DataTypeIn, kPreciseDiv, kPadToMxGroup, true, RestoreWeightScale>>(
+                params, inputScale);
         } else {
-            asc_vf_call<GeluTanhVf<DataTypeOut, DataTypeIn, kPreciseDiv, kPadToMxGroup, false>>(params);
+            asc_vf_call<GeluTanhVf<DataTypeOut, DataTypeIn, kPreciseDiv, kPadToMxGroup, false, RestoreWeightScale>>(
+                params, inputScale);
         }
     }
 
@@ -266,8 +269,9 @@ private:
      * unpack+widen) delegates to GeluTanhCoreCallee. FULL_REPEAT (dispatched in
      * Run when nSize % sizePerRepeat == 0) skips the per-repeat UpdateMask.
      */
-    template <typename DataTypeOut, typename DataTypeIn, bool kPreciseDiv, bool kPadToMxGroup, bool FULL_REPEAT>
-    static __simd_vf__ inline void GeluTanhVf(GeluVfParams<DataTypeOut, DataTypeIn> params)
+    template <typename DataTypeOut, typename DataTypeIn, bool kPreciseDiv, bool kPadToMxGroup, bool FULL_REPEAT,
+              bool RestoreWeightScale>
+    static __simd_vf__ inline void GeluTanhVf(GeluVfParams<DataTypeOut, DataTypeIn> params, float inputScale)
     {
         AscendC::Reg::RegTensor<float> vregInput;
         auto mask = AscendC::Reg::CreateMask<float>();
@@ -285,6 +289,9 @@ private:
                 }
                 uint32_t offset = mIdx * params.nAligned + vfIdx * params.sizePerRepeat;
                 GeluLoadCallee<DataTypeIn>(vregInput, params.srcAddr, offset, mask);
+                if constexpr (RestoreWeightScale) {
+                    AscendC::Reg::Muls(vregInput, vregInput, inputScale, mask);
+                }
                 GeluTanhCoreCallee<DataTypeOut, kPreciseDiv>(vregInput, mask, storeMask, params.dstAddr, offset);
             }
         }

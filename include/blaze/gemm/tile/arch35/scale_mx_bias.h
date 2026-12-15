@@ -20,6 +20,10 @@
 
 namespace Blaze::Gemm::Tile {
 
+// The E2M1-to-E4M3 weight bit shift changes the exponent bias by six.
+// Use an enumerator so the device linker sees no variable in multi-kernel UT binaries.
+enum : uint32_t { MX_WEIGHT_CONVERSION_SCALE = 64U };
+
 template <typename BiasType_>
 class ScaleMxBias {
 public:
@@ -62,7 +66,7 @@ private:
         namespace MicroAPI = AscendC::MicroAPI;
         constexpr uint64_t VECTOR_REG_BYTE_SIZE = static_cast<uint64_t>(asc_get_vf_len());
         constexpr uint64_t VECTOR_ELEMENTS = VECTOR_REG_BYTE_SIZE / sizeof(BiasType);
-        constexpr BiasType MX_BIAS_FACTOR = static_cast<BiasType>(0.015625f);
+        constexpr BiasType MX_BIAS_FACTOR = static_cast<BiasType>(1.0F / MX_WEIGHT_CONVERSION_SCALE);
 
         MicroAPI::RegTensor<BiasType> biasReg;
         MicroAPI::RegTensor<BiasType> factorReg;

@@ -30,10 +30,12 @@
 #include "kernel_basic_intf.h"
 
 #include "blaze/epilogue/block/block_epilogue_gelu_tanh_mx_quant.h"
+#include "blaze/gemm/block/block_scheduler_wqgmm_n_resplit.h"
 #include "blaze/gemm/block/block_mmad_qgmm_mx.h"
 #include "blaze/gemm/block/block_scheduler_gmm_swat_with_tail_split.h"
 #include "blaze/gemm/kernel/kernel_qgmm_mx_activation_quant.h"
 #include "blaze/gemm/kernel/kernel_universal.h"
+#include "blaze/gemm/kernel/kernel_wqgmm_mx_mix_finalize_routing.h"
 #include "blaze/gemm/policy/dispatch_policy.h"
 #include "data_utils.h"
 #include "platform/platform_ascendc.h"
@@ -47,6 +49,10 @@ static constexpr uint32_t GROUP_TYPE_M = 0;
 static constexpr uint32_t SINGLE_WEIGHT = 1;
 static constexpr size_t MX_SCALE_GROUP_SIZE = 64;
 static constexpr size_t MX_SCALE_VALUES_PER_GROUP = 2;
+static constexpr size_t A8W4_ALIGNMENT = 128UL;
+static constexpr size_t NZ_INNER_ROWS = 16UL;
+static constexpr size_t FP4_VALUES_PER_BYTE = 2UL;
+static constexpr char A8W4_MODE[] = "mxa8w4_e2m1";
 
 template <typename T>
 inline constexpr bool IS_FP4 = std::is_same_v<T, fp4x2_e2m1_t>;
@@ -96,6 +102,46 @@ __global__ __aicore__ void GmmaqMxKernel(GM_ADDR x, GM_ADDR weight, GM_ADDR weig
     kernel(params);
 }
 
+__global__ __aicore__ void GmmaqA8W4Kernel(GM_ADDR x, GM_ADDR weight, GM_ADDR weightScale, GM_ADDR xScale,
+                                           GM_ADDR groupList, GM_ADDR y, GM_ADDR yScale, uint64_t n, uint64_t k,
+                                           uint32_t groupNum, uint32_t baseM, uint32_t baseN, uint32_t scaleAlg)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    AscendC::InitSocState();
+    using namespace Blaze::Gemm;
+    using A = fp8_e4m3fn_t;
+    using B = fp4x2_e2m1_t;
+    using Scale = fp8_e8m0_t;
+    using Mmad = Block::BlockMmad<GroupedMatmulFinalizeRoutingWithWeightQuantMx, AscendC::Std::tuple<A, Scale>,
+                                  AscendC::Std::tuple<NdLayout, asc::te::scalea_nd_layout_ptn>,
+                                  AscendC::Std::tuple<B, Scale>,
+                                  AscendC::Std::tuple<asc::te::zn_layout_ptn, asc::te::scaleb_dn_layout_ptn>, float,
+                                  NdLayout, bfloat16_t, NdLayout>;
+    using Shape = decltype(asc::te::make_shape(0UL, 0UL, 0UL));
+    using Scheduler = Kernel::BlockSchedulerWqgmmNResplit<Shape>;
+    using Prologue = Kernel::GmmWqgmmFrWeightPrologue<A, B, bfloat16_t>;
+    using Epilogue = Blaze::Epilogue::Block::BlockEpilogueGeluTanhMxQuant<A, float>;
+    using Op = Kernel::GmmWeightQuantMxEpilogueKernel<Shape, Mmad, Scheduler, Prologue, Epilogue,
+                                                      Kernel::GmmWqgmmFrOutputInit, true>;
+    typename Op::Params params{};
+    params.problemShape = {k, n, groupNum};
+    params.mmad.aGmAddr = x;
+    params.mmad.scaleAGmAddr = xScale;
+    params.mmad.scaleBGmAddr = weightScale;
+    params.prologue.ptrB = reinterpret_cast<__gm__ B*>(weight);
+    params.scheduler.mainBlockCount = CeilDiv(n, static_cast<uint64_t>(baseN));
+    params.scheduler.mainBlockSize = baseN;
+    params.scheduler.coreNum = AscendC::GetBlockNum();
+    params.scheduler.baseM = static_cast<int32_t>(baseM);
+    params.scheduler.nSize = n;
+    params.scheduler.mAlignment = BLOCK_CUBE;
+    params.epilogue = {y, yScale, baseM, baseN, scaleAlg, 0.0F};
+    params.ptrGroupList = groupList;
+    params.groupListType = GROUP_LIST_TYPE_LENGTH;
+    Op op;
+    op(params);
+}
+
 struct Config {
     uint32_t groupNum;
     int64_t m;
@@ -130,7 +176,7 @@ static size_t ValueBytes(const std::string& dtype, size_t elements)
     if (dtype == "mxfp4_e2m1") {
         return (elements + 1) / 2;
     }
-    if (dtype == "mxfp8_e4m3") {
+    if (dtype == "mxfp8_e4m3" || dtype == A8W4_MODE) {
         return elements;
     }
     throw std::invalid_argument("unsupported dtype: " + dtype);
@@ -170,7 +216,10 @@ static void Run(const Config& config)
 {
     const size_t c0 = IS_FP4<BType> ? 64 : 32;
     const size_t groupABytes = ValueBytes(config.dtype, static_cast<size_t>(config.m) * config.k);
-    const size_t groupBBytes = ValueBytes(config.dtype, AlignUp(config.k, 16) * AlignUp(config.n, c0));
+    constexpr bool A8W4 = !IS_FP4<AType> && IS_FP4<BType>;
+    const size_t groupBBytes = A8W4 ?
+                                   static_cast<size_t>(config.k) * config.n / FP4_VALUES_PER_BYTE :
+                                   ValueBytes(config.dtype, AlignUp(config.k, NZ_INNER_ROWS) * AlignUp(config.n, c0));
     const size_t scaleK = MxScaleElements(static_cast<size_t>(config.k));
     const size_t scaleN = MxScaleElements(static_cast<size_t>(config.n));
     const size_t groupScaleABytes = static_cast<size_t>(config.m) * scaleK;
@@ -200,11 +249,17 @@ static void Run(const Config& config)
 
     aclrtStream stream = nullptr;
     ACL_CHECK(aclrtCreateStream(&stream));
-    GmmaqMxKernel<AType, BType, OutType><<<static_cast<uint32_t>(GetAicCoreNum()), 0, stream>>>(
-        x, weight, weightScale, xScale, groupList, c, y, yScale, config.m, config.n, config.k, config.groupNum,
-        config.baseM, config.baseN, config.baseK, config.kAL1, config.kBL1, config.scaleKAL1, config.scaleKBL1,
-        static_cast<uint32_t>(config.dbL0C), static_cast<uint32_t>(config.l1BufferStage), config.scaleAlg,
-        config.dstTypeMax);
+    if constexpr (A8W4) {
+        GmmaqA8W4Kernel<<<static_cast<uint32_t>(GetAicCoreNum()), 0, stream>>>(
+            x, weight, weightScale, xScale, groupList, y, yScale, config.n, config.k, config.groupNum, config.baseM,
+            config.baseN, config.scaleAlg);
+    } else {
+        GmmaqMxKernel<AType, BType, OutType><<<static_cast<uint32_t>(GetAicCoreNum()), 0, stream>>>(
+            x, weight, weightScale, xScale, groupList, c, y, yScale, config.m, config.n, config.k, config.groupNum,
+            config.baseM, config.baseN, config.baseK, config.kAL1, config.kBL1, config.scaleKAL1, config.scaleKBL1,
+            static_cast<uint32_t>(config.dbL0C), static_cast<uint32_t>(config.l1BufferStage), config.scaleAlg,
+            config.dstTypeMax);
+    }
     ACL_CHECK(aclrtSynchronizeStream(stream));
 
     std::vector<uint8_t> hostY(yBytes), hostScale(yScaleBytes);
@@ -247,7 +302,9 @@ static Config ParseConfig(int argc, char** argv)
     if (config.groupNum == 0 || config.m <= 0 || config.n <= 0 || config.k <= 0 || config.groupNum > 8 ||
         config.n % (config.dtype == "mxfp4_e2m1" ? 64 : 32) != 0 || config.k % 16 != 0 ||
         (config.l1BufferStage != 2 && config.l1BufferStage != 3) || config.dbL0C == 0 || config.dbL0C > 2 ||
-        (config.dtype != "mxfp8_e4m3" && config.dtype != "mxfp4_e2m1")) {
+        (config.dtype != "mxfp8_e4m3" && config.dtype != "mxfp4_e2m1" && config.dtype != A8W4_MODE) ||
+        (config.dtype == A8W4_MODE && (config.n % A8W4_ALIGNMENT != 0 || config.k % A8W4_ALIGNMENT != 0 ||
+                                       config.baseM == 0 || config.baseN != A8W4_ALIGNMENT || config.scaleAlg > 1))) {
         throw std::invalid_argument("invalid fixed GMMAQ example configuration");
     }
     return config;
@@ -259,7 +316,9 @@ int main(int argc, char** argv)
         const Config config = ParseConfig(argc, argv);
         ACL_CHECK(aclInit(nullptr));
         ACL_CHECK(aclrtSetDevice(0));
-        if (config.dtype == "mxfp8_e4m3") {
+        if (config.dtype == A8W4_MODE) {
+            Run<fp8_e4m3fn_t, fp4x2_e2m1_t, fp8_e4m3fn_t>(config);
+        } else if (config.dtype == "mxfp8_e4m3") {
             Run<fp8_e4m3fn_t, fp8_e4m3fn_t, fp8_e4m3fn_t>(config);
         } else {
             Run<fp4x2_e2m1_t, fp4x2_e2m1_t, fp4x2_e2m1_t>(config);

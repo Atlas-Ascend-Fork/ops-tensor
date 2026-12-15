@@ -25,7 +25,7 @@
 | [kernel_qgmm_mx_basic](./kernel_qgmm_mx_basic.md) | MX/HiF4 量化 Grouped Matmul，覆盖输出支持 HiF4×HiF4 / MxA8HiF4，支持 group list、tail split 和按 K 分组的 FP32 原地累加（MX A8W8、MX A4W4 或 FP8 × FP4/HiFloat4） |
 | [grouped_matmul_finalize_routing](./grouped_matmul_finalize_routing.md) | GMMFR 三数据流的接口、存储、初始化及调用约束 |
 | [kernel_qgmm_mix_pertoken_finalize_routing](./kernel_qgmm_mix_pertoken_finalize_routing.md) | pertoken 全量化 GMMFR，支持可选 token scale 和确定性 workspace |
-| [kernel_wqgmm_mx_mix_finalize_routing](./kernel_wqgmm_mx_mix_finalize_routing.md) | MX A8W4 GMMFR，FP32 路由输出、AIV 权重转换和路由参数预取 |
+| [kernel_wqgmm_mx_mix_finalize_routing](./kernel_wqgmm_mx_mix_finalize_routing.md) | MX A8W4 混合核，复用权重转换和 MX 矩阵乘，支持 FP32 路由累加或 GELU 和 MX 输出量化 |
 | [kernel_qgmm_mx_mix_finalize_routing](./kernel_qgmm_mx_mix_finalize_routing.md) | GroupedMatmulFinalizeRouting MX TensorAPI Kernel，支持 shared input、logit 融合和 rowIndex 原子写回 |
 | [kernel_qgmm_swiglu_mix](./kernel_qgmm_swiglu_mix.md) | INT8 Grouped Matmul + 逐 K 组反量化累加 + SwiGLU + 整行动态 INT8 量化，支持 NZ weight |
 | [kernel_qgmm_swiglu_mx](./kernel_qgmm_swiglu_mx.md) | MXFP8 Grouped Matmul + SwiGLU mode 2 + MX 输出量化，支持 ND/DN/NZ/ZN weight |

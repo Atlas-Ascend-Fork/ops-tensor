@@ -28,6 +28,13 @@ $$
 激活计算以 fp32 完成，结果存储为 bf16，后续 MX scale 计算和 FP8/FP4
 量化均基于该 bf16 激活结果进行。
 
+### MX A8W4 权重转换流水
+
+`BlockEpilogueGeluTanhMxQuant<OutputType, float>` 通过 `Params` 接收权重转换流水的 UB 输入偏移和缩放系数。
+MX A8W4 Kernel 将输入偏移设为 80 KiB，并在 GELU 前乘以 64 恢复权重转换的数值比例。
+该路径使用普通除法计算 GELU，沿用 BF16 舍入和 MX 量化组件，支持两种 FP8 输出。
+共享 UB 时，输出 DMA 使用独立的事件编号。Epilogue 在返回前等待当前 tile 的输出搬运完成，随后权重转换可复用 UB。
+
 ## 支持范围
 
 - 输入累加类型：仅支持 `float`。
@@ -128,6 +135,9 @@ struct Params {
     uint32_t baseN;
     uint32_t scaleAlg;
     float dstTypeMax;
+    uint32_t inputUbOffset{0};
+    float inputScale{1.0F};
+    bool shareOutputUb{false};
 };
 ~~~
 
@@ -138,6 +148,9 @@ struct Params {
 | `baseM`、`baseN` | 基础 tile 大小，用于 UB 临时空间规划 |
 | `scaleAlg` | MX scale 算法，支持 OCP、cuBLAS 和 FP4 动态范围路径 |
 | `dstTypeMax` | FP4 动态范围路径使用的目标 dtype 最大值 |
+| `inputUbOffset` | FP32 累加结果的 UB 字节偏移 |
+| `inputScale` | GELU 前施加到 FP32 累加结果的缩放系数 |
+| `shareOutputUb` | 启用时在当前 tile 写回后等待搬运完成，以便权重转换复用 UB |
 
 ## 接口
 
@@ -188,11 +201,19 @@ __aicore__ inline void operator()(const BlockShape& blockShape, const OutputOffs
 处理一个 AIC/AIV tile：
 
 1. 两个 AIV 按 M 维均分当前 tile；没有分配到有效行的 AIV 直接返回。
-2. 从 UB 地址 0 读取 AIC 写入的 float L0C 结果。
+2. 读取 AIC 从 L0C 写入 UB 的 FP32 结果。全量化使用地址 0，A8W4 权重转换流水使用 80 KiB 偏移。
 3. 计算 GELU（tanh），并将激活结果转换为 bf16。
 4. 按 32 个元素计算 MX shared exponent 和 reciprocal scale。
 5. 将激活结果量化为 FP8 或 FP4。
 6. 转换 yScale 的行布局，并将 y 与 yScale 写回 GM。
+
+## `DrainOutput`
+
+~~~cpp
+__aicore__ inline void DrainOutput()
+~~~
+
+AIV 等待当前输出槽的 GM 搬运完成。A8W4 Kernel 在权重转换重新使用这段 UB 前调用。
 
 ## GMMAQ/QGMM 组合方式
 

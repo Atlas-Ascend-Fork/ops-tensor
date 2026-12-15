@@ -1,4 +1,4 @@
-# GmmWqgmmMxFinalizeRoutingKernel
+# GmmWeightQuantMxEpilogueKernel
 
 ## 功能与类型
 
@@ -20,6 +20,17 @@ using Kernel = Blaze::Gemm::Kernel::GmmWqgmmMxFinalizeRoutingKernel<
 `ProblemShape` 为三维 `(K,N,groupNum)`，不能与全量化 Kernel 的 `(M,N,K,1)` 混用。Scheduler 使用 `BlockSchedulerWqgmmNResplit`；WeightPrologue、OutputInit 分别使用本头文件的 `GmmWqgmmFrWeightPrologue`、`GmmWqgmmFrOutputInit`；Epilogue 的 Mode 为 A8W4。
 
 ## Params
+
+### GELU MX 量化复用
+
+`GmmWeightQuantMxEpilogueKernel<ProblemShape, Mmad, Scheduler, WeightPrologue, Epilogue, OutputInit, true>`
+复用同一套权重预取、MX 矩阵乘和 Fixpipe 同步流程，后处理使用
+`BlockEpilogueGeluTanhMxQuant<OutputType, float>`，由 Kernel 在 epilogue 参数中配置共享 UB 和输入缩放，
+输出 `(M,N)` 的 FP8 数据和 E8M0 scale。
+该分支不执行路由输出初始化或路由参数预取。原有 `GmmWqgmmMxFinalizeRoutingKernel` 名称保留为默认路由模式的别名。
+
+GELU 集成使用 `GmmWqgmmFrWeightPrologue<AType, BType, BiasType>` 读取 K0=32 的 packed FP4 权重。
+GMMAQ 使用 16 对齐的 M 分块，保证两个 AIV 分担输出时的行边界。调度器的 `mAlignment` 默认为 1，沿用存量调度。
 
 | 字段 | 含义 |
 | --- | --- |

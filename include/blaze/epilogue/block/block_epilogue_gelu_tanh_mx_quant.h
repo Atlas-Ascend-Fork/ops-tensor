@@ -55,9 +55,10 @@ public:
         uint32_t baseN{0};
         uint32_t scaleAlg{0};
         float dstTypeMax{0.0f};
-        // Host tiling contract: ceil(baseM / GetTaskRation()) * baseN <=
-        // GELU_MX_MAX_SINGLE_MN. Each AIV owns one such M partition and the
-        // scratch buffers below are sized for that partition.
+        uint32_t inputUbOffset{0};
+        float inputScale{1.0F};
+        bool shareOutputUb{false};
+        // The input offset and all single-buffer scratch must fit in UB.
     };
 
     using AccumulatorTensorParams = Blaze::Epilogue::Block::AccumulatorTensorParams;
@@ -96,7 +97,6 @@ private:
 
     AscendC::GlobalTensor<int8_t> quantOutputGlobal_;
     AscendC::GlobalTensor<int8_t> quantScaleGlobal_;
-    AscendC::LocalTensor<DataTypeIn> l0cOutputUb_{AscendC::TPosition::VECIN, 0, GELU_MX_MAX_SINGLE_MN};
     AscendC::LocalTensor<int8_t> quantOutput_[EPILOGUE_UB_DB_COUNT];
     AscendC::LocalTensor<int8_t> quantScaleOutput_;
     AscendC::LocalTensor<int8_t> quantScaleBlockOutput_[EPILOGUE_UB_DB_COUNT];
@@ -105,7 +105,7 @@ private:
     AscendC::LocalTensor<uint16_t> halfScale_;
 
     const Params* params_{nullptr};
-    bool isValid_{true};
+    bool isValid_{false};
     int64_t n_{0};
     int64_t scaleN_{0};
     uint32_t subBlockIdx_{0};
@@ -115,6 +115,7 @@ private:
     uint16_t fpEmax_{0};
     float invDstTypeMax_{GELU_MX_SCALAR_ONE / GELU_MX_FP4_E2M1_DST_TYPE_MAX};
     uint16_t addValueBits_{GELU_MX_BF16_ADD_VALUE_MAN1};
+    uint32_t outputEventBase_{0};
     uint32_t pingPongId_{0};
     uint32_t bufferCount_{1};
 };
@@ -132,19 +133,21 @@ __aicore__ inline BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::~Bloc
     if (!isValid_) {
         return;
     }
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputEventBase_);
     if (bufferCount_ == EPILOGUE_UB_DB_COUNT) {
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputEventBase_ + 1);
     }
 }
 
 template <typename DataTypeOut_, typename DataTypeIn_>
 __aicore__ inline void BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::Init(const Params& params)
 {
+    params_ = &params;
     if ASCEND_IS_AIC {
         return;
     }
-    isValid_ = true;
+    // Shared UB reserves the first four MTE3_V events for the weight prologue.
+    outputEventBase_ = params.shareOutputUb ? static_cast<uint32_t>(Gemm::QUADRUPLE_BUFFER_COUNT) : 0U;
     const uint32_t baseM = params.baseM;
     const uint32_t baseN = params.baseN;
     const bool isValidBaseN = baseN != 0 && baseN % EPILOGUE_BASE_N_ALIGNMENT == 0;
@@ -156,7 +159,6 @@ __aicore__ inline void BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::
         isValid_ = false;
         return;
     }
-    params_ = &params;
     subBlockIdx_ = AscendC::GetSubBlockIdx();
     if constexpr (AscendC::IsSameType<DataTypeOut, fp8_e4m3fn_t>::value) {
         fpEmax_ = GELU_MX_FP8_E4M3_MAX_EXP;
@@ -181,8 +183,14 @@ __aicore__ inline void BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::
     const uint64_t mPerVector = Gemm::CeilDiv(static_cast<uint64_t>(baseM),
                                               static_cast<uint64_t>(Gemm::DOUBLE_BUFFER_COUNT));
     const uint64_t maxBlockCount = mPerVector * baseN;
+    const bool validBlock = maxBlockCount > 0 && maxBlockCount <= GELU_MX_MAX_SINGLE_MN;
+    ASCENDC_ASSERT(validBlock,
+                   { KERNEL_LOG(KERNEL_ERROR, "GMMAQ epilogue tile exceeds the supported element count."); });
+    if (!validBlock) {
+        return;
+    }
     const uint64_t maxScaleCount = Gemm::CeilDiv(maxBlockCount, static_cast<uint64_t>(AscendC::ONE_BLK_SIZE));
-    const uint64_t afterIn = Gemm::Align32(maxBlockCount * sizeof(DataTypeIn));
+    const uint64_t afterIn = params.inputUbOffset + Gemm::Align32(maxBlockCount * sizeof(DataTypeIn));
     const uint64_t quantOutputBytes = Gemm::Align32(maxBlockCount * sizeof(int8_t));
     const uint64_t scaleOutputBytes = maxScaleCount * sizeof(int8_t);
     const uint64_t activationBytes = maxBlockCount * sizeof(bfloat16_t);
@@ -194,6 +202,14 @@ __aicore__ inline void BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::
     const uint64_t singleAfterActivation = Gemm::Align32(singleAfterIo + activationBytes);
     const uint64_t singleAfterMaxExp = Gemm::Align32(singleAfterActivation + exponentBytes);
     const uint64_t singleScaleBlockOffset = Gemm::Align32(singleAfterMaxExp + exponentBytes);
+
+    const bool singleBufferFits = singleScaleBlockOffset + scaleBlockBytes <= AscendC::TOTAL_UB_SIZE;
+    ASCENDC_ASSERT(singleBufferFits,
+                   { KERNEL_LOG(KERNEL_ERROR, "GMMAQ epilogue single-buffer layout exceeds UB capacity."); });
+    if (!singleBufferFits) {
+        return;
+    }
+    isValid_ = true;
 
     const uint64_t doubleAfterOutput = Gemm::Align32(afterIn + 2 * quantOutputBytes);
     const uint64_t doubleAfterIo = Gemm::Align32(doubleAfterOutput + scaleOutputBytes);
@@ -226,9 +242,9 @@ __aicore__ inline void BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::
     if ASCEND_IS_AIV {
         quantOutputGlobal_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(params.yGmAddr));
         quantScaleGlobal_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(params.yScaleGmAddr));
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputEventBase_);
         if (bufferCount_ == EPILOGUE_UB_DB_COUNT) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(1);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputEventBase_ + 1);
         }
     }
 }
@@ -239,7 +255,7 @@ __aicore__ inline auto BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::
 {
     const int64_t rows = (params.rows + 1) & ~static_cast<int64_t>(1);
     return asc::te::make_tensor(
-        asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(0),
+        asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(params_ == nullptr ? 0U : params_->inputUbOffset),
         asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(rows, Gemm::Align32(params.cols)));
 }
 
@@ -288,7 +304,7 @@ __aicore__ inline void BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::
     const uint64_t singleMInVector = Gemm::Min(static_cast<uint64_t>(singleM_) - mOffset, halfSingleM);
 
     const uint32_t slot = bufferCount_ == EPILOGUE_UB_DB_COUNT ? pingPongId_ : 0U;
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(slot);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputEventBase_ + slot);
     RunActivation(singleMInVector);
     RunDynamicMxQuant(singleMInVector, slot);
     const int64_t yOffset = outputOffsets.yOffset + static_cast<int64_t>(mOffset) * n_;
@@ -298,7 +314,12 @@ __aicore__ inline void BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(slot);
     CopyOutputToGm(singleMInVector, yOffset, slot);
     CopyScaleToGm(singleMInVector, yScaleOffset, slot);
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(slot);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputEventBase_ + slot);
+    if (params_->shareOutputUb) {
+        // Wait before the weight prologue reuses the output arena.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputEventBase_ + slot);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(outputEventBase_ + slot);
+    }
     if (bufferCount_ == EPILOGUE_UB_DB_COUNT) {
         pingPongId_ ^= 1U;
     }
@@ -349,11 +370,17 @@ __aicore__ inline void BlockEpilogueGeluTanhMxQuant<DataTypeOut_, DataTypeIn_>::
     const uint32_t activationUbOffset = GetUbByteOffset(activationResult_);
     auto layout = Gemm::MakeNDExtLayout(static_cast<int64_t>(mSize), static_cast<int64_t>(singleN_),
                                         static_cast<int64_t>(nAligned));
-    auto srcTensor = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(0), layout);
+    auto srcTensor = asc::te::make_tensor(
+        asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(params_->inputUbOffset), layout);
     auto dstTensor = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, bfloat16_t>(activationUbOffset),
                                           layout);
-    // Enable precise division with error compensation.
-    Tile::Gelu<Tile::GeluTanhTag>::Run<true>(srcTensor, dstTensor);
+    // Restore converted weights only for the weight-prologue path.
+    if (params_->inputScale == GELU_MX_SCALAR_ONE) {
+        Tile::Gelu<Tile::GeluTanhTag>::Run<true>(srcTensor, dstTensor);
+    } else {
+        Tile::Gelu<Tile::GeluTanhTag>::Run<false, false, decltype(srcTensor), decltype(dstTensor), true>(
+            srcTensor, dstTensor, params_->inputScale);
+    }
 }
 
 template <typename DataTypeOut_, typename DataTypeIn_>

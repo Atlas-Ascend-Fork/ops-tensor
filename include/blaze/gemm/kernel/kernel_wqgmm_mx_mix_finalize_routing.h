@@ -10,13 +10,11 @@
 
 /*!
  * \file kernel_wqgmm_mx_mix_finalize_routing.h
- * \brief TensorAPI kernel for GroupedMatmulFinalizeRouting MX A8W4 weight quant
- *        (FP8 E4M3FN activation x FP4 E2M1 WeightNZ). AIV runs the weight dequant
- *        prologue (FP4 -> FP8 + bias x(1/64) pre-scale -> L1),
- *        the output init (y zero-fill + shared input), and the finalize-routing epilogue
- *        (x64 logit muls + row-index scatter with atomic add). AIC runs the MX MMAD
- *        and ScaleB GM-to-L1 copy, then fixpipes L0C to UB with
- *        split-M for the vector epilogue.
+ * \brief TensorAPI mixed AIC/AIV kernel for MX weight-quantized grouped matmul.
+ *        AIV converts packed FP4 WeightNZ to FP8 in L1. AIC copies ScaleB and
+ *        runs MX MMAD, then uses split-M Fixpipe to deliver results to UB.
+ *        The selected epilogue applies finalize-routing accumulation or GELU
+ *        and MX output quantization.
  *
  * W8 conversion and split-M output reuse the original UB arena in separate
  * phases. AIV preloads two K strips before releasing the previous result; AIC
@@ -48,6 +46,14 @@ using AscendC::SetFlag;
 using AscendC::TEventID;
 using AscendC::WaitFlag;
 
+namespace Detail {
+struct WqgmmMxPrologueUbLayout {
+    static constexpr uint32_t W4_BYTES = 80U * 1024U;
+    static constexpr uint32_t W8_SLOT_COUNT = QUADRUPLE_BUFFER_COUNT;
+    static constexpr TEventID W8_MTE3_V_EVENT_BASE = 0U;
+};
+} // namespace Detail
+
 #define GMM_FR_WQ_PROLOGUE_TEMPLATE_PARAM template <typename OutType_, typename InType_, typename BiasType_>
 
 /*!
@@ -61,19 +67,19 @@ using AscendC::WaitFlag;
 GMM_FR_WQ_PROLOGUE_TEMPLATE_PARAM
 class GmmWqgmmFrWeightPrologue {
 private:
+    static constexpr uint32_t WEIGHT_C0 = asc::te::c0_element<OutType_>;
     static constexpr uint64_t GMM_FR_WQ_WEIGHT_READY_FLAG = 1;
     static constexpr TEventID GMM_FR_WQ_EV_V_TO_MTE2 = 0;
-    static constexpr TEventID GMM_FR_WQ_EV_MTE3_TO_V = 0;
+    static constexpr TEventID GMM_FR_WQ_EV_MTE3_TO_V = Detail::WqgmmMxPrologueUbLayout::W8_MTE3_V_EVENT_BASE;
     static constexpr TEventID GMM_FR_WQ_EV_MTE2_TO_V = 0;
     static constexpr uint64_t GMM_FR_WQ_UB_KB = 1024;
     static constexpr uint64_t GMM_FR_WQ_VEC_REG_BYTES = 256;
     // Match the low-level UB arena. W8 and split-M results share [80KB, 240KB)
     // in separate phases; the VCV handoff protects the transition.
-    static constexpr uint64_t MTE2_SLOT_NUM = 4;
-    static constexpr uint64_t W8_SLOT_NUM = 4;
-    static constexpr uint64_t W4_TOTAL_SIZE = 80 * GMM_FR_WQ_UB_KB;
-    static constexpr uint64_t W4_SLOT_SIZE = W4_TOTAL_SIZE / MTE2_SLOT_NUM;
-    static constexpr uint64_t W8_BASE_OFFSET = W4_TOTAL_SIZE;
+    static constexpr uint64_t MTE2_SLOT_NUM = static_cast<uint64_t>(QUADRUPLE_BUFFER_COUNT);
+    static constexpr uint64_t W8_SLOT_NUM = Detail::WqgmmMxPrologueUbLayout::W8_SLOT_COUNT;
+    static constexpr uint64_t W8_BASE_OFFSET = Detail::WqgmmMxPrologueUbLayout::W4_BYTES;
+    static constexpr uint64_t W4_SLOT_SIZE = W8_BASE_OFFSET / MTE2_SLOT_NUM;
     static constexpr uint64_t W8_TOTAL_SIZE = 160 * GMM_FR_WQ_UB_KB;
     static constexpr uint64_t W8_ROW_PITCH = GMM_FR_WQ_VEC_REG_BYTES * W8_SLOT_NUM;
     static constexpr uint64_t BIAS_IN_OFFSET = W8_BASE_OFFSET + W8_TOTAL_SIZE;
@@ -207,8 +213,7 @@ private:
             if (isWeightL2Disable) {
                 gmSliceTensor.set_l2_cache_hint(asc::te::cache_mode::disable);
             }
-            const auto w4Layout = asc::te::make_frame_layout<asc::te::zn_layout_ptn,
-                                                             AscendC::Std::Int<asc::te::c0_element<OutType>>>(
+            const auto w4Layout = asc::te::make_frame_layout<asc::te::zn_layout_ptn, AscendC::Std::Int<WEIGHT_C0>>(
                 static_cast<int64_t>(mte2RealK), static_cast<int64_t>(nL1Size));
             auto w4Tensor = asc::te::make_tensor(
                 asc::te::make_mem_ptr<asc::te::location::ub, InType>(W4_SLOT_SIZE * w4Slot), w4Layout);
@@ -244,8 +249,7 @@ private:
     {
         WaitFlag<HardEvent::MTE3_V>(GMM_FR_WQ_EV_MTE3_TO_V + (computeLoopIdx_ & (W8_SLOT_NUM - 1)));
         const uint64_t w4Slot = mte2LoopIdx_ & (MTE2_SLOT_NUM - 1);
-        const auto w4Layout = asc::te::make_frame_layout<asc::te::zn_layout_ptn,
-                                                         AscendC::Std::Int<asc::te::c0_element<OutType>>>(
+        const auto w4Layout = asc::te::make_frame_layout<asc::te::zn_layout_ptn, AscendC::Std::Int<WEIGHT_C0>>(
             static_cast<int64_t>(mte2RealK), static_cast<int64_t>(nL1Size));
         auto w4Tensor = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::ub, InType>(W4_SLOT_SIZE * w4Slot), w4Layout);
@@ -367,8 +371,8 @@ private:
  * groups. AIC: MMAD + fixpipe. AIV: weight prologue (deferred epilogue), output init.
  */
 template <class ProblemShape_, class BlockMmad_, class BlockScheduler_, class BlockPrologue_, class BlockEpilogue_,
-          class BlockOutputInit_>
-class GmmWqgmmMxFinalizeRoutingKernel {
+          class BlockOutputInit_, bool ActivationQuant_ = false>
+class GmmWeightQuantMxEpilogueKernel {
 private:
     // Preserve the low-level M partition; output temporarily reuses the W8 arena.
     static constexpr uint64_t GMM_FR_WQ_M_L1 = 256;
@@ -383,7 +387,6 @@ private:
     static constexpr uint64_t BIAS_L1_SINGLE_BUF_SIZE = 4 * 1024;
     static constexpr uint64_t GMM_FR_WQ_FIXPIPE_READY_FLAG = 2;
     static constexpr uint64_t GMM_FR_WQ_OUTPUT_FREE_FLAG = 3;
-    static constexpr uint64_t GMM_FR_WQ_UB_KB = 1024;
 
 public:
     using ProblemShape = ProblemShape_;
@@ -422,7 +425,7 @@ public:
         uint32_t hasBias;
     };
 
-    __aicore__ inline GmmWqgmmMxFinalizeRoutingKernel() = default;
+    __aicore__ inline GmmWeightQuantMxEpilogueKernel() = default;
     __aicore__ inline void operator()(const Params& params) { Run(params); }
 
 private:
@@ -438,7 +441,7 @@ private:
     };
 
     struct EpilogueContext {
-        const GmmWqgmmMxFinalizeRoutingKernel& kernel;
+        const GmmWeightQuantMxEpilogueKernel& kernel;
         BlockEpilogue& blockEpilogue;
         uint64_t nSize;
         uint64_t kSize;
@@ -452,21 +455,16 @@ private:
             }
             kernel.ReleaseOutputArena();
             kernel.WaitFixpipeReady();
-            blockEpilogue(
-                typename BlockEpilogue::ProblemShape{0, static_cast<int64_t>(nSize), static_cast<int64_t>(kSize)},
-                typename BlockEpilogue::BlockShape{static_cast<int64_t>(pendingTile.mSize),
-                                                   static_cast<int64_t>(pendingTile.nSize), 0, 0},
-                typename BlockEpilogue::BlockCoord{static_cast<int64_t>(pendingTile.nOffset), 0, 0, 0,
-                                                   static_cast<int64_t>(pendingTile.mOffset),
-                                                   static_cast<int64_t>(pendingTile.mOffset)},
-                typename BlockEpilogue::BlockCoord{0, 0, 0, 0, static_cast<int64_t>(pendingTile.groupMOffset),
-                                                   static_cast<int64_t>(pendingTile.groupMOffset)});
+            kernel.RunTileEpilogue(blockEpilogue, nSize, kSize, pendingTile.mSize, pendingTile.nSize,
+                                   pendingTile.mOffset, pendingTile.nOffset, pendingTile.groupMOffset);
             hasPendingTile = false;
         }
 
         __aicore__ inline void PrefetchAndProcessPendingTile(const TileInfo& currentTile)
         {
-            blockEpilogue.PrefetchRoutingMetadata(currentTile.mSize, currentTile.mOffset, currentTile.groupMOffset);
+            if constexpr (!ActivationQuant_) {
+                blockEpilogue.PrefetchRoutingMetadata(currentTile.mSize, currentTile.mOffset, currentTile.groupMOffset);
+            }
             ProcessPendingTile();
         }
     };
@@ -569,12 +567,23 @@ private:
         BlockEpilogue blockEpilogue;
         BlockMmad blockMmad{MakeMmadParams(params.hasBias != 0)};
         BlockOutputInit outputInit{};
+        auto epilogueParams = params.epilogue;
 
         if ASCEND_IS_AIV {
-            blockEpilogue.Init(params.epilogue);
-            outputInit(params.outputInit);
+            if constexpr (ActivationQuant_) {
+                using UbLayout = Detail::WqgmmMxPrologueUbLayout;
+                epilogueParams.inputUbOffset = UbLayout::W4_BYTES;
+                epilogueParams.inputScale = Tile::MX_WEIGHT_CONVERSION_SCALE;
+                epilogueParams.shareOutputUb = true;
+                blockEpilogue.Init(epilogueParams);
+            } else {
+                blockEpilogue.Init(params.epilogue);
+                outputInit(params.outputInit);
+            }
         }
-        AscendC::SyncAll();
+        if constexpr (!ActivationQuant_) {
+            AscendC::SyncAll();
+        }
         // Seed weight-buffer events only after output initialization has drained its DMA events.
         BlockPrologue blockPrologue(params.hasBias != 0);
 
@@ -608,10 +617,10 @@ private:
                                           static_cast<uint64_t>(groupIdx) * ((nSize * kSize) >> 1U);
             __gm__ ScaleBType* groupScaleBGm = reinterpret_cast<__gm__ ScaleBType*>(params.mmad.scaleBGmAddr) +
                                                static_cast<uint64_t>(groupIdx) * nSize * scaleKSize;
-            __gm__ BiasType* groupBiasGm = reinterpret_cast<__gm__ BiasType*>(params.mmad.biasGmAddr) +
-                                           static_cast<uint64_t>(groupIdx) * nSize;
-            if (params.hasBias == 0) {
-                groupBiasGm = reinterpret_cast<__gm__ BiasType*>(params.prologue.ptrB);
+            __gm__ BiasType* groupBiasGm = reinterpret_cast<__gm__ BiasType*>(params.prologue.ptrB);
+            if (params.hasBias != 0) {
+                groupBiasGm = reinterpret_cast<__gm__ BiasType*>(params.mmad.biasGmAddr) +
+                              static_cast<uint64_t>(groupIdx) * nSize;
             }
             const uint64_t nAlign = CeilAlign(nSize, static_cast<uint64_t>(BLOCK_CUBE));
             const auto weightLayout = MakeLayoutB{}(static_cast<int64_t>(kSize), static_cast<int64_t>(nAlign));
@@ -681,16 +690,36 @@ private:
         }
     }
 
+    __aicore__ inline void RunTileEpilogue(BlockEpilogue& epilogue, uint64_t n, uint64_t k, uint64_t m, uint64_t tileN,
+                                           uint64_t row, uint64_t column, uint64_t groupRow) const
+    {
+        if constexpr (ActivationQuant_) {
+            const int64_t scaleN = CeilDiv(n, MXFP_DIVISOR_SIZE) * MXFP_MULTI_BASE_SIZE;
+            epilogue.UpdateNextProblem({static_cast<int64_t>(m), static_cast<int64_t>(n), static_cast<int64_t>(k), 0});
+            epilogue.UpdateGlobalAddr({static_cast<int64_t>(groupRow * n), static_cast<int64_t>(groupRow * scaleN)});
+            epilogue({static_cast<int64_t>(m), static_cast<int64_t>(tileN), 0, 0},
+                     {static_cast<int64_t>(row * n + column),
+                      static_cast<int64_t>(row * scaleN + column / MXFP_DIVISOR_SIZE * MXFP_MULTI_BASE_SIZE)});
+        } else {
+            epilogue(typename BlockEpilogue::ProblemShape{0, static_cast<int64_t>(n), static_cast<int64_t>(k)},
+                     typename BlockEpilogue::BlockShape{static_cast<int64_t>(m), static_cast<int64_t>(tileN), 0, 0},
+                     typename BlockEpilogue::BlockCoord{static_cast<int64_t>(column), 0, 0, 0,
+                                                        static_cast<int64_t>(row), static_cast<int64_t>(row)},
+                     typename BlockEpilogue::BlockCoord{0, 0, 0, 0, static_cast<int64_t>(groupRow),
+                                                        static_cast<int64_t>(groupRow)});
+        }
+    }
+
     __aicore__ inline auto MakeFixpipeUbTensor(uint64_t mRows, uint64_t nCols)
     {
-        constexpr uint64_t FIXPIPE_BASE = 80 * GMM_FR_WQ_UB_KB;
         // Mirror the MX finalize-routing GetAccumulatorTensor contract: an NDExt frame layout
         // whose row pitch is 32-element aligned, consumed by copy_l0c_to_ub with split-M.
-        const uint64_t copyRows = CeilAlign(mRows, static_cast<uint64_t>(2));
+        const uint64_t copyRows = CeilAlign(mRows, static_cast<uint64_t>(EVEN_NUMBER));
         const uint64_t copyCols = Blaze::Gemm::Align32(nCols);
         const auto layout = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(static_cast<int64_t>(copyRows),
                                                                                    static_cast<int64_t>(copyCols));
-        return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, float>(FIXPIPE_BASE), layout);
+        return asc::te::make_tensor(
+            asc::te::make_mem_ptr<asc::te::location::ub, float>(Detail::WqgmmMxPrologueUbLayout::W4_BYTES), layout);
     }
 
     __aicore__ inline void CalcKBlock(uint64_t m, uint64_t n, bool hasBias, uint64_t& ka, uint64_t& kb,
@@ -711,6 +740,11 @@ private:
     int64_t preOffset_{0};
     uint32_t groupListType_{0};
 };
+
+// Preserve the original finalize-routing entry; other MX epilogues reuse the same scheduler.
+template <class ProblemShape, class BlockMmad, class Scheduler, class Prologue, class Epilogue, class OutputInit>
+using GmmWqgmmMxFinalizeRoutingKernel = GmmWeightQuantMxEpilogueKernel<ProblemShape, BlockMmad, Scheduler, Prologue,
+                                                                       Epilogue, OutputInit>;
 
 } // namespace Kernel
 } // namespace Gemm
