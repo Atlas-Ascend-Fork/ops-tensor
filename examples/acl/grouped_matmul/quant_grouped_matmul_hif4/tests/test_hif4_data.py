@@ -30,6 +30,8 @@ from run_case import build_args, get_section_entries, load_conf
 from verify_grouped_weight_antiquant import OUTPUT_DTYPES, verify
 
 GROUPED = Path(__file__).resolve().parents[2]
+NZ_N_BLOCK_SIZE = 16
+MX_K_BLOCK_SIZE = 64
 
 
 def unpack_hif4(path):
@@ -85,9 +87,19 @@ def reconstruct(row, folder):
     b = unpack_hif4(folder / "input_b.bin")
     if mixed:
         b = (
-            b.reshape(e, k // 64, n // 16, 16, 64)
+            b.reshape(
+                e,
+                s,
+                (n + NZ_N_BLOCK_SIZE - 1) // NZ_N_BLOCK_SIZE,
+                NZ_N_BLOCK_SIZE,
+                MX_K_BLOCK_SIZE,
+            )
             .transpose(0, 2, 3, 1, 4)
-            .reshape(e, n, k)
+            .reshape(
+                e,
+                ((n + NZ_N_BLOCK_SIZE - 1) // NZ_N_BLOCK_SIZE) * NZ_N_BLOCK_SIZE,
+                s * MX_K_BLOCK_SIZE,
+            )[:, :n, :k]
             .transpose(0, 2, 1)
         )
     elif split_k:
@@ -238,7 +250,10 @@ class Hif4DataTest(unittest.TestCase):
             {"group_list": "8;8"},
             {"bias_dtype": "float16"},
             {"mode": "mxa8hif4"},
-            {"mode": "mxa8hif4", "layout": "nz", "k": 130},
+            {"mode": "mxa8hif4", "layout": "nz", "k": 129},
+            {"mode": "mxa8hif4", "layout": "nz", "k": 0},
+            {"mode": "mxa8hif4", "layout": "nz", "n": 0},
+            {"mode": "mxa8hif4", "layout": "nz", "k": 2, "n": 1},
             {"mode": "mxa8hif4", "layout": "nz", "bias_dtype": "bfloat16"},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):

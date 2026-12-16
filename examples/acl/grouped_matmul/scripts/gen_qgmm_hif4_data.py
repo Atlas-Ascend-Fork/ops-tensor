@@ -18,6 +18,12 @@ import numpy as np
 from gen_data import OUTPUT_DTYPE_MAP, TYPE_INFO, _format_weight, _pack_fp4
 from gen_wqgmm_mx_a8w4_data import parse_group_list
 
+FP4_ELEMENTS_PER_BYTE = 2
+MX_AMBIGUOUS_WEIGHT_K = 2
+MIN_MXA8HIF4_K = 2
+MIN_HIF4_K = 4
+SINGLE_COLUMN_COUNT = 1
+
 # HiF4's payload is signed E1M2. Ea (E6M2, bias 48), Eb and Ec are in the scale.
 HIF4_CODES = np.array([2, 4, 6, 7, 10, 12, 14, 15], np.uint8)
 HIF4_VALUES = np.array([0.5, 1, 1.5, 1.75, -0.5, -1, -1.5, -1.75], np.float32)
@@ -54,14 +60,18 @@ def validate(args):
         1 <= args.groups <= 1024
         and 1 <= args.m <= 1048576
         and 1 <= args.n <= 4096
-        and 4 <= args.k <= 8192
-        and args.k % 2 == 0
+        and (MIN_MXA8HIF4_K if args.mode == "mxa8hif4" else MIN_HIF4_K)
+        <= args.k
+        <= 8192
+        and args.k % FP4_ELEMENTS_PER_BYTE == 0
     ):
         raise ValueError("invalid HiF4 example dimensions")
     if args.mode == "mxa8hif4":
-        if args.layout != "nz" or args.k % 64 or args.n % 64:
+        if args.layout != "nz" or (
+            args.k == MX_AMBIGUOUS_WEIGHT_K and args.n == SINGLE_COLUMN_COUNT
+        ):
             raise ValueError(
-                "MxA8HiF4 requires transposed NZ weights and K/N multiples of 64"
+                "MxA8HiF4 requires transposed NZ weights and excludes K=2, N=1"
             )
     elif args.bias_dtype != "none" or args.layout not in ("nn", "nt", "tn"):
         raise ValueError("HiF4@HiF4 requires NN/NT/TN and no bias")

@@ -28,6 +28,8 @@ constexpr uint32_t SCALE_K_L1_WINDOW = 4096;
 constexpr size_t SCALE_K_PAIR = 64;
 constexpr size_t SCALE_PAIR_ELEMENTS = 2;
 constexpr size_t FP4_PER_BYTE = 2;
+constexpr int64_t AMBIGUOUS_WEIGHT_K = 2;
+constexpr int64_t SINGLE_WEIGHT_COLUMN = 1;
 
 template <typename BiasType>
 __global__ __aicore__ void QgmmMxA8w4Kernel(GM_ADDR a, GM_ADDR b, GM_ADDR scaleA, GM_ADDR scaleB, GM_ADDR bias,
@@ -159,9 +161,10 @@ CaseConfig ParseConfig(char** argv)
                  argv[10]};
     const bool validBias = c.biasDtype == "none" || c.biasDtype == "float16" || c.biasDtype == "bfloat16" ||
                            c.biasDtype == "float32";
+    const bool ambiguousWeightShape = c.k == AMBIGUOUS_WEIGHT_K && c.n == SINGLE_WEIGHT_COLUMN;
     if (c.groups <= 0 || c.groups > 1024 || c.m <= 0 || c.m > 1048576 || c.n <= 0 || c.n > 4096 || c.k <= 0 ||
-        c.k > 4096 || c.k % FP4_PER_BYTE != 0 || !validBias || (c.listType != 0 && c.listType != 1) ||
-        (c.dbL0C != 1 && c.dbL0C != 2)) {
+        c.k > 4096 || c.k % FP4_PER_BYTE != 0 || ambiguousWeightShape || !validBias ||
+        (c.listType != 0 && c.listType != 1) || (c.dbL0C != 1 && c.dbL0C != 2)) {
         throw std::invalid_argument("invalid MXA8W4 example configuration");
     }
     return c;

@@ -26,6 +26,9 @@ constexpr uint32_t K_L1_WINDOW = 4 * MAX_BASE_K;
 constexpr uint32_t SCALE_K_L1_WINDOW = 2048;
 constexpr size_t SCALE_K_PAIR = 64;
 constexpr size_t FP4_PER_BYTE = 2;
+static constexpr int64_t SINGLE_COLUMN_COUNT = 1;
+static constexpr int64_t MX_AMBIGUOUS_WEIGHT_K = 2;
+static constexpr int64_t MIN_MXA8HIF4_K = 2;
 
 template <typename CType>
 __global__ __aicore__ void MxA8Hif4Kernel(GM_ADDR a, GM_ADDR b, GM_ADDR scaleA, GM_ADDR scaleB, GM_ADDR bias, GM_ADDR c,
@@ -161,9 +164,9 @@ CaseConfig ParseConfig(char** argv)
                  argv[12]};
     const bool validOutput = c.outputDtype == "float16" || c.outputDtype == "bfloat16";
     const bool validBias = c.biasDtype == "none" || c.biasDtype == c.outputDtype;
-    const bool validLayout = c.layout == "nz" && c.k % 64 == 0 && c.n % 64 == 0;
-    if (c.groups <= 0 || c.groups > 1024 || c.m <= 0 || c.m > 1048576 || c.n <= 0 || c.n > 4096 || c.k < 4 ||
-        c.k > 8192 || c.k % FP4_PER_BYTE != 0 || !validBias || !validOutput || !validLayout ||
+    const bool validLayout = c.layout == "nz" && !(c.k == MX_AMBIGUOUS_WEIGHT_K && c.n == SINGLE_COLUMN_COUNT);
+    if (c.groups <= 0 || c.groups > 1024 || c.m <= 0 || c.m > 1048576 || c.n <= 0 || c.n > 4096 ||
+        c.k < MIN_MXA8HIF4_K || c.k > 8192 || c.k % FP4_PER_BYTE != 0 || !validBias || !validOutput || !validLayout ||
         (c.listType != 0 && c.listType != 1) || (c.dbL0C != 1 && c.dbL0C != 2)) {
         throw std::invalid_argument("invalid HiF4 example configuration");
     }
@@ -194,7 +197,7 @@ template <typename CType>
 void RunCase(const CaseConfig& config, aclrtStream stream)
 {
     const size_t m = config.m, n = config.n, k = config.k, e = config.groups;
-    const size_t scaleK = k / SCALE_K_PAIR;
+    const size_t scaleK = (k + SCALE_K_PAIR - 1) / SCALE_K_PAIR;
     const size_t bGroup = CeilAlign<size_t>(k, Blaze::Gemm::C0_SIZE_B4) *
                           CeilAlign<size_t>(n, Blaze::Gemm::BLOCK_CUBE) / FP4_PER_BYTE;
     const size_t outputBytes = m * n * sizeof(CType);

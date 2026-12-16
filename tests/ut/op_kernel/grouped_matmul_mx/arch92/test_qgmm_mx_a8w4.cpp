@@ -142,6 +142,17 @@ void CheckOutput(const OutputType* actual, const QGMMUT::QgmmTilingData& t, cons
 }
 
 template <class BiasType_>
+void LaunchKernel(const CaseBuffers& buffers, bool hasBias)
+{
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+    auto entry = qgmm_mx_kernel_entry<fp8_e4m3fn_t, fp4x2_e2m1_t, float, BiasType_, asc::te::nd_ext_layout_ptn,
+                                      asc::te::zn_layout_ptn>;
+    ASSERT_TRUE(KERNEL_RUN_KF(entry, BLOCK_NUM, buffers.a.Get(), buffers.b.Get(), buffers.scaleA.Get(),
+                              buffers.scaleB.Get(), hasBias ? buffers.bias.Get() : nullptr, buffers.c.Get(),
+                              buffers.groupList.Get(), buffers.tiling.Get()));
+}
+
+template <class BiasType_>
 void RunCase(const std::vector<int64_t>& groupM, int64_t n, int64_t k, bool hasBias, uint8_t groupListType,
              uint8_t dbL0C)
 {
@@ -149,13 +160,65 @@ void RunCase(const std::vector<int64_t>& groupM, int64_t n, int64_t k, bool hasB
     const auto t = MakeTiling(groupM, n, k, hasBias, groupListType, dbL0C);
     CaseBuffers buffers(t, sizeof(BiasType_));
     ASSERT_NO_FATAL_FAILURE(PrepareInputs<BiasType_>(buffers, t, groupM));
-    AscendC::SetKernelMode(KernelMode::MIX_MODE);
-    auto entry = qgmm_mx_kernel_entry<fp8_e4m3fn_t, fp4x2_e2m1_t, float, BiasType_, asc::te::nd_ext_layout_ptn,
-                                      asc::te::zn_layout_ptn>;
-    ASSERT_TRUE(KERNEL_RUN_KF(entry, BLOCK_NUM, buffers.a.Get(), buffers.b.Get(), buffers.scaleA.Get(),
-                              buffers.scaleB.Get(), hasBias ? buffers.bias.Get() : nullptr, buffers.c.Get(),
-                              buffers.groupList.Get(), buffers.tiling.Get()));
+    ASSERT_NO_FATAL_FAILURE(LaunchKernel<BiasType_>(buffers, hasBias));
     CheckOutput(reinterpret_cast<const float*>(buffers.c.Get()), t, groupM);
+}
+
+TEST(QgmmMxA8W4KernelTest, KAndNTailsWithEmptyExpert)
+{
+    constexpr int64_t N = 71;
+    constexpr int64_t K = 66;
+    constexpr int64_t SCALE_GROUP = SCALE_K_PAIR / SCALE_PAIR_ELEMENTS;
+    constexpr int64_t N0 = Blaze::Gemm::BLOCK_CUBE;
+    constexpr int64_t K0 = Blaze::Gemm::C0_SIZE_B4;
+    constexpr int64_t PADDED_N = (N + N0 - 1) / N0 * N0;
+    const std::vector<int64_t> groupM = {1, 0, 66};
+    const auto t = MakeTiling(groupM, N, K, true, 0, 2);
+    CaseBuffers buffers(t, sizeof(bfloat16_t));
+    ASSERT_NO_FATAL_FAILURE(PrepareInputs<bfloat16_t>(buffers, t, groupM));
+
+    // E2M1 codes and their exact values. Distinguish the seven tail columns from the first N tile.
+    constexpr std::array<uint8_t, 8> packed = {0x22, 0x44, 0x55, 0x66, 0xaa, 0xcc, 0xdd, 0xee};
+    constexpr std::array<float, 8> values = {1, 2, 3, 4, -1, -2, -3, -4};
+    constexpr size_t SCALE_PERIOD = 8;
+    std::vector<float> golden(t.groupNum * N);
+    for (size_t g = 0; g < groupM.size(); ++g) {
+        auto* weight = buffers.b.Get() + g * buffers.bGroupBytes;
+        for (int64_t col = 0; col < N; ++col) {
+            const size_t column = g * N + col;
+            const size_t pattern = g + col + col / BASE_N;
+            auto* scale = buffers.scaleB.Get() + column * buffers.scaleK;
+            for (size_t s = 0; s < buffers.scaleK; ++s) {
+                scale[s] = static_cast<uint8_t>(E8M0_ONE_BITS + (pattern + s) % SCALE_PERIOD);
+            }
+            // A and scaleA are one. Bias is g + 1, including the slot for the empty expert.
+            float expected = static_cast<float>(g + 1);
+            for (int64_t ki = 0; ki < K; ++ki) {
+                const size_t index = (pattern + ki / K0) % packed.size();
+                // ZN [K1, N1, N0, K0]. Only overwrite logical pairs, leaving nonzero padding intact.
+                if (ki % FP4_ELEMENTS_PER_BYTE == 0) {
+                    const int64_t pos = (ki / K0 * PADDED_N + col) * K0 + ki % K0;
+                    weight[pos / FP4_ELEMENTS_PER_BYTE] = packed[index];
+                }
+                const int exponent = (pattern + ki / SCALE_GROUP) % SCALE_PERIOD;
+                expected += values[index] * static_cast<float>(1U << exponent);
+            }
+            golden[column] = expected;
+        }
+    }
+
+    ASSERT_NO_FATAL_FAILURE(LaunchKernel<bfloat16_t>(buffers, true));
+    const auto* actual = reinterpret_cast<const float*>(buffers.c.Get());
+    int64_t rowOffset = 0;
+    for (size_t g = 0; g < groupM.size(); ++g) {
+        for (int64_t row = 0; row < groupM[g]; ++row) {
+            for (int64_t col = 0; col < N; ++col) {
+                ASSERT_FLOAT_EQ(actual[(rowOffset + row) * N + col], golden[g * N + col])
+                    << "group=" << g << " row=" << row << " col=" << col;
+            }
+        }
+        rowOffset += groupM[g];
+    }
 }
 
 class GroupedMatmulMxSingleAivTest : public testing::Test {

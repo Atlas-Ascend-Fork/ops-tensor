@@ -27,6 +27,8 @@ from gen_wqgmm_mx_a8w4_data import (
 
 FP4_C0 = 64
 SCALE_K_PAIR = 2 * MX_GROUP_SIZE
+AMBIGUOUS_WEIGHT_K = 2
+SINGLE_WEIGHT_COLUMN = 1
 
 
 def generate(args):
@@ -36,6 +38,7 @@ def generate(args):
         and 1 <= args.n <= 4096
         and 2 <= args.k <= 4096
         and args.k % 2 == 0
+        and not (args.k == AMBIGUOUS_WEIGHT_K and args.n == SINGLE_WEIGHT_COLUMN)
     ):
         raise ValueError("invalid MXA8W4 example dimensions")
     group_list, lengths = parse_group_list(
