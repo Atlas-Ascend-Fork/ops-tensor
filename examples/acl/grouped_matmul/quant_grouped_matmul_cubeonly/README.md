@@ -12,10 +12,11 @@
 
 ## 支持场景
 
-当前样例覆盖简单 INT8/FP8 场景：
+当前样例覆盖 INT8、FP8 和 HiFloat8 场景：
 
 - INT8 × INT8 → FP16，可选 INT32 bias；
 - FP8 E4M3 × FP8 E4M3 → FP32；
+- HiFloat8 × HiFloat8 → HiFloat8，支持 M 分组、ND 权重和单个 FP32 专家合并乘数；
 - PERTENSOR / PERCHANNEL / double-scale；
 - Weight 支持 ND / DN / NZ / ZN；
 - M 轴分组（`groupType=0`）；
@@ -70,3 +71,13 @@ grouped_matmul/
 CSV 的 `cType` 同时控制数据生成、Kernel 输出类型和校验器。INT8 输入支持示例输出 FP16/BF16，FP8 输入支持 FP32/BF16；BF16 golden 直接从计算结果转换为 `ml_dtypes.bfloat16`，不经过 FP16。
 
 与同仓 MX 校验器一致：FP16/BF16 的单点绝对误差阈值和超阈值点占比阈值均为 `1e-3`，FP32 均为 `1e-4`。非有限值计为错误点；错误比例大于阈值时失败，等于阈值时通过。CPU 冒烟测试不代表 NPU 数值精度验证。
+
+HiFloat8 用例使用 ND 权重，并通过 `scale_b.bin` 为每个专家传入一个 FP32 合并乘数。参考输出和 NPU 输出按原始 HiFloat8 字节比较。
+
+### HiFloat8 device regression
+
+Run from the repository root on Ascend 950 with CANN configured. The example runner compares `npu_out.bin` with `golden_c.bin` byte for byte.
+
+```bash
+python3 tests/ut/op_kernel/quant_grouped_matmul/test_qgmm_cube_example.py --device
+```

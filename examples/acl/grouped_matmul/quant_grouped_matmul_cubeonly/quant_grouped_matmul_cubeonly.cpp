@@ -382,6 +382,11 @@ int DispatchLayoutB(const CubeConfig& cfg)
     if (cfg.layoutB != "nd" && cfg.layoutB != "dn" && cfg.layoutB != "nz" && cfg.layoutB != "zn") {
         return 2;
     }
+    if (cfg.aType == "hifloat8" && cfg.bType == "hifloat8" && cfg.cType == "hifloat8" && cfg.x2ScaleType == "float" &&
+        cfg.layoutB == "nd" && cfg.isBias == 0 && cfg.x1QuantMode == QM_DEFAULT && cfg.x2QuantMode == QM_PERTENSOR) {
+        RunTypedCase<hifloat8_t, hifloat8_t, hifloat8_t, float, float, NdLayout>(cfg);
+        return 0;
+    }
     const bool bf16 = cfg.cType == "bf16" || cfg.cType == "bfloat16";
     const bool int8Input = (cfg.aType == "int8" || cfg.aType == "int8_t") &&
                            (cfg.bType == "int8" || cfg.bType == "int8_t");

@@ -93,11 +93,16 @@ private:
                                       AscendC::Std::tuple<bfloat16_t, int32_t>, AscendC::Std::tuple<int8_t, int32_t>,
                                       AscendC::Std::tuple<int32_t, int32_t>>,
         "QGMM Cube INT8xINT8 requires CType FP16/BF16/INT8/INT32 and BiasType INT32.");
+    static constexpr bool QUANTIZE_HIFLOAT8 =
+
+        IS_HIFLOAT8_INPUT && AscendC::Std::is_same_v<OutputBiasTypePair, AscendC::Std::tuple<hifloat8_t, float>>;
     static_assert(
-        !(IS_HIFLOAT8_INPUT || IS_FP8_INPUT) ||
+        !(IS_HIFLOAT8_INPUT || IS_FP8_INPUT) || QUANTIZE_HIFLOAT8 ||
             AscendC::Std::is_one_of_v<OutputBiasTypePair, AscendC::Std::tuple<half, float>,
                                       AscendC::Std::tuple<bfloat16_t, float>, AscendC::Std::tuple<float, float>>,
-        "QGMM Cube HIFLOAT8/FP8 requires CType FP16/BF16/FP32 and BiasType FLOAT.");
+        "QGMM Cube requires FP16/BF16/FP32 output, or HiFloat8 output with HiFloat8 inputs, and FLOAT bias type.");
+    static_assert(!QUANTIZE_HIFLOAT8 || AscendC::Std::is_same_v<ScaleGmType, float>,
+                  "QGMM Cube HiFloat8 output requires FP32 scales.");
     static_assert(AscendC::Std::is_one_of_v<ScaleGmType, uint64_t, int64_t, bfloat16_t, float>,
                   "QGMM Cube only supports UINT64/INT64/BF16/FLOAT ScaleGmType.");
     static_assert(!ENABLE_INPLACE_ADD || (IS_HIFLOAT8_INPUT && AscendC::Std::is_same_v<CType, float> &&
@@ -233,6 +238,14 @@ private:
         }
         if (params.gmmParams.groupNum == 0) {
             return;
+        }
+        if constexpr (QUANTIZE_HIFLOAT8) {
+            if (params.gmmParams.groupType != GMM_CUBE_SPLIT_M || params.groupListGmAddr == nullptr ||
+                params.mmadParams.scaleBGmAddr == nullptr ||
+                params.gmmParams.x1QuantMode != static_cast<uint32_t>(QuantMode::DEFAULT) ||
+                params.gmmParams.x2QuantMode != static_cast<uint32_t>(QuantMode::PERTENSOR_MODE)) {
+                return;
+            }
         }
         Init(params);
         const int64_t groupListLength = groupType_ == GMM_CUBE_NO_SPLIT ?

@@ -19,6 +19,13 @@ import ml_dtypes
 
 MX = ml_dtypes.float8_e4m3fn
 FIXPIPE_SCALE_ONE = np.uint64(0x000040003F800000)
+SPARSE_GROUP_LIST_TYPE = 2
+SPARSE_GROUP_LIST_ENTRY_WIDTH = 2
+HIFLOAT8_UNIT_DOT_TERMS = 2
+HIFLOAT8_SCALE_PATTERN_PERIOD = 2
+HIFLOAT8_HALF_CODE = 0x18
+HIFLOAT8_ONE_CODE = 0x08
+HIFLOAT8_SECOND_EXPERT_SCALE = 0.5
 
 
 def align_up(value, alignment):
@@ -27,10 +34,10 @@ def align_up(value, alignment):
 
 def parse_group_list(text, group_num, m, list_type):
     values = np.asarray([int(item) for item in text.split(";")], dtype=np.int64)
-    if list_type == 2:
-        if values.size != group_num * 2:
+    if list_type == SPARSE_GROUP_LIST_TYPE:
+        if values.size != group_num * SPARSE_GROUP_LIST_ENTRY_WIDTH:
             raise ValueError("sparse group-list must contain e index/length pairs")
-        pairs = values.reshape(group_num, 2)
+        pairs = values.reshape(group_num, SPARSE_GROUP_LIST_ENTRY_WIDTH)
         if sorted(pairs[:, 0].tolist()) != list(range(group_num)):
             raise ValueError(
                 "sparse group-list indices must be a permutation of [0, e)"
@@ -90,6 +97,58 @@ def generate(args):
     per_channel = x2 in ("perchannel", "per_channel", "2")
     is_int8 = dtype in ("int8", "int8_t")
     is_fp8 = dtype in ("fp8_e4m3", "fp8_e4m3fn", "fp8_e4m3fn_t")
+
+    if dtype == "hifloat8":
+        if (
+            args.k < HIFLOAT8_UNIT_DOT_TERMS
+            or args.is_bias
+            or args.layout_b != "nd"
+            or per_channel
+            or x1 not in ("default", "0")
+            or x2 not in ("pertensor", "per_tensor", "1")
+            or args.output_dtype not in (None, "hifloat8")
+        ):
+            raise ValueError(
+                f"HiFloat8 requires K >= {HIFLOAT8_UNIT_DOT_TERMS}, ND weight, no bias and one combined expert scale"
+            )
+        group_list = parse_group_list(
+            args.group_list, group_num, args.m, args.group_list_type
+        )
+        a = np.zeros((total_m, args.k), np.uint8)
+        a[:, :HIFLOAT8_UNIT_DOT_TERMS] = HIFLOAT8_HALF_CODE
+        b = np.full((group_num, args.k, args.n), HIFLOAT8_ONE_CODE, np.uint8)
+        even_expert = np.arange(group_num) % HIFLOAT8_SCALE_PATTERN_PERIOD == 0
+        scale = np.where(even_expert, 1.0, HIFLOAT8_SECOND_EXPERT_SCALE).astype(
+            np.float32
+        )
+        codes = np.where(even_expert, HIFLOAT8_ONE_CODE, HIFLOAT8_HALF_CODE).astype(
+            np.uint8
+        )
+        if args.group_list_type == SPARSE_GROUP_LIST_TYPE:
+            expert_ids, lengths = group_list.reshape(
+                group_num, SPARSE_GROUP_LIST_ENTRY_WIDTH
+            ).T
+        else:
+            expert_ids = np.arange(group_num)
+            lengths = (
+                np.diff(group_list, prepend=0)
+                if args.group_list_type == 0
+                else group_list
+            )
+        golden = np.broadcast_to(
+            np.repeat(codes[expert_ids], lengths)[:, None], (total_m, args.n)
+        )
+        for name, data in {
+            "input_a": a,
+            "input_b": b,
+            "scale_a": np.zeros(0, np.float32),
+            "scale_b": scale,
+            "bias": np.zeros((group_num, args.n), np.float32),
+            "group_list": group_list,
+            "golden_c": golden,
+        }.items():
+            data.tofile(os.path.join(args.output_dir, name + ".bin"))
+        return
 
     if not (is_int8 or is_fp8):
         raise ValueError("unsupported dtype")
@@ -204,9 +263,12 @@ def main():
             "fp32",
             "float32",
             "float",
+            "hifloat8",
         ],
     )
-    parser.add_argument("--dtype", choices=("int8", "fp8_e4m3"), required=True)
+    parser.add_argument(
+        "--dtype", choices=("int8", "fp8_e4m3", "hifloat8"), required=True
+    )
     parser.add_argument("--layout-b", choices=("nd", "dn", "nz", "zn"), required=True)
     parser.add_argument("--x1-quant-mode", required=True)
     parser.add_argument("--x2-quant-mode", required=True)

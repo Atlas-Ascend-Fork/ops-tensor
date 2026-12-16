@@ -36,7 +36,10 @@ def main():
     args = parser.parse_args()
 
     dtype = args.dtype.lower()
-    if dtype in ("fp16", "float16", "half"):
+    if dtype == "hifloat8":
+        np_dtype = np.uint8
+        error_ratio_tol = abs_tol = 0.0
+    elif dtype in ("fp16", "float16", "half"):
         np_dtype = np.float16
         error_ratio_tol = 1e-3
         abs_tol = 1e-3

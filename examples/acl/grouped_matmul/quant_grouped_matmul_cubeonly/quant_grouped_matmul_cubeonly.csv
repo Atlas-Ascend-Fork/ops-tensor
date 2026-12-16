@@ -10,3 +10,5 @@ int8_pertensor_nd_bias_bf16,2,16,64,64,16,64,64,64,64,0,1,1,1,0,1,1,int8,int8,bf
 int8_perchannel_nd_bf16,2,16,64,64,16,64,64,64,64,0,2,0,1,0,1,1,int8,int8,bf16,int32,uint64,nd,nd,16;16,int8
 fp8_pertensor_nd_bf16,2,16,64,64,16,64,64,64,64,0,1,0,1,0,1,1,fp8_e4m3,fp8_e4m3,bf16,float,float,nd,nd,16;16,fp8_e4m3
 fp8_double_scale_nz_bf16,2,16,64,64,16,64,64,64,64,1,1,0,1,0,1,1,fp8_e4m3,fp8_e4m3,bf16,float,float,nd,nz,16;16,fp8_e4m3
+hifloat8_combined_expert_scale,2,17,65,128,32,64,128,128,128,0,1,0,1,0,1,1,hifloat8,hifloat8,hifloat8,float,float,nd,nd,17;17,hifloat8
+hifloat8_sparse_uneven_experts,2,17,65,128,32,64,128,128,128,0,1,0,1,0,2,1,hifloat8,hifloat8,hifloat8,float,float,nd,nd,1;9;0;25,hifloat8
