@@ -237,16 +237,14 @@ __aicore__ inline void BlockEpilogueFmmWithScaleAdd<DispatchPolicy_, ElementType
 
     for (int64_t nIdx = 0; nIdx < nL1Iter; ++nIdx) {
         const int64_t tileN = nIdx + 1 == nL1Iter ? nL1 - curBaseN * nIdx : curBaseN;
-        if (localRows <= 0) {
-            // No vector work is issued for this AIV. Keep the ready/free handshake on PIPE_MTE3 so that the
-            // free flag cannot bypass a ready wait queued on another pipeline.
-            Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIC_SYNC_AIV_FLAG);
-            Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
-            continue;
-        }
         Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_V>(AIC_SYNC_AIV_FLAG);
-        ProcessTile(ubTensor, localRows, accumulatorRows, tileN, dstOffset + nIdx * curBaseN + localRowOffset * n_,
-                    stagingBaseOffset, stagingBytes, isDiagonal);
+        if (localRows > 0) {
+            ProcessTile(ubTensor, localRows, accumulatorRows, tileN, dstOffset + nIdx * curBaseN + localRowOffset * n_,
+                        stagingBaseOffset, stagingBytes, isDiagonal);
+        } else {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
+        }
         Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
     }
 }

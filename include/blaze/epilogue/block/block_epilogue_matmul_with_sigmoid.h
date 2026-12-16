@@ -127,13 +127,13 @@ __aicore__ inline void BlockEpilogueMatmulWithSigmoid<ElementType_>::operator()(
     const int64_t coordN = asc::te::get<Blaze::Gemm::MNK_N>(blockCoord);
     const int64_t batchIdx = asc::te::get<Blaze::Gemm::MNK_B>(blockCoord);
     const int64_t dstOffset = ((batchIdx * m_ + coordM + localRowOffset) * n_) + coordN;
-    if (localRows <= 0) {
-        Blaze::Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIC_SYNC_AIV_FLAG);
-        Blaze::Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
-        return;
-    }
     Blaze::Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_V>(AIC_SYNC_AIV_FLAG);
-    ProcessTile(ubTensor, localRows, accumulatorRows, curN, dstOffset);
+    if (localRows > 0) {
+        ProcessTile(ubTensor, localRows, accumulatorRows, curN, dstOffset);
+    } else {
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
+    }
     Blaze::Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
 }
 

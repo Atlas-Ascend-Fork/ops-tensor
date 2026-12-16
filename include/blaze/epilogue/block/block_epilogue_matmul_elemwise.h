@@ -212,16 +212,16 @@ __aicore__ inline void BLAZE_ELEMWISE_CLASS::operator()(const BlockShape& blockS
                 localRowOffset = subBlockIdx * halfM;
             }
             const int64_t accumulatorRows = splitM ? halfM : Blaze::Gemm::CeilAlign(tileM, SPLIT_M_ALIGN);
-            if (localRows <= 0) {
-                Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIC_SYNC_AIV_FLAG);
-                Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
-                continue;
-            }
             Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_V>(AIC_SYNC_AIV_FLAG);
-            for (int64_t nIdx = 0; nIdx < nL1Iter; ++nIdx) {
-                const int64_t tileN = nIdx + 1 == nL1Iter ? nL1 - curBaseN * nIdx : curBaseN;
-                ProcessTile(ubBase, localRows, accumulatorRows, tileN,
-                            dstOffset + mIdx * baseM * n_ + nIdx * curBaseN + localRowOffset * n_);
+            if (localRows > 0) {
+                for (int64_t nIdx = 0; nIdx < nL1Iter; ++nIdx) {
+                    const int64_t tileN = nIdx + 1 == nL1Iter ? nL1 - curBaseN * nIdx : curBaseN;
+                    ProcessTile(ubBase, localRows, accumulatorRows, tileN,
+                                dstOffset + mIdx * baseM * n_ + nIdx * curBaseN + localRowOffset * n_);
+                }
+            } else {
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
             }
             Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
         }
@@ -243,13 +243,13 @@ __aicore__ inline void BLAZE_ELEMWISE_CLASS::operator()(const BlockShape& blockS
     const int64_t accumulatorRows = splitM ? halfM : Blaze::Gemm::CeilAlign(curM, SPLIT_M_ALIGN);
     for (int64_t nIdx = 0; nIdx < nL1Iter; ++nIdx) {
         const int64_t tileN = nIdx + 1 == nL1Iter ? nL1 - curBaseN * nIdx : curBaseN;
-        if (localRows <= 0) {
-            Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIC_SYNC_AIV_FLAG);
-            Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
-            continue;
-        }
         Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_V>(AIC_SYNC_AIV_FLAG);
-        ProcessTile(ubBase, localRows, accumulatorRows, tileN, dstOffset + nIdx * curBaseN + localRowOffset * n_);
+        if (localRows > 0) {
+            ProcessTile(ubBase, localRows, accumulatorRows, tileN, dstOffset + nIdx * curBaseN + localRowOffset * n_);
+        } else {
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT);
+        }
         Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(AIV_SYNC_AIC_FLAG);
     }
 }
