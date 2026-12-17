@@ -169,8 +169,17 @@ public:
                     asc::te::copy(CopyL0C2GM.with(asc::te::l0c_to_gm_params(asc::te::unit_flag_mode::enable_update)),
                                   gmWorkspace, tensorL0C);
                 } else {
-                    asc::te::copy(CopyL0C2GM.with(asc::te::l0c_to_gm_params(asc::te::unit_flag_mode::enable_update)),
-                                  gmC, tensorL0C);
+                    if constexpr (DispatchPolicy::FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_RELU) {
+                        auto copyL0C2GMRelu = asc::te::make_copy(asc::te::copy_l0c_to_gm{},
+                                                                 Blaze::Gemm::Tile::CopyL0C2GMTraitRelu{});
+                        asc::te::copy(
+                            copyL0C2GMRelu.with(asc::te::l0c_to_gm_params(asc::te::unit_flag_mode::enable_update)), gmC,
+                            tensorL0C);
+                    } else {
+                        asc::te::copy(
+                            CopyL0C2GM.with(asc::te::l0c_to_gm_params(asc::te::unit_flag_mode::enable_update)), gmC,
+                            tensorL0C);
+                    }
                 }
             }
             abL1LoopCnt_++;
