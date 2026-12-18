@@ -30,8 +30,126 @@
 #include "blaze/gemm/kernel/kernel_grouped_matmul.h"
 
 #include "blaze/gemm/block/block_mmad_matmul_basic.h"
+#include "blaze/gemm/block/block_mmad_matmul_fixpipe_opti.h"
 #include "blaze/gemm/block/block_scheduler_grouped_matmul.h"
 #include "blaze/epilogue/block/block_epilogue_empty.h"
+
+// Include the GELU epilogue dependencies before redirecting its synchronization and copy calls.
+#include "kernel_basic_intf.h"
+#include "c_api/utils/sys_var.h"
+
+#include "blaze/epilogue/block/block_epilogue_types.h"
+#include "blaze/epilogue/tile/compute.h"
+#include "blaze/gemm/utils/common_utils.h"
+#include "blaze/gemm/utils/layout_utils.h"
+#include "blaze/gemm/utils/sync.h"
+
+namespace GMMUT {
+// Trace only GELU epilogue calls. The initial ACK and the final drain belong to GemmUniversal.
+enum class GeluEvent : uint32_t { READY, V_NOTIFY, MTE3_WAIT, COPY, ACK, UNEXPECTED };
+
+struct GeluTrace {
+    static constexpr int32_t EXPECTED_V_MTE3_EVENT_ID = 1;
+    static constexpr uint32_t TILE_COUNT = 2;
+    static constexpr uint32_t EVENT_COUNT = TILE_COUNT * 5;
+    GeluEvent events[EVENT_COUNT]{};
+    uint32_t eventCount{};
+    uint32_t copyCount{};
+    struct Copy {
+        uintptr_t ubOffset;
+        uintptr_t gmAddr;
+        int64_t rows;
+        int64_t cols;
+    } copies[TILE_COUNT]{};
+
+    void Record(GeluEvent event)
+    {
+        if (eventCount < EVENT_COUNT) {
+            events[eventCount] = event;
+        }
+        ++eventCount;
+    }
+};
+
+inline thread_local GeluTrace* geluTrace = nullptr;
+} // namespace GMMUT
+
+namespace Blaze::Gemm::Sync {
+template <uint16_t Mode, pipe_t Pipe>
+inline void ObserveGeluReady(uint16_t id)
+{
+    if (GMMUT::geluTrace != nullptr) {
+        const bool valid = Mode == SYNC_MODE_INTRA && Pipe == PIPE_V && id == FIXPIPE_AIC_READY_FLAG_BASE;
+        GMMUT::geluTrace->Record(valid ? GMMUT::GeluEvent::READY : GMMUT::GeluEvent::UNEXPECTED);
+    }
+    WaitForCube<Mode, Pipe>(id);
+}
+
+template <uint16_t Mode, pipe_t Pipe>
+inline void ObserveGeluAck(uint16_t id)
+{
+    if (GMMUT::geluTrace != nullptr) {
+        const bool valid = Mode == SYNC_MODE_INTRA && Pipe == PIPE_MTE3 && id == FIXPIPE_AIV_ACK_FLAG_BASE;
+        GMMUT::geluTrace->Record(valid ? GMMUT::GeluEvent::ACK : GMMUT::GeluEvent::UNEXPECTED);
+    }
+    NotifyCube<Mode, Pipe>(id);
+}
+} // namespace Blaze::Gemm::Sync
+
+namespace AscendC {
+template <HardEvent Event>
+inline void ObserveGeluSetFlag(int32_t id)
+{
+    if (GMMUT::geluTrace != nullptr) {
+        const bool valid = Event == HardEvent::V_MTE3 && id == GMMUT::GeluTrace::EXPECTED_V_MTE3_EVENT_ID;
+        GMMUT::geluTrace->Record(valid ? GMMUT::GeluEvent::V_NOTIFY : GMMUT::GeluEvent::UNEXPECTED);
+    }
+    SetFlag<Event>(id);
+}
+
+template <HardEvent Event>
+inline void ObserveGeluWaitFlag(int32_t id)
+{
+    if (GMMUT::geluTrace != nullptr) {
+        const bool valid = Event == HardEvent::V_MTE3 && id == GMMUT::GeluTrace::EXPECTED_V_MTE3_EVENT_ID;
+        GMMUT::geluTrace->Record(valid ? GMMUT::GeluEvent::MTE3_WAIT : GMMUT::GeluEvent::UNEXPECTED);
+    }
+    WaitFlag<Event>(id);
+}
+} // namespace AscendC
+
+namespace asc::te {
+template <typename Copy, typename Dst, typename Src>
+inline void ObserveGeluCopy(Copy& op, Dst& dst, Src& src)
+{
+    if (auto* trace = GMMUT::geluTrace) {
+        trace->Record(GMMUT::GeluEvent::COPY);
+        if (trace->copyCount < GMMUT::GeluTrace::TILE_COUNT) {
+            const auto base = make_mem_ptr<location::ub, half>(0);
+            auto& entry = trace->copies[trace->copyCount];
+            entry.ubOffset = reinterpret_cast<uintptr_t>(src.data().get()) - reinterpret_cast<uintptr_t>(base.get());
+            entry.gmAddr = reinterpret_cast<uintptr_t>(dst.data().get());
+            entry.rows = get_total_row_shape(src.layout());
+            entry.cols = get_total_column_shape(src.layout());
+        }
+        ++trace->copyCount;
+    }
+    copy(op, dst, src);
+}
+} // namespace asc::te
+
+// Redirect only this header, after its dependencies have been included. Each observer forwards the real call.
+#define WaitForCube ObserveGeluReady
+#define NotifyCube ObserveGeluAck
+#define SetFlag ObserveGeluSetFlag
+#define WaitFlag ObserveGeluWaitFlag
+#define copy ObserveGeluCopy
+#include "blaze/epilogue/block/block_epilogue_gelu_fixpipe.h"
+#undef copy
+#undef WaitFlag
+#undef SetFlag
+#undef NotifyCube
+#undef WaitForCube
 
 namespace GMMUT {
 #pragma pack(push, 8)
@@ -124,4 +242,72 @@ __global__ __aicore__ void gmm_kernel_entry(GM_ADDR a, GM_ADDR b, GM_ADDR bias, 
                                             GM_ADDR tiling)
 {
     GMMUT::RunGmm<AType, BType, CType, BiasType, LayoutA, LayoutB, OutputMode>(a, b, bias, groupList, c, tiling);
+}
+
+namespace GMMUT {
+template <bool SplitM_>
+__aicore__ inline void RunGelu(GM_ADDR x, GM_ADDR weight, GM_ADDR groupList, GM_ADDR y, const GmmTilingData& t,
+                               int32_t taskN)
+{
+    using Layout = asc::te::nd_ext_layout_ptn;
+    using Shape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
+    constexpr auto MODEL = SplitM_ ? Blaze::Gemm::ND_ALIG_1V2_FIXPIPE : Blaze::Gemm::ND_ALIG_1V1_FIXPIPE;
+    using Policy = Blaze::Gemm::MatmulMultiBlockFixpipeOpti<MODEL, Blaze::Gemm::OP_TYPE_GELU,
+                                                            Blaze::Gemm::KernelGroupedMmadNoQuant>;
+    using Mmad = Blaze::Gemm::Block::BlockMmad<Policy, half, Layout, half, Layout, half, Layout, float, Layout>;
+    using Epilogue = Blaze::Epilogue::Block::BlockEpilogueGeluFixpipe<half, float>;
+    using Scheduler = Blaze::Gemm::Block::BlockSchedulerGmmNoQuant;
+    using Kernel = Blaze::Gemm::Kernel::GemmUniversal<Shape, Mmad, Epilogue, Scheduler>;
+
+    typename Kernel::GMMTiling groups{t.groupNum, t.groupType, t.groupListType, t.singleX, t.singleWeight, t.singleY};
+    Scheduler::Params scheduler{static_cast<int32_t>(t.baseM),
+                                taskN,
+                                t.mTailCnt,
+                                t.nTailCnt,
+                                1U,
+                                1U,
+                                t.groupType,
+                                t.groupNum,
+                                t.m,
+                                true,
+                                true,
+                                true,
+                                false,
+                                false,
+                                sizeof(half),
+                                t.groupListType};
+    typename Mmad::Params mm{x,       weight,  y,       nullptr, groupList, nullptr, static_cast<uint64_t>(t.k),
+                             t.baseM, t.baseN, t.baseK, t.baseM, t.baseN,   t.baseK};
+    mm.l1Stages = 2U;
+    mm.splitM = SplitM_;
+    mm.ubDB = Epilogue::UB_BUFFER_DEPTH;
+    mm.ubPitchGran = Epilogue::ROW_PITCH_GRANULARITY;
+    Shape shape{static_cast<int64_t>(t.m), static_cast<int64_t>(t.n), static_cast<int64_t>(t.k), 1L};
+    typename Kernel::Params params{shape, mm, {}, scheduler, groups};
+    Kernel kernel;
+    kernel(params);
+}
+} // namespace GMMUT
+
+template <bool SplitM_>
+__global__ __aicore__ void GmmGeluKernelEntry(GM_ADDR x, GM_ADDR weight, GM_ADDR groupList, GM_ADDR y, GM_ADDR tiling)
+{
+    const auto& t = *reinterpret_cast<const __gm__ GMMUT::GmmTilingData*>(tiling);
+    GMMUT::RunGelu<SplitM_>(x, weight, groupList, y, t, static_cast<int32_t>(t.baseN));
+}
+
+__global__ __aicore__ inline void GmmGeluTraceKernel(GM_ADDR x, GM_ADDR weight, GM_ADDR groupList, GM_ADDR y,
+                                                     GM_ADDR tiling, GM_ADDR trace)
+{
+    GMMUT::GeluTrace local{};
+    if ASCEND_IS_AIV {
+        GMMUT::geluTrace = &local;
+    }
+    // One scheduler task spans both Fixpipe tiles so the same epilogue call must perform two handshakes.
+    const auto& t = *reinterpret_cast<const __gm__ GMMUT::GmmTilingData*>(tiling);
+    GMMUT::RunGelu<false>(x, weight, groupList, y, t, static_cast<int32_t>(t.n));
+    if ASCEND_IS_AIV {
+        GMMUT::geluTrace = nullptr;
+        reinterpret_cast<GMMUT::GeluTrace*>(trace)[AscendC::GetSubBlockIdx()] = local;
+    }
 }

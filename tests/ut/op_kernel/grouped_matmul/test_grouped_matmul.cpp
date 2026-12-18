@@ -15,13 +15,13 @@
 
 /**
  * \file test_grouped_matmul.cpp
- * \brief Non-quant grouped matmul kernel smoke tests, covering sparse groupListType=2 and
- *        dense regression paths. CPU-debug KERNEL_RUN_KF is smoke-only (fork semantics make
- *        child-side GM writes unobservable in the parent), so the assertions check that the
- *        kernel completes without crash/exit failures across the addressing paths.
+ * \brief Non-quant grouped matmul kernel tests for sparse and dense groups.
+ *        CPU-debug smoke tests check kernel completion. The GELU multi-tile test also checks the
+ *        handshake and copy arguments through a shared trace, independently of simulated MMAD results.
  */
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <vector>
 #include "gtest/gtest.h"
@@ -423,4 +423,102 @@ TEST_F(GroupedMatmulKernelTest, InplaceAddRejectsSparseGroupList)
     ASSERT_TRUE(
         KERNEL_RUN_KF(fn, BLOCK_NUM, xList->Get(), wList->Get(), nullptr, groupList->Get(), yList->Get(), tiling.Get()))
         << "Inplace-add sparse rejection path failed";
+}
+
+namespace {
+template <bool SplitM_>
+void RunGeluTailCase(uint64_t rows)
+{
+    constexpr uint64_t TAIL_N = 220;
+    constexpr uint32_t TILE_SIZE = 256;
+    GmBuffer x(rows * K_DIM * sizeof(half));
+    GmBuffer weight(K_DIM * TAIL_N * sizeof(half));
+    GmBuffer y(rows * TAIL_N * sizeof(half));
+    GmBuffer tiling(sizeof(GMMUT::GmmTilingData));
+    x.Fill(0x3C00U);
+    weight.Fill(0x3C00U);
+    y.Fill(0U);
+    auto xList = WrapSingle(x.Get(), {rows, K_DIM});
+    auto wList = WrapSingle(weight.Get(), {K_DIM, TAIL_N});
+    auto yList = WrapSingle(y.Get(), {rows, TAIL_N});
+    auto groupList = BuildGroupList({{static_cast<int64_t>(rows)}, false});
+    auto t = MakeTiling(1U, GROUP_TYPE_SPLIT_M, 0U, 1U, 1U, 1U, 0U, static_cast<int64_t>(rows));
+    t.n = TAIL_N;
+    t.baseM = TILE_SIZE;
+    t.baseN = TILE_SIZE;
+    *reinterpret_cast<GMMUT::GmmTilingData*>(tiling.Get()) = t;
+
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+    auto fn = GmmGeluKernelEntry<SplitM_>;
+    ASSERT_TRUE(KERNEL_RUN_KF(fn, BLOCK_NUM, xList->Get(), wList->Get(), groupList->Get(), yList->Get(), tiling.Get()));
+}
+} // namespace
+
+TEST_F(GroupedMatmulKernelTest, GeluSingleAivOddRowsWithTailN)
+{
+    // Fixpipe pads the FP32 input to 130 rows. GELU processes only the 129 valid rows.
+    ASSERT_NO_FATAL_FAILURE(RunGeluTailCase<false>(129U));
+}
+
+TEST_F(GroupedMatmulKernelTest, GeluSplitMFullHeightWithTailN) { ASSERT_NO_FATAL_FAILURE(RunGeluTailCase<true>(256U)); }
+
+TEST_F(GroupedMatmulKernelTest, GeluSplitMEmptySecondHalf)
+{
+    // Both AIVs must acknowledge the tile even though the second one has no rows.
+    ASSERT_NO_FATAL_FAILURE(RunGeluTailCase<true>(1U));
+}
+
+// Each AIC has one active AIV. Force a second N tile with a different aligned row pitch.
+TEST_F(GroupedMatmulKernelTest, GeluSingleAivMultipleNTiles)
+{
+    constexpr uint64_t ROWS = 129;
+    constexpr uint32_t BASE_N = 256;
+    constexpr uint64_t TAIL_N = 92;
+    constexpr uint64_t COLS = BASE_N + TAIL_N;
+    GmBuffer x(ROWS * K_DIM * sizeof(half));
+    GmBuffer weight(K_DIM * COLS * sizeof(half));
+    GmBuffer y(ROWS * COLS * sizeof(half));
+    // Keep the Ascend950 CPU simulator in MIX_MODE. Only AIV0 participates when splitM is disabled.
+    constexpr uint32_t AIV_COUNT = 2;
+    GmBuffer traceBuffer(AIV_COUNT * sizeof(GMMUT::GeluTrace));
+    traceBuffer.Fill(0U);
+    GmBuffer tiling(sizeof(GMMUT::GmmTilingData));
+    x.Fill(0x3C00U);
+    weight.Fill(0x3C00U);
+    y.Fill(0xA5A5U);
+    auto xList = WrapSingle(x.Get(), {ROWS, K_DIM});
+    auto wList = WrapSingle(weight.Get(), {K_DIM, COLS});
+    auto yList = WrapSingle(y.Get(), {ROWS, COLS});
+    auto groupList = BuildGroupList({{ROWS}, false});
+    auto t = MakeTiling(1U, GROUP_TYPE_SPLIT_M, 0U, 1U, 1U, 1U, 0U, ROWS);
+    t.n = COLS;
+    t.baseM = 256;
+    t.baseN = BASE_N;
+    *reinterpret_cast<GMMUT::GmmTilingData*>(tiling.Get()) = t;
+
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+    ASSERT_TRUE(KERNEL_RUN_KF(GmmGeluTraceKernel, BLOCK_NUM, xList->Get(), wList->Get(), groupList->Get(), yList->Get(),
+                              tiling.Get(), traceBuffer.Get()));
+
+    const auto* traces = reinterpret_cast<const GMMUT::GeluTrace*>(traceBuffer.Get());
+    EXPECT_EQ(traces[1].eventCount, 0U);
+    const auto& trace = traces[0];
+    using Event = GMMUT::GeluEvent;
+    constexpr Event EXPECTED[] = {Event::READY, Event::V_NOTIFY, Event::MTE3_WAIT, Event::COPY, Event::ACK};
+    ASSERT_EQ(trace.eventCount, GMMUT::GeluTrace::TILE_COUNT * std::size(EXPECTED));
+    ASSERT_EQ(trace.copyCount, GMMUT::GeluTrace::TILE_COUNT);
+    for (uint32_t i = 0; i < trace.eventCount; ++i) {
+        EXPECT_EQ(trace.events[i], EXPECTED[i % std::size(EXPECTED)]) << "event " << i;
+    }
+    // Fixpipe writes 130 FP32 rows. The 92-column tail occupies 128 elements per row.
+    constexpr uint64_t PADDED_ROWS = 130;
+    constexpr uint64_t TAIL_PITCH = 128;
+    EXPECT_EQ(trace.copies[0].ubOffset, PADDED_ROWS * BASE_N * sizeof(float));
+    EXPECT_EQ(trace.copies[1].ubOffset, PADDED_ROWS * TAIL_PITCH * sizeof(float));
+    EXPECT_EQ(trace.copies[0].gmAddr, reinterpret_cast<uintptr_t>(y.Get()));
+    EXPECT_EQ(trace.copies[1].gmAddr, reinterpret_cast<uintptr_t>(y.Get()) + BASE_N * sizeof(half));
+    EXPECT_EQ(trace.copies[0].rows, ROWS);
+    EXPECT_EQ(trace.copies[1].rows, ROWS);
+    EXPECT_EQ(trace.copies[0].cols, BASE_N);
+    EXPECT_EQ(trace.copies[1].cols, TAIL_N);
 }

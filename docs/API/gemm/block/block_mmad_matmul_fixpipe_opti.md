@@ -84,10 +84,21 @@ struct Params {
     uint16_t l0cStages{1};
     uint64_t splitM{0};
     uint8_t ubDB{1};
+    uint64_t rowStride{0};
+    uint32_t ubPitchGran{0};
 };
 ```
 
-参数含义与 [BlockMmadMatmulBL1FullLoad Params](./block_mmad_matmul_bl1_full_load.md#params-参数结构) 一致，不再赘述。
+通用参数见 [BlockMmadMatmulBL1FullLoad Params](./block_mmad_matmul_bl1_full_load.md#params-参数结构)。
+
+### UB 行距约束
+
+`ubPitchGran` 指定 UB 行距的对齐粒度，单位为 UB 元素。对每个 N 块，Fixpipe 写入和后处理读取必须使用相同的物理行距 `CeilAlign(tileN, granularity)`，其中 `tileN` 是当前块的有效列数。尾块需要按实际列数重新计算行距。本特化不使用 `rowStride` 计算 UB 行距。
+
+- ADD 和 MUL 自行推导粒度。若 UB 元素为 FP32，取 AType 的 C0，否则取 UB 元素类型的 C0。这两条路径不读取调用方传入的粒度。
+- 其他路径优先使用非零的 `ubPitchGran`。传入默认值 `0` 时，Fixpipe 按 UB 元素类型的 C0 对齐。仅当后处理按该规则读取时，调用方才可沿用默认值。
+
+搭配 [BlockEpilogueGeluFixpipe](../../epilogue/block/block_epilogue_gelu_fixpipe.md) 时，单 AIV 和双 AIV 均须设置 `mmParams.ubPitchGran = BlockEpilogue::ROW_PITCH_GRANULARITY`。例如向量长度为 256 字节时，FP32 每行按 64 个元素对齐，220 列的尾块行距为 256 个元素。若漏传该参数，Fixpipe 按 FP32 的 C0 对齐后行距仅为 224 个元素，后处理从第二行开始就会读错数据。
 
 ## 核心方法
 
@@ -117,9 +128,13 @@ tensorC 应为 UB tensor，AIC 写入后由 AIV epilogue 搬出。
 
 | 常量 | 值 | 方向 | 含义 |
 |------|-----|------|------|
-| `AIV_SYNC_AIC_FLAG` | 4 | AIV→AIC | UB 槽位空闲 |
-| `AIC_SYNC_AIV_FLAG` | 6 | AIC→AIV | UB 数据就绪 |
-| `FLAG_ID_MAX` | 16 | splitM 偏移 | splitM 辅助同步 |
+| `FIXPIPE_AIV_ACK_FLAG_BASE` | 4 | AIV→AIC | UB 槽位空闲 |
+| `FIXPIPE_AIC_READY_FLAG_BASE` | 6 | AIC→AIV | UB 数据就绪 |
+| `MIX_FLAG_ID_MAX` | 16 | splitM 偏移 | 仅在双 AIV 拆 M 时使用第二组标志 |
+
+分组 GELU 使用单个 UB 槽，每个 AIV 一次处理当前 N 块分配给它的全部有效行。单 AIV 时，FP32 输入区按偶数行预留，FP16/BF16 输出区紧随其后。256 × 256 满块共占 384 KiB，其中输入占 256 KiB，输出占 128 KiB。双 AIV 沿 M 维平分满块，每个 AIV 占用 192 KiB。
+
+每个 N 块只发布一次 READY。AIV 等待 READY，完成 GELU 和数据搬出后返回 ACK。即使双 AIV 中的一个分片没有有效行，也要完成 READY 等待、V 到 MTE3 的同步和 ACK 回传。
 
 ## 使用示例
 

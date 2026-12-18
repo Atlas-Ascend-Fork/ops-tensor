@@ -21,6 +21,7 @@
 | [block_epilogue_confidence_head_fused](./block/block_epilogue_confidence_head_fused.md) | FP32 温度/clamp/sigmoid、K=0 bias 输入及 UB ping/pong 写回 |
 | [block_epilogue_matmul_with_sigmoid](./block/block_epilogue_matmul_with_sigmoid.md) | FusedMatMul sigmoid 向量后处理，执行 sigmoid(x1@x2 + bias) |
 | [block_epilogue_flat_quant](./block/block_epilogue_flat_quant.md) | FlatQuant AIV 侧 MX FP4 量化后处理，bf16→eMax→E8M0 scale→FP4 量化 |
+| [block_epilogue_gelu_fixpipe](./block/block_epilogue_gelu_fixpipe.md) | 非量化分组矩阵乘后处理，读取 Fixpipe 写入 UB 的 FP32 累加结果，执行 GELU（tanh）并写回 GM |
 | [block_epilogue_gelu_mx_quant](./block/block_epilogue_gelu_mx_quant.md) | GELU 激活 + 动态 MXFP8/MXFP4 量化 |
 | [block_epilogue_swish_mx_quant](./block/block_epilogue_swish_mx_quant.md) | Swish 激活 + 动态 MXFP8 量化 |
 | [block_epilogue_sigmoid_mul_mx_quant](./block/block_epilogue_sigmoid_mul_mx_quant.md) | Sigmoid 激活后与 BF16 输入逐元素相乘，再执行动态 MXFP8 量化 |
@@ -68,6 +69,7 @@ BlockEpilogue
 | BlockEpilogueFmmWithScaleAdd | alpha × (x1@x2) + beta × x3 | AIV 核 | 不支持 | 支持 fp32 → bf16/fp16 | 不支持 | FusedMatMul scale_add Kernel |
 | BlockEpilogueMatmulWithSigmoid | sigmoid(x1@x2 + bias) | AIV 核 | 不支持 | 支持 fp32 → bf16/fp16 | 不支持 | FusedMatMul sigmoid Kernel |
 | BlockEpilogueFlatQuant | MX FP4 量化：eMax→E8M0 scale→FP4 quant | AIV 核 | 不支持 | 支持 bf16 → FP4(int8) | 不支持 | Attention FlatQuant Kernel |
+| BlockEpilogueGeluFixpipe | 对 Fixpipe 输出执行 GELU（tanh） | AIV 核 | 不需要 | FP32 → FP16/BF16 或保留 FP32 | 不支持 | 非量化 GMM，单 AIV 或双 AIV 沿 M 维分工 |
 | BlockEpilogueGeluMxQuant | GELU + MXFP8/MXFP4 量化 | AIV 核 | 不支持 | 支持 float → bf16 → FP8/FP4 | GELU | QBMM MX ActivationQuant Kernel |
 | BlockEpilogueSwishMxQuant | Swish(x, β) + MXFP8 量化 | AIV 核 | 不支持 | float → Swish → bf16 → FP8 | Swish | QBMM MX ActivationQuant Kernel |
 | BlockEpilogueSigmoidMulMxQuant | sigmoid(G) × B + MXFP8 量化 | AIV 核 | 不支持 | FP32 sigmoid/mul → BF16 → FP8 | Sigmoid | QBMM MX ActivationQuant Kernel |

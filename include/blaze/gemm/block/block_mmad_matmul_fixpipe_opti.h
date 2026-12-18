@@ -83,8 +83,9 @@ public:
         uint64_t splitM{0};
         uint8_t ubDB{1};
         uint64_t rowStride{0};
-        // Unconsumed legacy Params slot: the row pitch is derived at the fixpipe copy site;
-        // the field is kept for positional initializers that still provide it.
+        // UB row-pitch alignment in elements. Fixpipe and the consumer must use the same row pitch
+        // for each N tile. Zero selects the UB element type's natural C0.
+        // ADD and MUL derive their own alignment and ignore this parameter.
         uint32_t ubPitchGran{0};
     };
 
@@ -115,6 +116,7 @@ public:
         l1Stages_ = params.l1Stages;
         splitM_ = params.splitM;
         ubDB_ = params.ubDB;
+        ubPitchGran_ = params.ubPitchGran;
         enableL0cPingPong_ = params.l0cStages > 1;
         l0PingPong_ = 0;
         abL1LoopCnt_ = 0;
@@ -369,23 +371,24 @@ private:
                                              uint16_t slotIdx)
     {
         using TensorUbType = asc::te::get_attribute_element_type<typename TensorUB::element_type*>;
-        asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_update};
-        // Row-pitch granularity: the element granularity for the fp32-acc + non-fp32-x1 add/mul
-        // flow, the acc dtype's natural c0 granularity otherwise. Keep in sync with the equivalent
-        // selection in block_mmad_matmul_al1_full_load.h and block_mmad_matmul_bl1_full_load.h.
-        constexpr uint64_t ubPitchGran = (AscendC::IsSameType<TensorUbType, float>::value &&
-                                          !AscendC::IsSameType<AType, float>::value &&
-                                          (DispatchPolicy::FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_ADD ||
-                                           DispatchPolicy::FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_MUL)) ?
-                                             static_cast<uint64_t>(asc::te::c0_element<AType>) :
-                                             static_cast<uint64_t>(asc::te::c0_element<TensorUbType>);
-        uint64_t tileNAlign = Blaze::Gemm::CeilAlign(tileN, ubPitchGran);
+        uint64_t ubPitchGran = asc::te::c0_element<TensorUbType>;
+        if constexpr (DispatchPolicy::FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_ADD ||
+                      DispatchPolicy::FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_MUL) {
+            // ADD and MUL use the input C0 when the accumulator is FP32.
+            if constexpr (AscendC::Std::is_same_v<TensorUbType, float>) {
+                ubPitchGran = asc::te::c0_element<AType>;
+            }
+        } else if (ubPitchGran_ != 0U) {
+            ubPitchGran = ubPitchGran_;
+        }
+        const uint64_t tileNAlign = Blaze::Gemm::CeilAlign(tileN, ubPitchGran);
         auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(
             Blaze::Gemm::CeilAlign(curM, SPLIT_M_ALIGN), tileNAlign);
         constexpr int64_t totalUbElems = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE / sizeof(TensorUbType));
         const int64_t ubSlotElems = ubDB_ > 1U ? totalUbElems / DOUBLE_BUFFER_COUNT : totalUbElems;
         auto ubTensor = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::ub>(tensorC.data().get() + slotIdx * ubSlotElems), layoutUB);
+        asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_update};
         if (splitM_) {
             if constexpr (AscendC::IsSameType<TensorUbType, half>::value ||
                           AscendC::IsSameType<TensorUbType, bfloat16_t>::value) {
@@ -458,6 +461,7 @@ private:
     uint64_t l0PingPong_{0};
     uint64_t l0cPingPong_{0};
     uint64_t ubDB_{0};
+    uint32_t ubPitchGran_{0};
     bool isBias_{false};
     bool enableL0cPingPong_{false};
     bool splitM_{false};
