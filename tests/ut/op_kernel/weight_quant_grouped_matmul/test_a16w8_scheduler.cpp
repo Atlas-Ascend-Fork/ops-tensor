@@ -42,18 +42,18 @@ constexpr int64_t MaxGroupRows()
 }
 
 constexpr int64_t MAX_BLOCKS = ((MaxGroupRows() + MIN_BASE_M - 1) / MIN_BASE_M) * ((N + BASE_N - 1) / BASE_N);
-// Resetting to (1, 1) adds no rounds; the single automatic tail split adds at most one per core.
+// Splitting the final group's tail adds at most one round per core.
 constexpr uint32_t MAX_TAIL_EXTRA_ROUNDS = 1;
 constexpr uint32_t CAPACITY = static_cast<uint32_t>((MAX_BLOCKS + CORES - 1) / CORES) + MAX_TAIL_EXTRA_ROUNDS;
 
 // Rows follow expert order; columns are physical core IDs. Zero-sized split blocks are excluded.
 constexpr uint64_t EXPECTED_COUNTS_NO_BIAS[GROUPS][CORES] = {
-    {0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 0, 0, 0, 0}, {0, 0, 0, 0, 1, 1, 1, 1},
-    {0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 1, 1, 1, 1},
+    {0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 0, 0, 0}, {0, 0, 1, 1, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 1, 1, 0, 0}, {1, 1, 1, 1, 1, 1, 2, 2},
 };
 constexpr uint64_t EXPECTED_COUNTS_WITH_BIAS[GROUPS][CORES] = {
-    {0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 0, 0, 0, 0}, {0, 0, 0, 0, 1, 1, 1, 1},
-    {0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 1, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 2, 2, 2},
+    {0, 0, 0, 0, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 0, 0, 0}, {0, 0, 1, 1, 0, 0, 0, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 2, 2, 2},
 };
 
 // GM_ADDR adaptation boundary, shared by the CPU-debug kernel and its host reader.
@@ -81,8 +81,9 @@ __global__ __aicore__ void Schedule(GM_ADDR records, GM_ADDR lengths, uint32_t b
         uint64_t count = 0;
         if (ROWS[group] != 0) {
             scheduler.UpdateNextProblem({ROWS[group], N, 1041, 1});
-            scheduler.UpdateTailTile(1, 1);
-            scheduler.UpdateTailTile();
+            if (group + 1 == GROUPS && scheduler.GetEndBlockIdx() + 1 <= AscendC::GetBlockNum() / 2) {
+                scheduler.UpdateTailTile();
+            }
             Scheduler::BlockInfo block;
             while (scheduler.GetNextBlock(block)) {
                 auto m = asc::te::get<0>(block.blockShape);

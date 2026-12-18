@@ -116,6 +116,17 @@ struct GroupedWeightAntiquantConfig<
         return asc::te::make_frame_layout<InputPattern>(groups, k / K_DIVISOR, n / N_DIVISOR);
     }
 
+    // Keep the original number of M blocks and the L1/L0 allocation. Rounding up the average
+    // to a Cube row boundary cannot exceed the aligned host limit or introduce another block.
+    __aicore__ static inline int32_t GetGroupBaseM(int64_t groupM, int32_t baseM)
+    {
+        if (groupM <= baseM) {
+            return baseM;
+        }
+        const int64_t blocks = CeilDiv(groupM, static_cast<int64_t>(baseM));
+        return static_cast<int32_t>(CeilAlign(CeilDiv(groupM, blocks), static_cast<int64_t>(BLOCK_CUBE)));
+    }
+
     __aicore__ static inline auto MakeInputLayout()
     {
         return asc::te::make_frame_layout<InputPattern>(INPUT_K / K_DIVISOR, INPUT_N / N_DIVISOR);
@@ -425,9 +436,16 @@ public:
                 weight.slice(asc::te::make_coord(expertIndex, asc::te::make_coord(0L, 0L)),
                              asc::te::make_shape(1L, asc::te::make_shape(groupK / AntiquantConfig::K_DIVISOR,
                                                                          groupN / AntiquantConfig::N_DIVISOR))));
+            if constexpr (AntiquantConfig::TRANS_B) {
+                if (params.singleTensor) {
+                    // Start from the host limit for every group, including small groups after a large one.
+                    scheduler.SetBaseM(AntiquantConfig::GetGroupBaseM(groupM, params.schedulerParams.baseM));
+                }
+            }
             scheduler.UpdateNextProblem(problem);
-            scheduler.UpdateTailTile(1, 1);
-            scheduler.UpdateTailTile();
+            if (group + 1 == groups && scheduler.GetEndBlockIdx() + 1 <= AscendC::GetBlockNum() / 2) {
+                scheduler.UpdateTailTile();
+            }
             typename BlockScheduler::BlockInfo block;
             while (scheduler.GetNextBlock(block)) {
                 const int64_t bm = asc::te::get<MNK_M>(block.blockShape);

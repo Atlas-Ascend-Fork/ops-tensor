@@ -50,6 +50,14 @@ void CheckAntiquantConfig()
     EXPECT_EQ(Config::INPUT_INNER_SIZE, 256U);
     EXPECT_EQ(Config::VF_K, TransB_ ? 256 : 128);
     EXPECT_EQ(Config::VF_N, TransB_ ? 128 : 256);
+    if constexpr (TransB_) {
+        EXPECT_EQ(Config::GetGroupBaseM(892, 256), 224);
+        EXPECT_EQ(Config::GetGroupBaseM(892, 240), 224);
+        EXPECT_EQ(Config::GetGroupBaseM(257, 256), 144);
+        EXPECT_EQ(Config::GetGroupBaseM(241, 240), 128);
+        EXPECT_EQ(Config::GetGroupBaseM(42, 256), 256);
+        EXPECT_EQ(Config::GetGroupBaseM(1024, 256), 256);
+    }
 
     auto weight = Config::MakeWeightLayout(4L, 529L, 273L);
     EXPECT_EQ(int64_t(weight(asc::te::make_coord(3L, asc::te::make_coord(528L, 272L)))),
@@ -117,6 +125,13 @@ void CheckPackedInt4Config()
     EXPECT_EQ(Config::INPUT_BYTES, 32768U);
     EXPECT_EQ(Config::OUTPUT_BASE + 2 * Config::OUTPUT_SLOT_BYTES, 199680U);
     EXPECT_EQ(Config::INPUT_INNER_SIZE, 128U);
+    if constexpr (TransB_) {
+        EXPECT_EQ(Config::VF_N, 128);
+        EXPECT_EQ(Config::K_DIVISOR, 2);
+        EXPECT_EQ(Config::N_DIVISOR, 1);
+        EXPECT_EQ(Config::GetGroupBaseM(892, 256), 224);
+        EXPECT_EQ(Config::GetGroupBaseM(241, 240), 128);
+    }
     uint8_t bytes[3 * 530 * 274 / 2]{};
     auto w = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(bytes),
                                   Config::MakeWeightLayout(3L, 530L, 274L));
@@ -124,6 +139,10 @@ void CheckPackedInt4Config()
         w.slice(asc::te::make_coord(2L, asc::te::make_coord(0L, 0L)),
                 asc::te::make_shape(1L, asc::te::make_shape(530L / Config::K_DIVISOR, 274L / Config::N_DIVISOR))));
     EXPECT_EQ(group.data().get() - w.data().get(), 2 * 530 * 274 / 2);
+    if constexpr (TransB_) {
+        auto second = group.slice(asc::te::make_coord(0L, 128L), asc::te::make_shape(530L / 2, 128L));
+        EXPECT_EQ(second.data().get() - group.data().get(), 128 * 530 / 2);
+    }
     auto tile = group.slice(asc::te::make_coord(256L / Config::K_DIVISOR, 256L / Config::N_DIVISOR),
                             asc::te::make_shape(18L / Config::K_DIVISOR, 18L / Config::N_DIVISOR));
     EXPECT_EQ(tile.data().get() - group.data().get(), TransB_ ? 256 * 530 / 2 + 128 : 256 * 274 / 2 + 128);

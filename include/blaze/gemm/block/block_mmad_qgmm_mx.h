@@ -68,6 +68,8 @@ public:
                                        IsNdExtLayout<LayoutA>() && IsZnLayout<LayoutB>() &&
                                        IsScaleBDnLayout<LayoutScaleB>();
     static constexpr bool HIF4_PRE_ALLOCATION = IsHif4<AType>() && IsHif4<BType>();
+    static constexpr bool SUPPORTS_PREALLOCATION = !IsDualLevel_ && !IsHif4<AType>() && !IsHif4<BType>() &&
+                                                   ((IsFp8<AType>() && IsFp8<BType>()) || (IS_FP4_A && IS_FP4_B));
     using ScaleAType = MxScaleType<AType>;
     using ScaleALayoutC0 = AscendC::Std::conditional_t<IsHif4<AType>(), asc::te::c0_element_half,
                                                        AscendC::Std::Int<SCALE_C0>>;
@@ -480,6 +482,11 @@ private:
     __aicore__ inline void UpdatePreAllocation(uint64_t curM, uint64_t curN)
     {
         constexpr uint64_t LARGE_TRANSFER_BYTES = 128UL * 1024UL;
+        // mxfp4/mxfp8直接开启，hif4直接开启会有部分场景劣化，选择性开启
+        if constexpr (SUPPORTS_PREALLOCATION) {
+            enablePreAllocation_ = true;
+            return;
+        }
         if constexpr (HIF4_PRE_ALLOCATION) {
             const uint64_t aBytes = ElementsToBytes<AType>(curM * kAL1_);
             const uint64_t bBytes = ElementsToBytes<BType>(curN * kBL1_);
@@ -502,7 +509,7 @@ private:
     template <typename TensorDst, typename TensorSrc>
     __aicore__ inline void CopyGmToL1WithPreAllocation(const TensorDst& dst, const TensorSrc& src)
     {
-        if constexpr (IS_MX_A8W4 || HIF4_PRE_ALLOCATION) {
+        if constexpr (!DUAL_LEVEL && (SUPPORTS_PREALLOCATION || IS_MX_A8W4 || HIF4_PRE_ALLOCATION)) {
             if (enablePreAllocation_) {
                 auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{},
                                                     Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});

@@ -133,9 +133,9 @@ Kernel 在 `GetDesc` 读取形状之前检查 x/y 描述符非空且 rank 为 2�
 | 项目 | 调用要求 |
 | --- | --- |
 | K 维度 | `mmParams.kSize == problemShape.K`，AIC 矩阵乘与 AIV 反量化使用同一完整 K。 |
-| L0 基本块 | `l0TileShape=(baseM,baseN,kL0)`；无 bias 时 baseM=256，有 bias 时 baseM=240；`baseN=min(256,Align16(N))`，`kL0=min(64,Align16(K))`。Align16 表示向上补齐为 16 的倍数。 |
+| L0 基本块 | `l0TileShape=(baseM,baseN,kL0)`，无 bias 时 baseM=256，有 bias 时 baseM=240。默认 `baseN=min(256,Align16(N))`，转置 W8 和 packed INT4 单张量路径也可统一下发 N128。`kL0=min(64,Align16(K))`。Align16 表示向上补齐为 16 的倍数。 |
 | L1 分段 | `l1TileShape=(baseM,baseN,kL1,kL1)`，其中 `kL1=4*kL0`，Ka 与 Kb 相等。kL0、kL1 均非零，kL1 最大 256；该配置使用共享 BlockMmad 的分段加载路径。 |
-| 调度参数 | `schedulerParams=(baseM,baseN)`，与 L1/L0 基本块的 M/N 一致；调度所得每个块均位于对应专家的有效输出域内。 |
+| 调度参数 | `schedulerParams=(baseM,baseN)`，与 L1/L0 基本块的 M/N 一致。转置 W8 和 packed INT4 单张量路径对超过 baseM 的组保留原块数 `p=ceil(groupM/baseM)`，将调度步长改为 `Align16(ceil(groupM/p))`。L1/L0 分配和末组尾拆条件不变。 |
 | 必需地址 | 单单单的 x、weight、scale、y 为有效的单元素 TensorList 描述符地址，描述符中的元素地址有效；groupList 为至少 E 个 INT64 的直接设备地址。各数据区覆盖“输入与输出”表所列 shape/dtype，地址满足对应类型和搬运接口的对齐要求。 |
 | 可选参数 | `mmParams.hasBias=true` 时 bias 的描述符及数据有效；`Policy::HAS_ANTIQUANT_OFFSET=true` 时 offset 的描述符及数据有效。未启用时相应地址可为 nullptr。 |
 | 分组内容 | `groupListType` 只能为 0 或 1；count 非负且总和为 M，cumsum 非负、非递减且最后一项为 M。空专家占用一个列表位置，对应 weight/scale/bias 的专家索引保持不变。 |
@@ -189,7 +189,7 @@ Kernel{}(params);
 
 ## 计算流程与缓冲区
 
-Kernel 按专家顺序取得输入行区间，再由调度器分配 M/N 输出块。每对 AIC/AIV 使用相同的任务顺序：AIV 为该输出块逐段转换权重，AIC 逐段累加同一个输出块。
+Kernel 按专家顺序分配 M/N 输出块。普通专家沿 M 分成 `ceil(groupM/baseM)` 块，下一专家从上一专家结束核的下一核开始。只有列表末组有效且最后一波的结束核号加一不超过发核数的一半时，才尝试额外拆分尾块。FP8、INT8、HiF8 和 packed INT4 的 NN/NT 共用此策略。每对 AIC/AIV 使用相同的任务顺序，AIV 为该输出块逐段转换权重，AIC 逐段累加同一个输出块。
 
 ```mermaid
 flowchart LR

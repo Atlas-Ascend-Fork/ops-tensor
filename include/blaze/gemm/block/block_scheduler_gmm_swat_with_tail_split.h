@@ -163,6 +163,14 @@ public:
 
     __aicore__ inline void UpdateBaseM(uint32_t baseM) { baseM_ = baseM; }
 
+    __aicore__ inline void SetBaseN(int32_t baseN)
+    {
+        if (baseN_ != baseN) {
+            baseN_ = baseN;
+            m_ = 0; // 使分块缓存失效，重新进入UpdateNextProblem的分块计算
+        }
+    }
+
     __aicore__ inline void SetTailAlign(uint32_t mTailAlign, uint32_t nTailAlign)
     {
         mTailAlign_ = mTailAlign;

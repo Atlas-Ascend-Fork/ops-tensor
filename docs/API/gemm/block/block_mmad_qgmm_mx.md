@@ -47,7 +47,11 @@ enable = (aBytes + bBytes < 128 KiB) || (K <= 1024)
 `curM`、`curN` 为当前 tile 的 M/N 维大小，`K` 为当前 group 的 K 维大小；
 `aBytes`、`bBytes` 分别为 A/B 单轮搬运的字节数。
 `enable` 为 `true` 时，使用 `Tile::CopyGM2L1TraitPreAllocation` 启用预分配；
-为 `false` 时使用默认搬运模式。同位宽 MXFP8/MXFP4、DN A / ND B InplaceAdd 和 SwiGLU 拼接路径使用默认搬运模式。
+为 `false` 时使用默认搬运模式。
+
+普通同位宽 MXFP8/MXFP4 在 A6 GroupedMatmul 中沿用公共 K 对齐策略，
+A、B、ScaleA、ScaleB 和 bias 直接选择预分配搬运，无需计算上述动态门槛。
+双级量化、DN A / ND B 混合位宽 InplaceAdd 和 SwiGLU 拼接路径保留默认搬运模式。
 
 HiF4×HiF4 的非拼接计算路径按 L1 配置的 K 长度计算 A/B 字节数，并使用独立的预分配条件：
 

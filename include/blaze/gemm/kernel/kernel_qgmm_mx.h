@@ -242,6 +242,7 @@ public:
         uint8_t singleW;
         // The standard MX path accepts a bias TensorList when singleBias is 0.
         uint8_t singleBias{1};
+        uint32_t minGroupMForHalfN{0};
     };
 
     struct Params {
@@ -406,7 +407,7 @@ private:
                 }
                 continue;
             }
-            BaseMBalance(scheduler, problemM, gmmParams.baseM);
+            UpdateGroupTile(scheduler, problemM, gmmParams);
             scheduler.UpdateNextProblem(SchedulerProblemShape{problemM, problemN, problemK, 0});
             ProcessSingleGroup<false>(scheduler, groupIdx, gmmParams.baseK, segmentCount);
         }
@@ -420,7 +421,7 @@ private:
         const int64_t problemN = asc::te::get<MNK_N>(problemShape_);
         const int64_t problemK = asc::te::get<MNK_K>(problemShape_);
         if (problemM > 0 && problemN > 0 && problemK > 0) {
-            BaseMBalance(scheduler, problemM, gmmParams.baseM);
+            UpdateGroupTile(scheduler, problemM, gmmParams);
             scheduler.UpdateNextProblem(SchedulerProblemShape{problemM, problemN, problemK, 0});
             if (IsLastGroupAndNeedSplit(scheduler)) {
                 scheduler.UpdateTailTile();
@@ -456,6 +457,13 @@ private:
         groupListType_ = gmmParams.groupListType;
         curBaseM_ = gmmParams.baseM;
         baseN_ = gmmParams.baseN;
+        if constexpr (ENABLE_GROUP_HALF_N) {
+            if (gmmParams.minGroupMForHalfN != 0 && gmmParams.n > 0) {
+                // Host guarantees that halfN divides N. Compute the one-wave M block budget once per launch core.
+                const uint64_t halfN = gmmParams.baseN / GROUP_N_SPLIT_FACTOR;
+                maxMBlocksForHalfN_ = AscendC::GetBlockNum() * halfN / gmmParams.n;
+            }
+        }
         if constexpr (!TRANS_A) {
             if constexpr (!WEIGHT_NZ) {
                 perGroupBOffset_ = gmmParams.n * gmmParams.k;
@@ -499,6 +507,19 @@ private:
             const int64_t balancedBaseM = (m + mCnt - 1) / mCnt;
             curBaseM_ = static_cast<uint32_t>((balancedBaseM + BLOCK_CUBE_MASK) & ~BLOCK_CUBE_MASK);
             scheduler.UpdateBaseM(curBaseM_);
+        }
+    }
+
+    __aicore__ inline void UpdateGroupTile(BlockScheduler& scheduler, int64_t m, const GMMTiling& gmm)
+    {
+        BaseMBalance(scheduler, m, gmm.baseM);
+        if constexpr (ENABLE_GROUP_HALF_N) {
+            if (gmm.minGroupMForHalfN != 0) {
+                const bool splitN = m >= gmm.minGroupMForHalfN &&
+                                    m <= static_cast<int64_t>(maxMBlocksForHalfN_) * curBaseM_;
+                baseN_ = splitN ? gmm.baseN / GROUP_N_SPLIT_FACTOR : gmm.baseN;
+                scheduler.SetBaseN(baseN_);
+            }
         }
     }
 
@@ -761,6 +782,10 @@ private:
     int64_t cOffset_{0};
     uint32_t groupNum_{0};
     uint32_t curBaseM_{0};
+    static constexpr uint32_t GROUP_N_SPLIT_FACTOR = 2U;
+    static constexpr bool ENABLE_GROUP_HALF_N = !TRANS_A && !DUAL_LEVEL && !ENABLE_INPLACE_ADD && IS_SAME_WIDTH_INPUT &&
+                                                IsFp4<AType>() && !IsHif4<AType>();
+    uint32_t maxMBlocksForHalfN_{0};
     uint32_t baseN_{0};
     uint8_t groupListType_{GROUP_LIST_TYPE_OFFSET};
     bool isBias_{false};
