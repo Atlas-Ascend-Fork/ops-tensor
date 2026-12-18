@@ -30,6 +30,7 @@
 | [block_epilogue_block_attn_res_prepare](./block/block_epilogue_block_attn_res_prepare.md) | BlockAttnResPrepare AIV 后处理，执行 V 平方和、RMS-softmax、空输入处理和结果搬运 |
 | [block_epilogue_iterbatch](./block/block_epilogue_iterbatch.md) | IterBatch AIV 后处理组件，双 sub-block 奇偶消费 AIC fixpipe 写入的 UB 帧并 ND 写回 GM（ND_FIXPIPE_1_2） |
 | [block_epilogue_inplace_add](./block/block_epilogue_inplace_add.md) | QGMM MX FP32 原地累加，双结果面板与旧 C 分块预取 |
+| [block_epilogue_fp32_emu_bf16](./block/block_epilogue_fp32_emu_bf16.md) | FP32 仿真 BF16x9 合并后处理，累加器链 TwoSum 精确求和 + 3 个尺度桶按 2^-8 回缩合并 |
 | [tile](./tile/README.md) | Tile 级可复用计算组件（compute.h 架构派发 + arch35 实现：Gelu、Sigmoid、RmsSoftmax 等） |
 
 ## 公共框架
@@ -78,6 +79,7 @@ BlockEpilogue
 | BlockEpilogueBlockAttnResPrepare | V 平方和、RMS-softmax、空输入处理和结果搬运 | AIV 核 | 支持 | FP32 | 不支持 | BlockAttnResPrepare Kernel |
 | BlockEpilogueInplaceAdd | FP32 UB 结果 + GM 旧 C，写回原地址 | AIV 核 | 不支持 | 无，固定 FP32 | 不支持 | QGMM MX 1:1 MIX 原地累加 |
 | BlockEpilogueIterbatch | 无融合计算，AIV 消费 AIC fixpipe 写入的 UB 帧，ND 搬出 GM | AIV 核 | 不支持 | 不支持 | 不支持 | IterBatch ND_FIXPIPE_1_2 Kernel |
+| BlockEpilogueFp32EmuBf16 | 累加器链精确求和（TwoSum）+ 3 桶 2^-8 回缩合并 | AIV 核 | 支持（读 workspace 累加器区） | 无，固定 FP32 | 不支持 | FP32 仿真 BF16x9 Kernel |
 
 ## 使用流程
 

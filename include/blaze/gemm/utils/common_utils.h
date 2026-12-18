@@ -101,6 +101,19 @@ constexpr uint64_t MX_SCALE_DIVISOR = 16UL;
 constexpr uint64_t HIF4_SCALE_DIVISOR = 8UL;
 constexpr uint64_t SCALE_BUFFER_NUM = 2UL;
 
+// FP32-emulated matmul with BF16 components (MatmulFp32EmuBf16Policy) algorithm constants, shared by the
+// x9 / x3 variants: the split of one FP32 operand and the scale buckets do not depend on the product count.
+constexpr uint32_t
+    MATMUL_FP32_EMU_BF16_COMPONENT_COUNT = 3U; // BF16 components per FP32 operand (x = a0 + a1*2^-8 + a2*2^-16)
+constexpr uint32_t MATMUL_FP32_EMU_BF16_WKS_ACC_COUNT = 3U; // L0C/acc scale buckets: 1 / 2^8 / 2^16
+constexpr float MATMUL_FP32_EMU_BF16_SPLIT_SCALE = 256.0F;  // prologue residual normalization 2^8
+constexpr float MATMUL_FP32_EMU_BF16_SPLIT_INV_SCALE = 1.0F / MATMUL_FP32_EMU_BF16_SPLIT_SCALE; // merge rescale 2^-8
+constexpr uint32_t
+    MATMUL_FP32_EMU_BF16_WKS_STRIPS_PER_TILE = 2U; // merge row strips per output tile (baseM/2 rows each)
+
+// Emulated matmul phases run serially by the kernel: AIV split -> AIC gemm -> AIV merge.
+enum class MatmulFp32EmuBf16Phase { SPLIT, GEMM, MERGE };
+
 // FusedMatMul OpType
 constexpr uint64_t OP_TYPE_EMPTY = 0UL;
 constexpr uint64_t OP_TYPE_ADD = 1UL;

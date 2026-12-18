@@ -30,6 +30,7 @@
 #include "blaze/gemm/kernel/kernel_matmul_al1_full_load.h"
 #include "blaze/gemm/kernel/kernel_matmul_basic.h"
 #include "blaze/gemm/kernel/kernel_matmul_bl1_full_load.h"
+#include "blaze/gemm/kernel/kernel_matmul_fp32_emu_bf16.h"
 #include "blaze/gemm/kernel/kernel_matmul_emu_split_weight.h"
 #include "blaze/gemm/kernel/kernel_matmul_fixpipe_opti.h"
 #include "blaze/gemm/kernel/kernel_matmul_iterbatch.h"

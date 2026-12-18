@@ -2,6 +2,7 @@
 
 ## 🔥Latest News
 
+- [2026/12] `MatMul` 新增 FP32 仿真 BF16x9 kernel（`MatmulEmuBf16Policy`，AIV 拆分 + AIC 9-mmad + AIV 精确合并）及样例 `matmul_emu_bf16x9`。
 - [2026/10] 支持 `TransposeQuantBatchMatmul`（TQBMM，新增 HIFP8 数据类型与 FP8 per-token 反量化 MIX 路径）、`RotateQuant`（旋转量化，支持分组量化）算子，新增 `FlatQuant` 样例；`FusedMatMul`（FMM）支持 ReLU 激活，`QuantBatchMatmul`（QBMM）MX 支持 FP8/FP4 ScaleNZ 布局，新增 SiLU + MXFP8、A4W4 BF16 WeightNZ SwiGLU 量化 epilogue，GM→L1 搬运使能 PreAllocate，examples 新增 torch 调用路径。
 - [2026/09] 支持 `GemmSyrk`（对称秩K更新 SYRK）、`GroupedMatmulFinalizeRouting`（GMMFR，MXFP4/MXFP8 + WeightNZ）算子；`GroupedMatmul`（GMM）非量化支持稀疏与 GELU 后处理融合，`QuantGroupedMatmul`（QGMM）SwiGLU MX 支持 weight NZ/ZN 布局，`WeightQuantBatchMatmul`（WQBMM）支持 A16W8 量化，`QuantBatchMatmul`（QBMM）新增伪量化 A8W4 PerGroup 量化，`BatchMatMul` 新增 IterBatch 模板，SwiGLU MX epilogue 支持 BLAS scale。
 - [2026/08] 支持 `FusedMatMul`（MatMul + Scale + Add 融合矩阵乘）、`WeightQuantBatchMatmul`（Weight-only 量化）、`QuantGroupedMatmul`（QGMM）Swiglu 激活量化融合（GMMSGQ），`GroupedMatmul`（GMM）支持 S8S4/S4S4 量化。
@@ -40,7 +41,7 @@ ops-tensor/
 
 | 算子名称 | 描述 | 实现变体 | 状态 |
 |---------|------|---------|------|
-| MatMul | 矩阵乘运算 | Basic / A 全载 / B 全载 / Fixpipe / StreamK | ✅ 已实现 |
+| MatMul | 矩阵乘运算 | Basic / A 全载 / B 全载 / Fixpipe / StreamK / FP32 仿真（BF16x9） | ✅ 已实现 |
 | BatchMatMul | 批量矩阵乘运算 | Broadcast / IterBatch Broadcast | ✅ 已实现 |
 | FusedMatMul | 融合矩阵乘运算（MatMul + Scale + Add） | Elemwise（add/mul）/ Sigmoid | ✅ 已实现 |
 | TransposeBatchMatMul（TBMM） | 转置批量矩阵乘运算 | Basic | ✅ 已实现 |

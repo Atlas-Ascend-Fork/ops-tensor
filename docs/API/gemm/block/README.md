@@ -23,6 +23,7 @@
 | [block_mmad_wqmm_mix_prologue_fixpipe_quant](./block_mmad_wqmm_mix_prologue_fixpipe_quant.md) | AIV 反量化 B 写入 L1 后的 T-CG per-group A8W4 AIC BlockMmad，Fixpipe 乘 yScale 输出 |
 | [block_mmad_wqmm_mix_weight_prologue](./block_mmad_wqmm_mix_weight_prologue.md) | 权重反量化矩阵乘的 AIC 计算、L1 空间划分及缓冲同步 |
 | [block_mmad_matmul_iterbatch](./block_mmad_matmul_iterbatch.md) | IterBatch 矩阵乘 Block，多 batch 驻留 L1、跨 tile 预取流水，ON_THE_FLY / ND_FIXPIPE_1_2 两种输出 |
+| [block_mmad_matmul_fp32_emu_bf16x9](./block_mmad_matmul_fp32_emu_bf16x9.md) | FP32 仿真 BF16x9 矩阵乘 Block，从 workspace 读取 3+3 BF16 分量，9 个 mmad 累加到 3 个尺度桶 |
 
 ### BlockScheduler（任务调度）
 | 组件名 | 描述 |
@@ -37,6 +38,7 @@
 | [block_scheduler_matmul_swat_with_tail_split](./block_scheduler_matmul_swat_with_tail_split.md) | 通用 M/N SWAT 扫描、尾块合并和 compact tail split |
 | [block_scheduler_wqmm_block_split](./block_scheduler_wqmm_block_split.md) | 固定核分核调度器：每核一个 M/N 责任矩形，核内 ORDER_M/ORDER_N swizzle 遍历 |
 | [block_scheduler_matmul_iterbatch](./block_scheduler_matmul_iterbatch.md) | IterBatch 调度器：batch 分组 tile 映射、尾组余数分配（跨核步进由 kernel 承担） |
+| [block_scheduler_matmul_fp32_emu_bf16](./block_scheduler_matmul_fp32_emu_bf16.md) | FP32 仿真 BF16x9 调度器：按 host 预计算的布局量解码 split / gemm / merge 三相位的 work unit |
 
 ## 公共框架
 
@@ -72,7 +74,8 @@ BlockMmad
     │       ├── MatmulWithWeightQuantMx (QBMM MXA8W4 固定 K、AIC ScaleB)
     │       ├── GroupedMatmulWithWeightQuantMx (GMM MXA8W4 动态 K、AIV ScaleB)
     │       ├── MatmulWithScaleMxL0CPingpong (QBMM MX L0C PingPong)
-    │       └── GroupedMatmulWithScaleMx (QGMM MX 量化)
+    │       ├── GroupedMatmulWithScaleMx (QGMM MX 量化)
+    │       └── MatmulEmuBf16 (FP32 仿真 BF16x9)
     ├── 数据类型 (AType, BType, CType, BiasType)
     ├── 布局类型 (LayoutA, LayoutB, LayoutC, LayoutBias)
     └── 计算流程
@@ -97,6 +100,7 @@ BlockMmad
 | BlockMmadMxL0CPingpong | MatmulWithScaleMxL0CPingpong | GM | MxFP4/MxFP8 | ScaleA + ScaleB | 可配置 (2、3 或 4) | 固定双缓冲 | 支持 | 无 | QBMM MX L0C PingPong Kernel |
 | BlockMmad（MX 权重前处理） | MatmulWithWeightQuantMx / GroupedMatmulWithWeightQuantMx | GM | FP8 + packed FP4 | ScaleA + ScaleB | 2 或 4 | 固定单缓冲 | AIV 提供 | 有（Kernel 层 ready/free 标志） | QBMM Weight ND/NZ；GMM Weight NZ、A 跨 B 块复用 |
 | BlockMmadMatmulIterbatch | MatmulIterBatch | GM 或 UB | 不支持 | 不支持 | 整组双缓冲 | 可配置 | 支持 | 有（Fixpipe 模式） | IterBatch Matmul |
+| BlockMmad（MatmulFp32EmuBf16Policy） | MatmulEmuBf16 | GM workspace（3 个尺度桶） | 不支持（FP32 输入已拆成 BF16） | 不支持 | 固定双缓冲 | 固定单缓冲（3 桶区） | 支持（fp32） | 无（Kernel 层 SyncAll） | FP32 仿真 BF16x9 Kernel |
 
 ## 使用流程
 

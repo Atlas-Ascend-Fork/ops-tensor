@@ -13,6 +13,7 @@ matmul@ops-tensor:
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_compat.h
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_dual_level_scale.h
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_empty.h
+        - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_fp32_emu_bf16.h
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_types.h
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_fixpipe.h
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_iterbatch.h
@@ -20,6 +21,7 @@ matmul@ops-tensor:
         - ops/ops-tensor/include/blaze/epilogue/block/block_epilogue_muls_add.h
         - ops/ops-tensor/include/blaze/epilogue/fusion/default_fusion_op.h
         - ops/ops-tensor/include/blaze/gemm/block/block_mmad.h
+        - ops/ops-tensor/include/blaze/gemm/block/block_mmad_matmul_fp32_emu_bf16x9.h
         - ops/ops-tensor/include/blaze/gemm/block/block_mmad_iterbatch_broadcast.h
         - ops/ops-tensor/include/blaze/gemm/block/block_mmad_matmul_iterbatch.h
         - ops/ops-tensor/include/blaze/gemm/block/block_mmad_matmul_al1_full_load.h
@@ -34,6 +36,7 @@ matmul@ops-tensor:
         - ops/ops-tensor/include/blaze/gemm/block/block_scheduler_matmul_iterbatch.h
         - ops/ops-tensor/include/blaze/gemm/block/block_scheduler_matmul_basic.h
         - ops/ops-tensor/include/blaze/gemm/block/block_scheduler_matmul_streamk.h
+        - ops/ops-tensor/include/blaze/gemm/block/block_scheduler_matmul_fp32_emu_bf16.h
         - ops/ops-tensor/include/blaze/gemm/block/block_scheduler_grouped_matmul.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_batch_matmul_broadcast.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_batch_matmul_iterbatch_broadcast.h
@@ -41,6 +44,7 @@ matmul@ops-tensor:
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_matmul_al1_full_load.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_matmul_basic.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_matmul_bl1_full_load.h
+        - ops/ops-tensor/include/blaze/gemm/kernel/kernel_matmul_fp32_emu_bf16.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_matmul_emu_split_weight.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_matmul_fixpipe_opti.h
         - ops/ops-tensor/include/blaze/gemm/kernel/kernel_matmul_streamk.h

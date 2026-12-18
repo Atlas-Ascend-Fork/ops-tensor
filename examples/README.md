@@ -115,7 +115,7 @@ C++（ACL 直调）样例位于 `acl/` 下；Python（torch 接口）样例位�
 
 | 算子目录                           | 样例                                                                                         | 说明                                     |
 | ---------------------------------- | -------------------------------------------------------------------------------------------- | ---------------------------------------- |
-| `acl/mat_mul/`                       | mat_mul_basic, mat_mul_streamk, mat_mul_a_fullload, mat_mul_b_fullload, mat_mul_fixpipe_opti | 矩阵乘法样例                             |
+| `acl/mat_mul/`                       | mat_mul_basic, mat_mul_streamk, mat_mul_a_fullload, mat_mul_b_fullload, mat_mul_fixpipe_opti, [matmul_emu_bf16x9](acl/mat_mul/matmul_emu_bf16x9/README.md) | 矩阵乘法样例，含 FP32 仿真 BF16x9 |
 | `acl/batch_mat_mul/`                 | mat_mul_bmm_broadcast, mat_mul_iterbatch_broadcast, mat_mul_iterbatch                     | 批量矩阵乘法样例                         |
 | `acl/fused_mat_mul/` | [fused_mat_mul_sigmoid](acl/fused_mat_mul/fused_mat_mul_sigmoid/README.md) | 矩阵乘与 sigmoid 融合，支持 FP16/BF16、转置及可选 bias |
 | `acl/confidence_head_fused/` | [confidence_head_fused_mix](acl/confidence_head_fused/confidence_head_fused_mix/README.md) | ConfidenceHeadFused GEMV Mix 样例 |

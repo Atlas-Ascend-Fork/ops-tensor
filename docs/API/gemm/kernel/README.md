@@ -44,6 +44,7 @@
 | [kernel_matmul_syrk](./kernel_matmul_syrk.md) | 对称秩 k 更新 `C = alpha*(A@A^T) + beta*C`，只遍历上三角槽位，`full` 镜像 tile 转置写出、`up`/`low` 单图像 split-M，每个槽位单条 Mmad 链 |
 | [kernel_tbmm_basic](./kernel_tbmm_basic.md) | TBMM 基础 Kernel，在 MatmulBasic 上扩展 Batch 维度调度、batchSplitFactor 切分与 A 矩阵 Batch 维转置（PERM_X1 非连续） |
 | [kernel_tqbmm](./kernel_tqbmm.md) | TQBMM 三个 GemmUniversal 特化（MX / FP8 Mix / HIFP8 Fixpipe Quant），共享 3D batch 循环与 `perm_x1=[1,0,2]` 非连续遍历 |
+| [kernel_matmul_fp32_emu_bf16](./kernel_matmul_fp32_emu_bf16.md) | FP32 仿真 BF16x9 Kernel，AIV 拆分 + AIC 9-mmad + AIV 精确合并，用于 FP32 高精度矩阵乘 |
 
 ## 公共框架
 
@@ -88,6 +89,7 @@ KernelMatmul
 | KernelMatmulWithScaleAdd | AIC + AIV 双核 | 不支持 | alpha + beta | BlockEpilogueFmmWithScaleAdd | 不需要 | 多 batch | MatmulBasic | 有 | FusedMatMul scale_add |
 | GemmUniversal（KernelMmadWithEpilogue / sigmoid） | AIC + AIV 双核 | 不支持 | 不支持 | BlockEpilogueMatmulWithSigmoid | 不需要 | 单 batch | MatmulBasic | 有 | FusedMatMul sigmoid |
 | KernelMatmulIterbatch | 仅 AIC / AIC+AIV | 不支持 | 不支持 | BlockEpilogueIterbatch | 不需要 | 多 batch | MatmulIterBatch | 有（Fixpipe） | IterBatch Matmul |
+| GemmUniversal（MatmulFp32EmuBf16Policy） | AIC + AIV 双核 | 不支持（FP32 输入拆成 BF16） | 不支持 | `BlockEpilogueFp32EmuBf16<MatmulFp32EmuBf16Policy>` | 需要 | 单 batch | BlockSchedulerMatmulFp32EmuBf16 | 有（SyncAll） | FP32 仿真 BF16x9 Matmul |
 
 ## 使用流程
 

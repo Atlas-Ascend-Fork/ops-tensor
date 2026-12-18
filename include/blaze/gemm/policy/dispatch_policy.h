@@ -61,8 +61,9 @@ struct KernelWqgmmMxMix {};                        // Grouped MX mix kernel with
 struct KernelGmmSwiGluMixMx {};                    // MIX AIC+AIV schedule for GroupedMatmul + SwiGLU + MX quant
 struct KernelGmmSwiGluMix {};                      // INT8 grouped matmul, weighted SwiGLU and whole-row INT8 quant
 struct KernelMatmulEmuSplitWeight {};              // Double bf16 matmul to simulate fp32 (AIC+AIV)
-struct KernelMmadWithScaleMxMix {};                // Multi-block with Mx scale, epilogue after block mmad
-struct KernelQgmmMxMixFinalizeRouting {};          // MIX AIC+AIV schedule for GroupedMatmulFinalizeRouting MX
+struct KernelMatmulFp32EmuBf16 {};        // BF16x9 matmul to emulate fp32 (AIV split prologue + AIC 3-bucket mmad)
+struct KernelMmadWithScaleMxMix {};       // Multi-block with Mx scale, epilogue after block mmad
+struct KernelQgmmMxMixFinalizeRouting {}; // MIX AIC+AIV schedule for GroupedMatmulFinalizeRouting MX
 // MIX AIC+AIV schedule for GroupedMatmulFinalizeRouting per-token dequant (INT8/FP8/HIFLOAT8
 // full-quantization, L0C -> UB splitM -> vector dequant + logit muls + routing scatter).
 struct KernelQgmmMixPertokenFinalizeRouting {};
@@ -160,6 +161,27 @@ struct WeightQuantMxPolicy {
  */
 using MatmulWithWeightQuantMx = WeightQuantMxPolicy<KernelMixWithWeightPrologue, WeightPrologueMxKSchedule::FIXED,
                                                     WeightPrologueMxScaleBSource::AIC>;
+
+/**
+ * @struct MatmulFp32EmuBf16Policy
+ * @brief FP32-emulated BF16x9 matrix multiplication.
+ *        The AIV split prologue splits each FP32 operand into three BF16
+ *        components (the two residual components in the 2^8 domain) and
+ *        stores them into the GM workspace; the AIC block streams them back
+ *        (L1/L0), issues nine BF16 mmads grouped into three scale-consistent
+ *        L0C accumulators and fixpipes them into the workspace; the epilogue
+ *        merges the buckets with exact power-of-two rescales:
+ *        acc0 = A0B0; acc1 = A0B1 + A1B0 + A0B2 + A2B0;
+ *        acc2 = A1B1 + A1B2 + A2B1 + A2B2;
+ *        C = acc0 + acc1*2^-8 + acc2*2^-16 (compensated evaluation).
+ *        Phase synchronization is SyncAll full-core barriers in the kernel
+ *        layer (serial three-phase schedule); the components carry no
+ *        cross-core synchronization. The workspace layout contract lives in
+ *        blaze/gemm/block/block_scheduler_matmul_fp32_emu_bf16.h.
+ */
+struct MatmulFp32EmuBf16Policy {
+    using ScheduleType = KernelMatmulFp32EmuBf16;
+};
 
 /**
  * @struct MatmulWithWeightQuantPergroup
