@@ -42,6 +42,7 @@
 | [kernel_matmul_iterbatch](./kernel_matmul_iterbatch.md) | IterBatch MatMul Kernel，多 batch 驻留 L1 流水计算，支持 ON_THE_FLY（AIC 直出）和 ND_FIXPIPE_1_2（AIC+AIV）两种输出 |
 | [kernel_grouped_matmul](./kernel_grouped_matmul.md) | 非量化 Grouped Matmul Kernel，支持 M/K 轴分组、不分组、cumsum/count/sparse groupList、ND/NZ weight |
 | [kernel_matmul_syrk](./kernel_matmul_syrk.md) | 对称秩 k 更新 `C = alpha*(A@A^T) + beta*C`，只遍历上三角槽位，`full` 镜像 tile 转置写出、`up`/`low` 单图像 split-M，每个槽位单条 Mmad 链 |
+| [kernel_matmul_symm](./kernel_matmul_symm.md) | 对称矩阵乘 Kernel（对标 cublas symm side=L）：`BlockSchedulerMatmulSymm` 调度；AIV prologue 合成对角块对称 D 写入 core-local workspace，延迟 Flag 8 到首次对角读取；双 AIV split-M epilogue |
 | [kernel_tbmm_basic](./kernel_tbmm_basic.md) | TBMM 基础 Kernel，在 MatmulBasic 上扩展 Batch 维度调度、batchSplitFactor 切分与 A 矩阵 Batch 维转置（PERM_X1 非连续） |
 | [kernel_tqbmm](./kernel_tqbmm.md) | TQBMM 三个 GemmUniversal 特化（MX / FP8 Mix / HIFP8 Fixpipe Quant），共享 3D batch 循环与 `perm_x1=[1,0,2]` 非连续遍历 |
 | [kernel_matmul_fp32_emu_bf16](./kernel_matmul_fp32_emu_bf16.md) | FP32 仿真 BF16x9 Kernel，AIV 拆分 + AIC 9-mmad + AIV 精确合并，用于 FP32 高精度矩阵乘 |

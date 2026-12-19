@@ -1,0 +1,4 @@
+casename,m,n,batch,alpha,beta,dtype,fill
+gemm_symm_inplace_basic_fp16,128,64,1,1.0,1.0,float16,up
+gemm_symm_inplace_basic_bf16,128,64,1,1.0,1.0,bfloat16,low
+gemm_symm_inplace_tail_fp16,17,10,2,1.5,0.5,float16,up

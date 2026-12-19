@@ -51,6 +51,13 @@ enum SyrkFillMode : uint8_t {
     SYRK_FILL_MODE_LOW = 2,
 };
 
+// Symmetric-matrix side selector (cublas symm side semantics); Symm currently
+// implements side = left only.
+enum SymmSide : uint8_t {
+    SYMM_SIDE_LEFT = 0,
+    SYMM_SIDE_RIGHT = 1,
+};
+
 constexpr int64_t WINDOW_LEN = 4UL;
 
 constexpr uint16_t DIMENSION_M = 0;

@@ -33,6 +33,7 @@
 #include "blaze/gemm/block/block_mmad_matmul_iterbatch.h"
 #include "blaze/gemm/block/block_mmad_matmul_streamk.h"
 #include "blaze/gemm/block/block_mmad_matmul_streamk_split_k.h"
+#include "blaze/gemm/block/block_mmad_matmul_symm.h"
 #include "blaze/gemm/block/block_mmad_matmul_syrk.h"
 #include "blaze/gemm/block/block_mmad_qbmm_mx.h"
 #include "blaze/gemm/block/block_mmad_qbmm_mx_l0c_pingpong.h"

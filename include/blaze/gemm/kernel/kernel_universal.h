@@ -36,6 +36,7 @@
 #include "blaze/gemm/kernel/kernel_matmul_iterbatch.h"
 #include "blaze/gemm/kernel/kernel_matmul_mix_weight_prologue.h"
 #include "blaze/gemm/kernel/kernel_matmul_streamk.h"
+#include "blaze/gemm/kernel/kernel_matmul_symm.h"
 #include "blaze/gemm/kernel/kernel_matmul_syrk.h"
 #include "blaze/gemm/kernel/kernel_matmul_with_epilogue.h"
 #include "blaze/gemm/kernel/kernel_matmul_with_scale_add.h"

@@ -45,6 +45,7 @@ struct KernelMmadWithEpilogue {};                  // Matmul with a dedicated AI
 struct KernelMmadFmmWithScaleAdd {};               // Fused matmul with scale/add epilogue
 struct KernelConfidenceHeadMix {};                 // GEMV with a confidence-head epilogue
 struct KernelMmadSyrk {};                          // Symmetric rank-k update, single nd2nz fetch per row-block
+struct KernelMmadSymm {};                          // Symmetric-matrix multiply, triangle-aware A fetch (zn2nz duality)
 struct KernelIterBatchBroadcast {};                // Multi-tile batchMatmul broadcast + iterbatch
 struct KernelIterBatch {};                         // Multi-tile batchMatmul iterbatch
 struct KernelMmadMultiBlockBmmBroadcast {};        // Multi-tile batchMatmul broadcast
@@ -502,6 +503,37 @@ struct MatmulSyrkFill {
 // against the default (full) fill mode. New code that needs up/low passes
 // MatmulSyrkFill<FillMode_> explicitly.
 using MatmulSyrk = MatmulSyrkFill<SYRK_FILL_MODE_FULL>;
+
+/**
+ * @struct MatmulSymm
+ * @brief Symmetric-matrix multiply (C = alpha * (A_sym @ B) + beta * C, cublas
+ * symm uplo semantics) policy. FillMode_ selects the valid triangle at compile
+ * time (SYRK_FILL_MODE_UP/LOW) and Side_ selects the symmetric-matrix side
+ * (currently left only), keeping both out of tiling data / runtime params.
+ *
+ * A is a square symmetric matrix whose valid data lives in one triangle
+ * (fill_mode "up"/"low"); the mirrored triangle is never read. The block
+ * walks the reduction axis in square block steps: for the output row-panel
+ * (i, n-chunk) it fetches the physical triangle block holding the logical
+ * A(i, q) tile once per q. When the logical orientation matches the stored
+ * one the NZ L1 view feeds L0A directly; otherwise the same bytes are
+ * reinterpreted through a ZN view (NZ(X) == ZN(X^T) fractal duality, the
+ * l1_to_l0a zn2nz copy), so the transposed operand costs no extra GM->L1
+ * traffic and no software transpose. B streams (block, baseN) tiles through
+ * the standard nd2nz -> ZN L0B path. The fp32 accumulator fixpipes out with
+ * the DUAL_DST_SPLIT_M distribution and both AIV sub-blocks cooperatively
+ * run the scale-add epilogue over their row halves.
+ */
+template <uint8_t FillMode_ = SYRK_FILL_MODE_UP, uint8_t Side_ = SYMM_SIDE_LEFT>
+struct MatmulSymm {
+    using ScheduleType = KernelMmadSymm;
+    static_assert(FillMode_ == SYRK_FILL_MODE_UP || FillMode_ == SYRK_FILL_MODE_LOW,
+                  "MatmulSymm<FillMode_, Side_>: FillMode_ must be SYRK_FILL_MODE_UP (1) or SYRK_FILL_MODE_LOW (2)");
+    static_assert(Side_ == SYMM_SIDE_LEFT,
+                  "MatmulSymm<FillMode_, Side_>: only side=left (SYMM_SIDE_LEFT=0) is supported");
+    static constexpr SyrkFillMode FILL_MODE = static_cast<SyrkFillMode>(FillMode_);
+    static constexpr SymmSide SIDE = static_cast<SymmSide>(Side_);
+};
 
 } // namespace Gemm
 } // namespace Blaze

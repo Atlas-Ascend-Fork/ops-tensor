@@ -24,12 +24,14 @@
 | [block_mmad_wqmm_mix_weight_prologue](./block_mmad_wqmm_mix_weight_prologue.md) | 权重反量化矩阵乘的 AIC 计算、L1 空间划分及缓冲同步 |
 | [block_mmad_matmul_iterbatch](./block_mmad_matmul_iterbatch.md) | IterBatch 矩阵乘 Block，多 batch 驻留 L1、跨 tile 预取流水，ON_THE_FLY / ND_FIXPIPE_1_2 两种输出 |
 | [block_mmad_matmul_fp32_emu_bf16x9](./block_mmad_matmul_fp32_emu_bf16x9.md) | FP32 仿真 BF16x9 矩阵乘 Block，从 workspace 读取 3+3 BF16 分量，9 个 mmad 累加到 3 个尺度桶 |
+| [block_mmad_matmul_symm](./block_mmad_matmul_symm.md) | 对称矩阵乘 Block：三角感知取数（NZ/ZN 对偶转置零拷贝），镜像三角不读；对角 q 读取 AIV prologue 写入 workspace 的对称 D，首次对角读取前等待 Flag 8 |
 
 ### BlockScheduler（任务调度）
 | 组件名 | 描述 |
 | :----------------------------------------------------------- | :------: |
 | [block_scheduler](./block_scheduler.md) | 公共框架：tile 切分、Z 型扫描、尾块处理 |
 | [block_scheduler_matmul_basic](./block_scheduler_matmul_basic.md) | Basic 调度器：尾块切分、L2Cache 配置 |
+| [block_scheduler_matmul_symm](./block_scheduler_matmul_symm.md) | Symm 调度器：`(行面板 i, N 块 nc)` 矩形网格（`baseM`/`baseN` 独立）、蛇形扫描复用 A 行面板与 B 列块 |
 | [block_scheduler_matmul_streamk](./block_scheduler_matmul_streamk.md) | StreamK 调度器：DP+SK 混合策略、K 轴切分 |
 | [block_scheduler_wqmm](./block_scheduler_wqmm.md) | WQMM 的 M/N 分核与三段 N 区间调度，提供分块坐标和有效长度 |
 | [block_scheduler_qbmm_mx](./block_scheduler_qbmm_mx.md) | QBMM 调度器：Batch 维度切分、量化对齐 |
