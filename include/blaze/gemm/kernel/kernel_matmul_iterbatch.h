@@ -13,7 +13,7 @@
  * \brief GemmUniversal partial specialization for the IterBatch path:
  *        blocks = CeilDiv(b, iterBatchL1), strided across cores. AIC software-pipelines
  *        the GM->L1 preload and fixpipes L0C to GM (ON_THE_FLY) or to the paired AIVs'
- *        UB (ND_FIXPIPE_1_2); the AIV epilogue writes the UB slots to GM in ND layout.
+ *        UB (adaptive ND_FIXPIPE_1_1/1_2); the AIV epilogue writes the UB slots to GM in ND layout.
  */
 
 #pragma once
@@ -68,13 +68,8 @@ public:
     {
         BlockEpilogue epilogueOp;
         BlockMmad blockMmadOp;
-        int64_t curBlockIdx = static_cast<int64_t>(AscendC::GetBlockIdx());
+        int64_t curBlockIdx = static_cast<int64_t>(Blaze::Gemm::GetCurrentBlockIdx());
         int64_t blockNum = static_cast<int64_t>(AscendC::GetBlockNum());
-        if constexpr (BlockMmad::IS_MIX) {
-            if ASCEND_IS_AIV {
-                curBlockIdx /= static_cast<int64_t>(AscendC::GetTaskRation());
-            }
-        }
         Init(params);
         Block::BlockSchedulerMatmulIterBatch<ProblemShape> bs(params.problemShape, params.schedulerParams);
         int64_t blockNums = bs.GetBlockNums();
@@ -95,7 +90,7 @@ public:
         SetL2Cache(gmA, gmB, params.schedulerParams.l2CacheDisable,
                    params.mmadParams.aGmAddr == params.mmadParams.bGmAddr);
         if constexpr (BlockMmad::IS_MIX) {
-            // This core's total tile count; the epilogue suppresses the release flag after its last tile.
+            // This core's total tile count; the epilogue suppresses the release after its last slot use.
             uint64_t mnL0Cnt = CeilDiv(m_, static_cast<uint64_t>(params.schedulerParams.baseM)) *
                                CeilDiv(n_, static_cast<uint64_t>(params.schedulerParams.baseN));
             uint64_t totalTiles = 0;

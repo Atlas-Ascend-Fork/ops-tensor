@@ -10,7 +10,7 @@
 
 /*!
  * \file block_epilogue_iterbatch.h
- * \brief AIV-side ND epilogue for the IterBatch path (ND_FIXPIPE_1_2)
+ * \brief AIV-side ND epilogue for the IterBatch path (adaptive ND_FIXPIPE_1_1/1_2)
  */
 
 #pragma once
@@ -31,12 +31,13 @@ public:
     using DataTypeOut = DataTypeOut_;
     using DataTypeIn = DataTypeIn_;
     static constexpr uint16_t AIC_SYNC_AIV_MODE_4 = 4;
-    static constexpr uint16_t SYNC_OFFSET = 2;
+    static constexpr uint32_t CV_RATIO = Gemm::MIX_CV_RATIO;
 
     struct Params {
         GM_ADDR cGmAddr{nullptr};
         TileShape problemShape{};
         uint64_t totalTiles{0};
+        uint64_t ubDB{1};
     };
 
     using AccumulatorTensorParams = Blaze::Epilogue::Block::AccumulatorTensorParams;
@@ -51,6 +52,7 @@ private:
     uint64_t m_{0};
     uint64_t n_{0};
     uint64_t totalTiles_{0};
+    uint64_t ubDB_{1};
     uint64_t subBlockIdx_{0};
     uint64_t l0CEventId_{0};
     __gm__ DataTypeOut* cGmAddr_ = nullptr;
@@ -67,7 +69,8 @@ __aicore__ inline void BlockEpilogueIterbatch<DataTypeOut_, DataTypeIn_>::Init(c
     m_ = static_cast<uint64_t>(asc::te::get<0>(params.problemShape));
     n_ = static_cast<uint64_t>(asc::te::get<1>(params.problemShape));
     totalTiles_ = params.totalTiles;
-    subBlockIdx_ = static_cast<uint64_t>(AscendC::GetSubBlockIdx()) & 0x1;
+    ubDB_ = params.ubDB;
+    subBlockIdx_ = static_cast<uint64_t>(AscendC::GetSubBlockIdx());
 }
 
 template <typename DataTypeOut_, typename DataTypeIn_>
@@ -87,6 +90,7 @@ __aicore__ inline void BlockEpilogueIterbatch<DataTypeOut_, DataTypeIn_>::operat
                                                                                      uint64_t innerBatch)
 {
     const uint64_t rowStride = innerBatch * n_;
+    const uint64_t ackReuseStride = static_cast<uint64_t>(CV_RATIO) * ubDB_;
     const uint64_t batchStride = innerBatch == 1 ? m_ * n_ : n_;
     uint64_t mL0Cnt = Gemm::CeilDiv(m_, baseM);
     uint64_t nL0Cnt = Gemm::CeilDiv(n_, baseN);
@@ -97,20 +101,25 @@ __aicore__ inline void BlockEpilogueIterbatch<DataTypeOut_, DataTypeIn_>::operat
         for (uint64_t iterNL0 = 0; iterNL0 < nL0Cnt; ++iterNL0) {
             uint64_t curNL0 = (iterNL0 == nL0Cnt - 1) ? (n_ - (nL0Cnt - 1) * baseN) : baseN;
             for (uint64_t iterML0 = 0; iterML0 < mL0Cnt; ++iterML0) {
-                // Each sub-block consumes only the tiles routed into its own UB window (tile parity).
-                if ((l0CEventId_ & 0x1) == subBlockIdx_) {
+                if ((l0CEventId_ % CV_RATIO) == subBlockIdx_) {
+                    const uint64_t localTileIdx = l0CEventId_ / CV_RATIO;
                     uint64_t curML0 = (iterML0 == mL0Cnt - 1) ? (m_ - (mL0Cnt - 1) * baseM) : baseM;
                     // BMN copies all frames together; MBN writes one batch at a time.
                     const uint64_t copyBatch = innerBatch == 1 ? curIterBatchL0 : 1UL;
                     uint64_t rows = copyBatch * curML0;
                     uint64_t alignNL0 = Gemm::CeilAlign(curNL0, Gemm::BLOCK_CUBE);
+
+                    const uint16_t ubSlot = static_cast<uint16_t>(localTileIdx % ubDB_);
+                    const uint64_t ubOffset = static_cast<uint64_t>(ubSlot) * (AscendC::TOTAL_UB_SIZE / ubDB_);
                     auto copyUB2GM = asc::te::make_copy(asc::te::copy_ub_to_gm{});
-                    Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(0x0);
+                    Gemm::Sync::WaitForCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(
+                        static_cast<uint16_t>(Gemm::Sync::FIXPIPE_AIC_READY_FLAG_BASE + ubSlot));
                     for (uint64_t batchIdx = 0; batchIdx < curIterBatchL0; batchIdx += copyBatch) {
                         uint64_t offsetCGMOfCopyOut = (iter1 * mainIterBatchL0 + batchIdx) * batchStride +
                                                       iterML0 * baseM * rowStride + iterNL0 * baseN;
                         auto ubOut = asc::te::make_tensor(
-                            asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(batchIdx * curML0 * alignNL0),
+                            asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(
+                                ubOffset + batchIdx * curML0 * alignNL0 * sizeof(DataTypeIn)),
                             Gemm::MakeNDExtLayout<DataTypeIn>(static_cast<int64_t>(rows), static_cast<int64_t>(curNL0),
                                                               static_cast<int64_t>(alignNL0)));
                         auto gmOut = asc::te::make_tensor(
@@ -120,9 +129,11 @@ __aicore__ inline void BlockEpilogueIterbatch<DataTypeOut_, DataTypeIn_>::operat
                                                                static_cast<int64_t>(rowStride)));
                         asc::te::copy(copyUB2GM, gmOut, ubOut);
                     }
-                    // Suppress the release after this sub-block's last tile so every set/wait pair closes exactly.
-                    if (l0CEventId_ + SYNC_OFFSET < totalTiles_) {
-                        Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(SYNC_OFFSET);
+                    // Suppress the release after this AIV's last use of the UB slot so every set/wait pair closes
+                    // exactly.
+                    if (l0CEventId_ + ackReuseStride < totalTiles_) {
+                        Gemm::Sync::NotifyCube<AIC_SYNC_AIV_MODE_4, PIPE_MTE3>(
+                            static_cast<uint16_t>(Gemm::Sync::FIXPIPE_AIV_ACK_FLAG_BASE + ubSlot));
                     }
                 }
                 l0CEventId_++;

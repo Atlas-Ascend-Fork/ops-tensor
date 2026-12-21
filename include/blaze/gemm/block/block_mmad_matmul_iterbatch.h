@@ -10,7 +10,7 @@
 
 /*!
  * \file block_mmad_matmul_iterbatch.h
- * \brief MMAD block for the IterBatch path (ON_THE_FLY and ND_FIXPIPE_1_2).
+ * \brief MMAD block for the IterBatch path (ON_THE_FLY and adaptive ND_FIXPIPE_1_1/1_2).
  *        Tensor API pipeline:
  *        - 3D frame layouts, A/B multiple batches loaded into L1 per loop iteration
  *        - MNK tiling within each batch step (baseM/baseN/baseK may be smaller than M/N/K)
@@ -55,9 +55,6 @@ public:
     static constexpr bool TRANS_B = IsTrans<LayoutB>::value;
     static constexpr bool IS_MIX = (FixpOpt_ != MatMulL0C2Out::ON_THE_FLY);
     static constexpr uint16_t AIC_SYNC_AIV_MODE_4 = 4;
-    // 1:2 flag scheme: ready = slot * FLAG_ID_MAX, release = SYNC_OFFSET.
-    static constexpr uint16_t FLAG_ID_MAX = 16;
-    static constexpr uint16_t SYNC_OFFSET = 2;
     enum class CopyGM2L1Mode : uint32_t {
         ND2NZ = 0U,
         MERGE_ND2NZ = 1U,
@@ -79,6 +76,7 @@ public:
         uint64_t iterBatchL0{1};
         uint32_t aCopyGM2L1Mode{0};
         uint32_t bCopyGM2L1Mode{0};
+        uint64_t ubDB{1};
     };
 
 private:
@@ -110,6 +108,7 @@ public:
         isBias_ = params.biasGmAddr != nullptr;
         mainIterBatchL1_ = params.iterBatchL1;
         mainIterBatchL0_ = params.iterBatchL0;
+        ubDB_ = params.ubDB;
         aCopyGM2L1Mode_ = params.aCopyGM2L1Mode;
         bCopyGM2L1Mode_ = params.bCopyGM2L1Mode;
         loadBufId_ = 0;
@@ -185,7 +184,7 @@ public:
                         const auto& btSlot = bufMgr_.GetBTSlot(biasEventId_ & 0x1);
                         for (uint64_t iterMl0 = 0; iterMl0 < ml0Cnt; ++iterMl0) {
                             uint64_t curM = (iterMl0 == ml0Cnt - 1) ? (m_ - iterMl0 * baseM_) : baseM_;
-                            const auto& l0cSlot = bufMgr_.GetL0CSlot(l0cEventId_ % BUFFER_NUM);
+                            const auto& l0cSlot = bufMgr_.GetL0CSlot(l0CEventId_ % BUFFER_NUM);
                             L0TileInfo tileInfo{curIterBatchL0, curM, curN, 0, l0BatchOffset, 0, iterNl0, iterMl0};
                             {
                                 // M holds the L0C half for the whole K-loop; the release signals the fixpipe below
@@ -206,7 +205,7 @@ public:
                                 auto l0cLock = l0cSlot.LockFix();
                                 FixL0CToGM(gmC, l0cSlot, tileInfo);
                             }
-                            l0cEventId_++;
+                            l0CEventId_++;
                         }
                         biasEventId_++;
                     }
@@ -235,9 +234,10 @@ private:
     uint64_t baseK_{1};
     uint64_t mainIterBatchL1_{1};
     uint64_t mainIterBatchL0_{1};
+    uint64_t ubDB_{1};
     bool isBias_{false};
     uint64_t loadBufId_{0};
-    uint64_t l0cEventId_{0};
+    uint64_t l0CEventId_{0};
     uint64_t biasEventId_{0};
     uint64_t l0PingPong_{0};
     BufferManager<BUFFER_NUM, BUFFER_NUM, BUFFER_NUM> bufMgr_;
@@ -413,35 +413,38 @@ private:
     template <typename TensorC>
     __aicore__ inline void FixL0CToGM(const TensorC& gmC, const BufferSlot& l0cSlot, const L0TileInfo& tileInfo)
     {
-        auto l0cOutTensor = MakeL0CTensor(l0cSlot.Addr(), tileInfo.curIterBatchL0, tileInfo.curM, tileInfo.curN);
-        auto gmCSlice = gmC.slice(
-            asc::te::make_coord(tileInfo.l0BatchOffset,
-                                asc::te::make_coord(tileInfo.iterM * baseM_, tileInfo.iterN * baseN_)),
-            asc::te::make_shape(tileInfo.curIterBatchL0, asc::te::make_shape(tileInfo.curM, tileInfo.curN)));
-
         if constexpr (IS_MIX) {
-            // The first tile per sub-block needs no release wait; later tiles wait before overwriting its UB.
-            uint16_t slot = static_cast<uint16_t>(l0cEventId_ & 0x1);
-            if (l0cEventId_ > 1) {
-                Sync::WaitForVector<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(
-                    static_cast<uint16_t>(slot * FLAG_ID_MAX + SYNC_OFFSET));
+            const uint32_t targetSubBlockId = static_cast<uint32_t>(l0CEventId_ % MIX_CV_RATIO);
+            const uint64_t localTileIdx = l0CEventId_ / MIX_CV_RATIO;
+            const uint16_t ubSlot = static_cast<uint16_t>(localTileIdx % ubDB_);
+            if (localTileIdx >= ubDB_) {
+                Sync::WaitForVector<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(static_cast<uint16_t>(
+                    targetSubBlockId * Sync::MIX_FLAG_ID_MAX + Sync::FIXPIPE_AIV_ACK_FLAG_BASE + ubSlot));
             }
-            FixL0CToUB(slot, l0cSlot.Addr(), tileInfo.curIterBatchL0, tileInfo.curM, tileInfo.curN);
-            Sync::NotifyVector<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(static_cast<uint16_t>(slot * FLAG_ID_MAX));
+            FixL0CToUB(ubSlot, static_cast<uint8_t>(targetSubBlockId), l0cSlot.Addr(), tileInfo.curIterBatchL0,
+                       tileInfo.curM, tileInfo.curN);
+            Sync::NotifyVector<AIC_SYNC_AIV_MODE_4, PIPE_FIX>(static_cast<uint16_t>(
+                targetSubBlockId * Sync::MIX_FLAG_ID_MAX + Sync::FIXPIPE_AIC_READY_FLAG_BASE + ubSlot));
         } else {
+            auto l0cOutTensor = MakeL0CTensor(l0cSlot.Addr(), tileInfo.curIterBatchL0, tileInfo.curM, tileInfo.curN);
+            auto gmCSlice = gmC.slice(
+                asc::te::make_coord(tileInfo.l0BatchOffset,
+                                    asc::te::make_coord(tileInfo.iterM * baseM_, tileInfo.iterN * baseN_)),
+                asc::te::make_shape(tileInfo.curIterBatchL0, asc::te::make_shape(tileInfo.curM, tileInfo.curN)));
             auto copyL0C2GM = asc::te::make_copy(asc::te::copy_l0c_to_gm{}, asc::te::l0c_to_gm_trait_default{});
             asc::te::l0c_to_gm_params fixpParams(asc::te::unit_flag_mode::disable);
             asc::te::copy(copyL0C2GM.with(fixpParams), gmCSlice, l0cOutTensor);
         }
     }
 
-    __aicore__ inline void FixL0CToUB(uint16_t slot, uint64_t l0cAddr, uint64_t curIterBatchL0, uint64_t curM,
-                                      uint64_t curN)
+    __aicore__ inline void FixL0CToUB(uint16_t ubSlot, uint8_t subBlockId, uint64_t l0cAddr, uint64_t curIterBatchL0,
+                                      uint64_t curM, uint64_t curN)
     {
         uint64_t alignM = CeilAlign(curM, static_cast<uint64_t>(BLOCK_CUBE));
         uint64_t alignN = CeilAlign(curN, static_cast<uint64_t>(BLOCK_CUBE));
         // Batched NZ L0C -> NDExt UB via one multi-frame fixpipe: the compact frame stride (curM * alignN)
-        // packs each batch's valid rows densely, and sub_block_id = slot routes to the paired AIV's UB window.
+        // packs each batch's valid rows densely. ubSlot selects the per-AIV UB buffer, subBlockId selects
+        // the target paired AIV.
         auto ubShape = asc::te::make_shape(curIterBatchL0,
                                            asc::te::make_shape(asc::te::make_shape(asc::te::_1{}, alignM),
                                                                asc::te::make_shape(asc::te::_1{}, alignN)));
@@ -450,10 +453,11 @@ private:
                                                                   asc::te::make_stride(asc::te::_0{}, asc::te::_1{})));
         auto ubLayout = asc::te::make_pattern_layout<asc::te::nd_ext_layout_ptn, asc::te::layout_trait_default<CType>>(
             ubShape, ubStride);
+        const uint64_t ubOffset = static_cast<uint64_t>(ubSlot) * (AscendC::TOTAL_UB_SIZE / ubDB_);
         auto l0cBatched = MakeL0CTensor(l0cAddr, curIterBatchL0, curM, curN);
-        auto ubBatched = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, CType>(0), ubLayout);
+        auto ubBatched = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, CType>(ubOffset), ubLayout);
         auto copyL0C2UB = asc::te::make_copy(asc::te::copy_l0c_to_ub{}, asc::te::l0c_to_ub_trait_default{});
-        asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::disable, static_cast<uint8_t>(slot)};
+        asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::disable, subBlockId};
         asc::te::copy(copyL0C2UB.with(fixpParams), ubBatched, l0cBatched);
     }
 };
