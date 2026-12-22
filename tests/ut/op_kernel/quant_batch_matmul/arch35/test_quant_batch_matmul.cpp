@@ -1589,11 +1589,11 @@ TEST_F(QBMMV3Test, ExplicitMxSplitMBatchBias)
     CheckExplicitMxTile<fp8_e4m3fn_t, false, true>(64, 128, 128, 2, 2, true, true);
 }
 TEST_F(QBMMV3Test, ExplicitMxWithoutBatchBias) { CheckExplicitMxTile<fp8_e4m3fn_t>(128, 64, 128, 1, 1, true); }
-TEST(QbmmMxDn2NzTest, KeepsOriginalLayoutAboveMte1BudgetOnAscend950)
+TEST(QbmmMxDn2NzTest, RunsAboveMte1BudgetWithDn2NzEnabledOnAscend950)
 {
-    static_assert(!Blaze::Gemm::Tile::MxDn2NzTrait::SUPPORTED);
+    static_assert(Blaze::Gemm::Tile::MxDn2NzTrait::SUPPORTED);
     using MxType = fp8_e4m3fn_t;
-    // Both operands split with these tail sizes, for 50 MTE1 copies in the original layouts.
+    // Both operands split and pack with these tail sizes: 50 MTE1 copies exceed the budget of 22.
     const MxCaseCfg cfg{16, 16, 640, 1, 32, 32, 128, 640, 640, 2, false};
     RunMxWithoutBatchSmoke<MxType, MxType, float, float>(
         cfg, qbmm_mx_without_batch_kernel_entry<MxType, MxType, float, float, true>);

@@ -174,7 +174,7 @@ public:
             tileL1L0Param.curN = tileL1L0Param.curGmN;
         }
         if constexpr (CAN_USE_DN2NZ_A || CAN_USE_DN2NZ_B) {
-            SelectDn2NzOperands(tileL1L0Param);
+            SelectDn2NzOperands(tileL1L0Param, gmA.layout(), gmB.layout());
         }
         constexpr uint64_t halfL0cSize = AscendC::TOTAL_L0C_SIZE >> 1;
         const uint64_t l0cOffset = (l0cPingPong_ & 1) * halfL0cSize;
@@ -198,8 +198,6 @@ private:
     static constexpr bool CAN_USE_DN2NZ_A = Blaze::Gemm::Tile::MxDn2NzTrait::SUPPORTED && !IsFp4<AType>() && TRANS_A;
     static constexpr bool CAN_USE_DN2NZ_B = Blaze::Gemm::Tile::MxDn2NzTrait::SUPPORTED && !IsFp4<BType>() && !TRANS_B &&
                                             !CONCAT_N && !WEIGHT_NZ;
-    // Estimated issue budget for A/B matrix and scale MTE1 copies in one KL1 window.
-    static constexpr uint64_t MTE1_ISSUE_BUDGET_PER_KL1 = 28UL;
 
     template <bool Dn2NzMTE2TransA>
     using MakeLayoutAL1 = AscendC::Std::conditional_t<
@@ -328,7 +326,26 @@ private:
         }
     }
 
-    __aicore__ inline void SelectDn2NzOperands(const TileL1L0Param& tileL1L0Param)
+    template <uint64_t KAxis, typename Layout>
+    __aicore__ inline static bool CanPackDn2NzB8(uint64_t width, const Layout& layout)
+    {
+        // Reuse the Ascend 960DT B8 packing threshold for the GM source stride along K.
+        // The 128-byte limit applies to the distance between span starts, even when the spans overlap.
+        constexpr uint64_t MAX_PACK_STRIDE_BYTES = 128UL;
+        using Pattern = asc::te::get_layout_pattern<Layout>;
+        uint64_t loop1SrcStrideBytes = 0;
+        if constexpr (AscendC::Std::is_one_of_v<Pattern, asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn>) {
+            loop1SrcStrideBytes = asc::te::get<KAxis, 1>(layout.stride());
+        } else if constexpr (AscendC::Std::is_one_of_v<Pattern, asc::te::dn_layout_ptn, asc::te::nd_layout_ptn>) {
+            loop1SrcStrideBytes = asc::te::get<KAxis>(layout.stride());
+        }
+        // B8 uses one byte per element. Adjacent source spans must touch or overlap.
+        return loop1SrcStrideBytes > 0 && width >= loop1SrcStrideBytes && loop1SrcStrideBytes <= MAX_PACK_STRIDE_BYTES;
+    }
+
+    template <typename GmLayoutA, typename GmLayoutB>
+    __aicore__ inline void SelectDn2NzOperands(const TileL1L0Param& tileL1L0Param, const GmLayoutA& layoutA,
+                                               const GmLayoutB& layoutB)
     {
         // With K as the outer axis, the original L1 layout splits the MTE1 copy along K
         // when M for A or N for B rounds up to an odd number of 16-element blocks.
@@ -336,44 +353,41 @@ private:
         const bool splitA = TRANS_A && ((Blaze::Gemm::CeilDiv(tileL1L0Param.curM, BLOCK_CUBE) & 1UL) != 0UL);
         const bool splitB = !TRANS_B && !CONCAT_N && !WEIGHT_NZ &&
                             ((Blaze::Gemm::CeilDiv(tileL1L0Param.curN, BLOCK_CUBE) & 1UL) != 0UL);
-        dn2NzMTE2TransA_ = CAN_USE_DN2NZ_A && splitA;
-        dn2NzMTE2TransB_ = CAN_USE_DN2NZ_B && splitB;
+        const bool isCandidateA = CAN_USE_DN2NZ_A && splitA && sizeof(AType) == 1;
+        const bool isCandidateB = CAN_USE_DN2NZ_B && splitB && sizeof(BType) == 1;
 
-        // Estimate the L1-to-L0 MTE1 command count for one configured KL1 window.
-        // Each L0 K tile has two scale copies, one for A and one for B. Its matrix
-        // copy takes one command per operand, or ceil(baseK / C0) for a split copy.
-        // Use the per-window limit of 28 commands to decide whether to change the L1 layouts.
+        // The DN2NZ cost model budgets 32 MTE1 issues per configured KL1 window, including synchronization.
+        // With two L0 K tiles this leaves the previous budget of 28 copies. Other tile counts scale the reserve.
+        // Each L0 K tile has two scale copies. Its matrix copy takes one command
+        // per operand, or ceil(baseK / C0) for a split copy.
+        constexpr uint64_t MTE1_ISSUE_LIMIT = 32UL;
+        // MTE1 issues WaitFlag<M_MTE1> and SetFlag<MTE1_M> for each L0 K tile.
+        constexpr uint64_t SYNC_ISSUES_PER_L0_TILE = 2UL;
         const uint64_t l0Tiles = CeilDiv(kL1_, baseK_);
+        const uint64_t syncIssues = SYNC_ISSUES_PER_L0_TILE * l0Tiles;
+        const uint64_t MTE1_ISSUE_BUDGET_PER_KL1 = MTE1_ISSUE_LIMIT - Min(MTE1_ISSUE_LIMIT, syncIssues);
         constexpr uint64_t c0SizeA = static_cast<uint64_t>(asc::te::c0_element<AType>);
         constexpr uint64_t c0SizeB = static_cast<uint64_t>(asc::te::c0_element<BType>);
         const uint64_t splitACopies = CeilDiv(baseK_, c0SizeA) * l0Tiles;
         const uint64_t splitBCopies = CeilDiv(baseK_, c0SizeB) * l0Tiles;
         const uint64_t scaleCopies = 2UL * l0Tiles;
-
-        if ((dn2NzMTE2TransA_ && !dn2NzMTE2TransB_) &&
-            scaleCopies + splitACopies + (splitB ? splitBCopies : l0Tiles) <= MTE1_ISSUE_BUDGET_PER_KL1) {
-            // Only A is a DN2NZ candidate. Keep both original layouts if the matrix and scale
-            // commands stay within the limit, including any split commands for B.
-            dn2NzMTE2TransA_ = false;
-            dn2NzMTE2TransB_ = false;
-        }
-
-        if ((!dn2NzMTE2TransA_ && dn2NzMTE2TransB_) &&
-            scaleCopies + l0Tiles + splitBCopies <= MTE1_ISSUE_BUDGET_PER_KL1) {
-            // In the supported type pairs, a DN2NZ candidate for B also implies a non-packed A.
-            // A therefore has an unsplit copy here. Keep both original layouts when A's copies,
-            // B's split copies, and both scale copies per L0 K tile stay within the limit.
-            dn2NzMTE2TransA_ = false;
-            dn2NzMTE2TransB_ = false;
-        }
-
-        if (dn2NzMTE2TransA_ && dn2NzMTE2TransB_) {
-            if (scaleCopies + splitACopies + splitBCopies <= MTE1_ISSUE_BUDGET_PER_KL1) {
-                // Both matrix copies split. Their combined command count plus the scale
-                // commands stays within the limit, so keep both original layouts.
+        const uint64_t aCopies = splitA ? splitACopies : l0Tiles;
+        const uint64_t bCopies = splitB ? splitBCopies : l0Tiles;
+        const uint64_t originalCopies = scaleCopies + aCopies + bCopies;
+        // CopyAToL1 writes a full-load A only during the first output tile. Later N tiles must read
+        // that same layout even if their B copy count changes the budget decision.
+        const bool loadA = DispatchPolicy::FULL_LOAD_MODE == NONE_FULL_LOAD_MODE || abL1LoopCnt_ == 0;
+        if (originalCopies <= MTE1_ISSUE_BUDGET_PER_KL1) {
+            if (loadA) {
                 dn2NzMTE2TransA_ = false;
-                dn2NzMTE2TransB_ = false;
-            } else {
+            }
+            dn2NzMTE2TransB_ = false;
+        } else {
+            if (loadA) {
+                dn2NzMTE2TransA_ = isCandidateA && CanPackDn2NzB8<1>(tileL1L0Param.curM, layoutA);
+            }
+            dn2NzMTE2TransB_ = isCandidateB && CanPackDn2NzB8<0>(tileL1L0Param.curN, layoutB);
+            if (loadA && dn2NzMTE2TransA_ && dn2NzMTE2TransB_) {
                 if (tileL1L0Param.curM > tileL1L0Param.curN &&
                     scaleCopies + l0Tiles + splitACopies <= MTE1_ISSUE_BUDGET_PER_KL1) {
                     // M > N makes B the smaller operand for this K tile. Convert only B:

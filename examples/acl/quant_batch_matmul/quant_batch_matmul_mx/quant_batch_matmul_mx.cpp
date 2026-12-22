@@ -45,6 +45,7 @@
 #include "blaze/gemm/kernel/kernel_qbmm_mx_without_batch.h"
 #include "blaze/gemm/kernel/kernel_qbmm_streamk.h"
 #include "blaze/gemm/policy/dispatch_policy.h"
+#include "blaze/gemm/utils/common_utils.h"
 #include "data_utils.h"
 #include "platform/platform_ascendc.h"
 
@@ -65,8 +66,9 @@ static constexpr uint32_t L2_CACHE_DEFAULT_VALUE = 0U;
 /* Macros                                                                     */
 /* ========================================================================== */
 
-#define LAUNCH_KERNEL_IMPL(FULL_LOAD_MODE, WITHOUT_BATCH)                                                      \
-    quant_batch_matmul_mx_kernel<A_TYPE, B_TYPE, C_TYPE, LAYOUT_A, LAYOUT_B, FULL_LOAD_MODE, WITHOUT_BATCH>    \
+#define LAUNCH_KERNEL_IMPL(FULL_LOAD_MODE, WITHOUT_BATCH, DN2NZ_CASE)                                          \
+    quant_batch_matmul_mx_kernel<A_TYPE, B_TYPE, C_TYPE, LAYOUT_A, LAYOUT_B, FULL_LOAD_MODE, WITHOUT_BATCH,    \
+                                 DN2NZ_CASE>                                                                   \
         <<<p.blockNum, 0, p.stream>>>(p.dA, p.dB, p.dBias, p.dScaleA, p.dScaleB, p.dC, p.m, p.k, p.n, p.baseM, \
                                       p.baseN, p.baseK, p.kL1, p.scaleKL1, p.l1BufferNum, p.dbL0C, p.biasElements)
 
@@ -134,6 +136,7 @@ struct CliArgs {
     int64_t dbL0C = 1;
     bool aFullLoad = false;
     bool withoutBatch = false;
+    bool dn2NzWithoutBatch = false;
     bool l0cPingPong = false;
     bool streamK = false;
     std::string kernelVariant = "batch";
@@ -177,9 +180,11 @@ static bool ParseCliArgs(int argc, const char** argv, CliArgs& args)
     args.dbL0C = std::atoll(argv[17]);
     args.aFullLoad = ParseBool(argv[18]);
     args.kernelVariant = argv[19];
-    if (args.kernelVariant != "batch" && args.kernelVariant != "without_batch" &&
+    args.dn2NzWithoutBatch = args.kernelVariant == "dn2nz_without_batch";
+    if (args.kernelVariant != "batch" && args.kernelVariant != "without_batch" && !args.dn2NzWithoutBatch &&
         args.kernelVariant != "l0c_pingpong" && args.kernelVariant != "streamk") {
-        std::fprintf(stderr, "Error: kernel_variant must be batch, without_batch, l0c_pingpong, or streamk.\n");
+        std::fprintf(stderr, "Error: kernel_variant must be batch, without_batch, dn2nz_without_batch, "
+                             "l0c_pingpong, or streamk.\n");
         return false;
     }
     args.withoutBatch = args.kernelVariant == "without_batch";
@@ -217,6 +222,25 @@ static bool ParseCliArgs(int argc, const char** argv, CliArgs& args)
     if (args.cDtype != "float16" && args.cDtype != "bfloat16" && args.cDtype != "float32") {
         std::fprintf(stderr, "Error: C dtype must be float16, bfloat16, or float32 (got '%s').\n", args.cDtype.c_str());
         return false;
+    }
+    if (args.dn2NzWithoutBatch) {
+        constexpr uint32_t MAX_BASE_MN = UINT32_MAX - Blaze::Gemm::ALIGN_MASK_32;
+        if (args.baseM > MAX_BASE_MN || args.baseN > MAX_BASE_MN || args.baseK > UINT32_MAX) {
+            std::fprintf(stderr, "Error: dn2nz_without_batch requires base_m and base_n <= %u and base_k <= %u.\n",
+                         MAX_BASE_MN, UINT32_MAX);
+            return false;
+        }
+        // A single core must keep the same M tile while visiting all N tiles in full-load mode.
+        const bool validDn2Nz = args.aDtype == "fp8_e4m3" && args.bDtype == "fp8_e4m3" && args.cDtype == "float32" &&
+                                !args.transB && args.format == "(ND,ND)" && args.bias == 0 && args.baseM >= args.m &&
+                                args.baseN > 0 && args.baseK > 0 && args.kL1 > 0 && args.kL1 % args.baseK == 0 &&
+                                args.scaleKL1 == args.kL1 && args.l1Buffers == 2 && args.dbL0C == 1;
+        if (!validDn2Nz) {
+            std::fprintf(stderr, "Error: dn2nz_without_batch requires fp8_e4m3*fp8_e4m3 -> float32, ND/ND, "
+                                 "transB=false, no bias, one M tile, positive tile sizes, tile_k_l1 divisible "
+                                 "by base_k, scale_k_l1=tile_k_l1, l1_buffers=2 and db_l0c=1.\n");
+            return false;
+        }
     }
     if (args.l0cPingPong) {
         const bool validL0cPingPong = args.aDtype == "fp8_e4m3" && args.bDtype == "fp8_e4m3" &&
@@ -296,7 +320,8 @@ static int64_t CalcNZElementCount(int64_t k, int64_t n, const std::string& dtype
 
 using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
 
-template <class AType, class BType, class CType, class LayoutA, class LayoutB, uint64_t FullLoadMode, bool WithoutBatch>
+template <class AType, class BType, class CType, class LayoutA, class LayoutB, uint64_t FullLoadMode, bool WithoutBatch,
+          bool Dn2NzCase>
 __global__ __aicore__ void quant_batch_matmul_mx_kernel(GM_ADDR aGm, GM_ADDR bGm, GM_ADDR biasGm, GM_ADDR scaleAGm,
                                                         GM_ADDR scaleBGm, GM_ADDR cGm, int64_t m, int64_t k, int64_t n,
                                                         uint64_t baseM, uint64_t baseN, uint64_t baseK, uint64_t kL1,
@@ -336,6 +361,11 @@ __global__ __aicore__ void quant_batch_matmul_mx_kernel(GM_ADDR aGm, GM_ADDR bGm
         params.qbmmParams.batchC3 = 1U;
         params.qbmmParams.batchC4 = 1U;
         params.qbmmParams.biasThreeDim = 0U;
+    }
+    if constexpr (Dn2NzCase) {
+        // Keep the logical scheduler widths above. Either FP8 L1 layout must fit in its slot.
+        baseM = Blaze::Gemm::Align32(baseM);
+        baseN = Blaze::Gemm::Align32(baseN);
     }
     params.qbmmParams.baseM = static_cast<uint32_t>(baseM);
     params.qbmmParams.baseN = static_cast<uint32_t>(baseN);
@@ -444,7 +474,7 @@ struct LaunchParams {
 };
 
 template <class A_TYPE, class B_TYPE, class C_TYPE, bool TransA, bool TransB, bool IsNzFormat, uint64_t FullLoadMode,
-          bool WithoutBatch>
+          bool WithoutBatch, bool Dn2NzCase = false>
 void LaunchKernel(const LaunchParams& p)
 {
     using BiasType = float;
@@ -453,7 +483,7 @@ void LaunchKernel(const LaunchParams& p)
         IsNzFormat, std::conditional_t<TransB, asc::te::zn_layout_ptn, asc::te::nz_layout_ptn>,
         std::conditional_t<TransB, asc::te::dn_ext_layout_ptn, asc::te::nd_ext_layout_ptn>>;
 
-    LAUNCH_KERNEL_IMPL(FullLoadMode, WithoutBatch);
+    LAUNCH_KERNEL_IMPL(FullLoadMode, WithoutBatch, Dn2NzCase);
 }
 
 template <class A_TYPE, class B_TYPE, uint64_t FullLoadMode, bool WithoutBatch>
@@ -478,6 +508,16 @@ void LaunchByFullLoad(const CliArgs& args, bool isNzFormat, const LaunchParams& 
         LaunchByC<A_TYPE, B_TYPE, Blaze::Gemm::A_FULL_LOAD_MODE, WithoutBatch>(args, isNzFormat, launchParams);
     } else {
         LaunchByC<A_TYPE, B_TYPE, Blaze::Gemm::NONE_FULL_LOAD_MODE, WithoutBatch>(args, isNzFormat, launchParams);
+    }
+}
+
+template <uint64_t FullLoadMode>
+void LaunchDn2NzWithoutBatch(const CliArgs& args, const LaunchParams& p)
+{
+    if (args.transA) {
+        LaunchKernel<fp8_e4m3fn_t, fp8_e4m3fn_t, float, true, false, false, FullLoadMode, true, true>(p);
+    } else {
+        LaunchKernel<fp8_e4m3fn_t, fp8_e4m3fn_t, float, false, false, false, FullLoadMode, true, true>(p);
     }
 }
 
@@ -521,7 +561,7 @@ static void Run(const CliArgs& args)
     aclrtStream stream{nullptr};
     ACLDeviceGuard guard(stream);
 
-    int64_t blockNum = GetAicCoreNum();
+    int64_t blockNum = args.dn2NzWithoutBatch ? 1 : GetAicCoreNum();
     if (blockNum <= 0) {
         std::cerr << "blockNum cannot be less than 0, but current: " << blockNum << std::endl;
         return;
@@ -656,6 +696,12 @@ static void Run(const CliArgs& args)
         LaunchL0cPingPong(args, launchParams);
     } else if (args.streamK) {
         LaunchStreamK(launchParams, deviceWorkspace);
+    } else if (args.dn2NzWithoutBatch) {
+        if (args.aFullLoad) {
+            LaunchDn2NzWithoutBatch<Blaze::Gemm::A_FULL_LOAD_MODE>(args, launchParams);
+        } else {
+            LaunchDn2NzWithoutBatch<Blaze::Gemm::NONE_FULL_LOAD_MODE>(args, launchParams);
+        }
     } else if (args.withoutBatch) {
         const bool supportedWithoutBatch = args.aDtype == "fp8_e4m3" && args.bDtype == "fp8_e4m3" &&
                                            args.cDtype == "float16" && !args.transA && !args.transB && !isNzFormat &&

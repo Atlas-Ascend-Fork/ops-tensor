@@ -4,7 +4,7 @@
 
 本示例演示基于 Blaze 框架的 MX 量化 Batch MatMul 算子在昇腾 NPU 上的实现。本样例对 A、B
 矩阵进行 MX 量化（FP8/FP4 激活 × FP8/FP4 权重），两侧各携带独立的 E8M0 MX Scale。
-`kernel_variant` 可选择 `batch`、`without_batch`、`l0c_pingpong` 或 `streamk`。这些变体共享
+`kernel_variant` 可选择 `batch`、`without_batch`、`dn2nz_without_batch`、`l0c_pingpong` 或 `streamk`。这些变体共享
 输入数据格式、CSV 配置和校验脚本。
 
 - **算子**: quant_batch_matmul
@@ -71,11 +71,33 @@ qbmm_mx_10240_1024_2624_FF_fp8e4m3_fp8e4m3_bfloat16_NZ,10240,1024,2624,0,fp8_e4m
 | l1_buffers             | L1 buffer 数（2/3/4）                     |
 | db_l0c                 | L0C double buffer 开关（1=关，2=开）      |
 | a_full_load            | A 全载到 L1（true/false）                 |
-| kernel_variant         | `batch`、`without_batch`、`l0c_pingpong` 或 `streamk` |
+| kernel_variant         | `batch`、`without_batch`、`dn2nz_without_batch`、`l0c_pingpong` 或 `streamk` |
 
 当前样例为 `without_batch` 和 `l0c_pingpong` 预编译 FP8 E4M3 × FP8 E4M3、FP16 输出、ND/ND、
 无转置、无 Bias 的固定组合；`streamk` 预编译 FP8 E4M3 × FP8 E5M2、FP16 输出、ND/ND、
 无转置、无 Bias 的固定组合。`batch` 路径覆盖下表中的完整组合。
+
+### DN2NZ 单核精度验证
+
+`dn2nz_without_batch` 使用普通 MX 路径，固定单个 AIC 连续处理同一 M 轴基本块的所有 N 轴基本块。
+布局由 `BlockMmad` 根据当前块和 GM 步长选择。该变体不强制执行转换。
+
+- 输入为 FP8 E4M3 × FP8 E4M3，输出为 FP32，格式为 `(ND,ND)`。A 可转置，B 不转置，无 Bias。
+- `base_m >= m`，`base_n`、`base_k` 和 `tile_k_l1` 为正数。`tile_k_l1` 是 `base_k` 的整数倍，
+  `scale_k_l1=tile_k_l1`，`l1_buffers=2`，`db_l0c=1`。选择分块时需保证矩阵和 Scale 能放入相应的片上缓冲区。
+- `base_m` 和 `base_n` 向上对齐到 32 的整数倍后必须能用 `uint32_t` 表示，因此两者最大为 `4294967264`。
+  `base_k` 直接写入 `uint32_t` 字段，最大为 `4294967295`。
+- 调度器使用 CSV 中的逻辑块宽。L1 为 A、B 分别按 32 个 FP8 元素向上对齐预留空间。
+  例如 `n=80`、`base_n=48` 时，调度宽度依次为 48、32，B 的 L1 空间按 64 列预留。
+- 对同一组输入分别设置 `a_full_load=false` 和 `true`。前者逐块重新加载 A，后者复用首块写入的 A。
+  两次输出都应与独立计算的 Golden 一致，尤其要检查最后一个 N 轴尾块。
+
+使用上述 CSV 列定义，通过 `--case` 传入定向用例文件。
+
+```bash
+bash examples/acl/common/run.sh --soc=ascend950 --ops=quant_batch_matmul \
+    --target=quant_batch_matmul_mx --case=/path/to/precision.csv
+```
 
 ### 结果输出
 
@@ -118,7 +140,7 @@ qbmm_mx_10240_1024_2624_FF_fp8e4m3_fp8e4m3_bfloat16_NZ,10240,1024,2624,0,fp8_e4m
 | 尾块处理             | M/N/K 尾块非对齐                               |
 | 多核                 | 大 shape 利用全部 AIC core                     |
 | Bias                 | 有/无                                          |
-| Kernel 变体          | batch（支持 Batch 广播）/ without-batch / L0C ping-pong / StreamK |
+| Kernel 变体          | batch（支持 Batch 广播）/ without-batch / DN2NZ 单核 / L0C ping-pong / StreamK |
 
 ## 代码结构
 

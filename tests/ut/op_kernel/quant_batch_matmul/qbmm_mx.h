@@ -215,8 +215,12 @@ __aicore__ inline void QBMML0CPingpongWrapper(GM_ADDR x1GM, GM_ADDR x2GM, GM_ADD
     kernel(params);
 }
 
+template <typename Block>
+using MxBlockIdentity = Block;
+
 template <typename AType, typename BType, typename CType, typename BiasType,
-          uint64_t FullLoadMode = Blaze::Gemm::NONE_FULL_LOAD_MODE, bool TransA = false>
+          uint64_t FullLoadMode = Blaze::Gemm::NONE_FULL_LOAD_MODE, bool TransA = false,
+          template <typename> class BlockAdapter = MxBlockIdentity>
 __aicore__ inline void QBMMMxWithoutBatchWrapper(GM_ADDR x1GM, GM_ADDR x2GM, GM_ADDR pertokenScaleGM, GM_ADDR scaleGM,
                                                  GM_ADDR biasGM, GM_ADDR yGM, const QBMMV3TilingData& tilingData)
 {
@@ -230,8 +234,8 @@ __aicore__ inline void QBMMMxWithoutBatchWrapper(GM_ADDR x1GM, GM_ADDR x2GM, GM_
                                                           Blaze::Gemm::KernelMmadWithScaleMxWithoutBatch>;
     using BlockScheduler = Blaze::Gemm::Block::BlockSchedulerQuantBatchMatmulV3<ProblemShape, FullLoadMode, LayoutA,
                                                                                 LayoutB, AType>;
-    using BlockMmad = Blaze::Gemm::Block::BlockMmad<DispatchPolicy, AType, LayoutA, BType, LayoutB, CType, LayoutC,
-                                                    BiasType, LayoutBias>;
+    using BlockMmad = BlockAdapter<Blaze::Gemm::Block::BlockMmad<DispatchPolicy, AType, LayoutA, BType, LayoutB, CType,
+                                                                 LayoutC, BiasType, LayoutBias>>;
     using BlockEpilogue = Blaze::Epilogue::Block::BlockEpilogueEmpty;
     using QBMMKernel = Blaze::Gemm::Kernel::GemmUniversal<ProblemShape, BlockMmad, BlockEpilogue, BlockScheduler>;
     using Params = typename QBMMKernel::Params;

@@ -19,6 +19,11 @@ include(${OPS_TENSOR_ROOT}/cmake/third_party/fetch_cann_cmake.cmake)
 
 project(ops_tensor_kernel_ut LANGUAGES CXX)
 
+# The CPU-debug PV stubs do not simulate matrix output. Only this UT reads private BlockMmad
+# state to check the layout selected by the kernel for each tile.
+set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/quant_batch_matmul/test_qbmm_mx_dn2nz.cpp" APPEND PROPERTY
+    COMPILE_OPTIONS -fno-access-control)
+
 # 代码覆盖率选项
 option(ENABLE_GCOV "Enable code coverage for kernel UT" OFF)
 
