@@ -143,7 +143,7 @@ Tile API 均以 Tensor 为参数，不暴露 UB 地址布局。
 
 - `blockResidual`、`pseudoQuery`、`numerator`、`logitMax`、`expSum` 均为 FP32；
 - `validBlocks` 为 UINT64，并裁剪到 `[0,N]`；
-- `0 < N <= asc::te::get_vf_len() / sizeof(float)`，当前 Ascend 950 为 `N <= 64`；
+- `0 < N <= VECTOR_REG_WIDTH / sizeof(float)`，当前 Ascend 950 为 `N <= 64`；
 - `D > 0`、`baseD > 0`、`dTileNum > 0`，且 `vUbBufferNum` 必须为 2；
 - `validBlocks == 0` 时跳过 Cube，`numerator` 输出全 0，`logitMax` 输出 FP32 最小有限值，`expSum` 输出全 1。
 - 非空输入执行 `Q * V^T -> RMS/softmax -> E * V`。

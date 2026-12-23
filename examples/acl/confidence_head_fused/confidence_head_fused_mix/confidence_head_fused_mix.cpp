@@ -212,15 +212,9 @@ bool Run(const Args& args)
     aclrtStream stream = nullptr;
     ACLDeviceGuard guard(stream);
     PlatformInfo platform;
-    if (!InitPlatformInfo(platform)) {
-        std::cerr << "The example requires arch35 and one AIC paired with two AIVs.\n";
-        return false;
-    }
-    bool socSupported = platform.socVersion == platform_ascendc::SocVersion::ASCEND950;
-#if defined(ASC_DEVKIT_VERSION_NUM) && ASC_DEVKIT_VERSION_NUM >= 90100000
-    socSupported = socSupported || platform.socVersion == platform_ascendc::SocVersion::ASCEND350;
-#endif
-    if (platform.aicNum == 0 || platform.aivNum != 2 * platform.aicNum || !socSupported) {
+    if (!InitPlatformInfo(platform) || platform.aicNum == 0 || platform.aivNum != 2 * platform.aicNum ||
+        (platform.socVersion != platform_ascendc::SocVersion::ASCEND950 &&
+         platform.socVersion != platform_ascendc::SocVersion::ASCEND350)) {
         std::cerr << "The example requires arch35 and one AIC paired with two AIVs.\n";
         return false;
     }

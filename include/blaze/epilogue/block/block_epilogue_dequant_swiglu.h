@@ -260,7 +260,7 @@ __aicore__ inline void BlockEpilogueDequantSwiglu::ComputeDequantSwiglu(uint32_t
                                                       statePitch * PACKED_SCALE_BYTES_PER_COLUMN);
     auto gateScale = actScale + statePitch;
     auto tokenScale = gateScale + statePitch;
-    const uint32_t elementsPerVf = asc::te::get_vf_len() / sizeof(float);
+    const uint32_t elementsPerVf = asc_get_vf_len() / sizeof(float);
     const uint16_t nLoops = static_cast<uint16_t>(Gemm::CeilDiv(n, elementsPerVf));
 
     asc_vf_call<DequantSwigluVf<Phase>>(rawAct, rawGate, actState, gateState, actScale, gateScale, tokenScale, rows, n,

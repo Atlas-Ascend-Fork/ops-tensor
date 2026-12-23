@@ -38,7 +38,7 @@ mmParams.ubDB = BlockEpilogue::UB_BUFFER_DEPTH;
 mmParams.ubPitchGran = BlockEpilogue::ROW_PITCH_GRANULARITY;
 ```
 
-`UB_BUFFER_DEPTH` 固定为 `1`。`ROW_PITCH_GRANULARITY` 等于 `asc::te::get_vf_len() / sizeof(float)`（arch35 下为 64），单位为 FP32 元素。切换为 BF16 输出时，将模板的第一个参数改为 `bfloat16_t`，行距仍按 FP32 累加元素计算。
+`UB_BUFFER_DEPTH` 固定为 `1`。`ROW_PITCH_GRANULARITY` 等于 `asc_get_vf_len() / sizeof(float)`，单位为 FP32 元素。切换为 BF16 输出时，将模板的第一个参数改为 `bfloat16_t`，行距仍按 FP32 累加元素计算。
 
 ## 核心接口
 

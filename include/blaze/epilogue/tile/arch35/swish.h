@@ -67,7 +67,7 @@ private:
         auto fullMask = AscendC::Reg::CreateMask<float>();
         auto tailMask = AscendC::Reg::UpdateMask<float>(tailCount);
         auto tailStoreMask = AscendC::Reg::UpdateMask<float>(tailAlignedCount);
-        constexpr uint32_t fp32ElementsPerRepeat = asc::te::get_vf_len() / sizeof(float);
+        constexpr uint32_t fp32ElementsPerRepeat = asc_get_vf_len() / sizeof(float);
         const uint64_t tailOffset = static_cast<uint64_t>(fullRepeats) * fp32ElementsPerRepeat;
         for (uint16_t row = 0; row < rowCount; ++row) {
             for (uint16_t repeat = 0; repeat < fullRepeats; ++repeat) {
@@ -110,7 +110,7 @@ __aicore__ inline void Swish::Run(const SrcTensor& srcTensor, const DstTensor& d
     const uint16_t rowCount = contiguous ? 1 : mSize;
     const uint32_t rowSize = contiguous ? elementCount : nSize;
     const uint64_t rowStride = contiguous ? rowSize : nAligned;
-    constexpr uint32_t fp32ElementsPerRepeat = asc::te::get_vf_len() / sizeof(SrcElementType);
+    constexpr uint32_t fp32ElementsPerRepeat = asc_get_vf_len() / sizeof(SrcElementType);
     const uint16_t fullRepeats = static_cast<uint16_t>(rowSize / fp32ElementsPerRepeat);
     const uint32_t tailCount = rowSize % fp32ElementsPerRepeat;
     const uint16_t tailRepeats = static_cast<uint16_t>(tailCount != 0);

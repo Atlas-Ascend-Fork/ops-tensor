@@ -349,9 +349,8 @@ private:
     __aicore__ inline void InitUbStorage(uint64_t bl1Pingpong, uint64_t vecPingpong, uint64_t nBubSize,
                                          uint64_t kBubSize, uint64_t scaleOffsetLen)
     {
-        // get_vf_len() returns the VF register width in bytes; a mask register is 1/8 of it (32 bytes),
-        // and dividing by sizeof(uint64_t) yields the mask register's uint64 word count.
-        constexpr uint32_t SCALE_MASK_WORD_NUM = asc::te::get_vf_len() / 8 / sizeof(uint64_t);
+        // '/ 8' converts VECTOR_REG_WIDTH (in bits) to bytes; the result is the uint64 word count of one mask register.
+        constexpr uint32_t SCALE_MASK_WORD_NUM = asc_get_vf_len() / 8 / sizeof(uint64_t);
         uint64_t vecWeightInLen;
         uint64_t vecWeightOutLen;
         if (bl1Pingpong == QUADRUPLE_BUFFER) {
@@ -389,7 +388,7 @@ private:
             inputSlots_[index] = {index * singleWeightInSize, static_cast<uint8_t>(index)};
             uint64_t outputOffset = weightOutBase + index * singleWeightOutSize;
             if constexpr (!IsTrans<LayoutB>::value) {
-                outputOffset = weightOutBase + index * static_cast<uint64_t>(asc::te::get_vf_len());
+                outputOffset = weightOutBase + index * static_cast<uint64_t>(AscendC::VECTOR_REG_WIDTH);
             }
             // The output mutex ids are offset from the input ids: the V pipe locks
             // both slots per phase and the ids must stay distinct (MX convention).
@@ -654,7 +653,8 @@ private:
             asc::te::make_mem_ptr<asc::te::location::ub, scaleType>((uint64_t)scaleBase),
             asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(groupNum, nLen));
 
-        const int64_t weightOutInterleave = static_cast<int64_t>(asc::te::get_vf_len()) * prologueParams_.BL1Pingpong;
+        const int64_t weightOutInterleave = static_cast<int64_t>(AscendC::VECTOR_REG_WIDTH) *
+                                            prologueParams_.BL1Pingpong;
         auto weightOut = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::ub, xType>((uint64_t)weightOutBase),
             Blaze::Gemm::NzRowPaddingLayout<xType>{}(kLen, nLen, static_cast<uint64_t>(weightOutInterleave)));
@@ -759,7 +759,8 @@ private:
                 CeilAlign<int64_t>(kBL1Len_, Blaze::Gemm::BLOCK_CUBE), nBL1Len_));
         auto l1Tensor = l1Full.slice(asc::te::make_coord(static_cast<int64_t>(0), nOffset),
                                      asc::te::make_shape(kLen, nLen));
-        const int64_t weightOutInterleave = static_cast<int64_t>(asc::te::get_vf_len()) * prologueParams_.BL1Pingpong;
+        const int64_t weightOutInterleave = static_cast<int64_t>(AscendC::VECTOR_REG_WIDTH) *
+                                            prologueParams_.BL1Pingpong;
         auto weightOutUb = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::ub, xType>((uint64_t)ubLocal),
             Blaze::Gemm::NzRowPaddingLayout<xType>{}(kLen, nLen, static_cast<uint64_t>(weightOutInterleave)));
@@ -775,7 +776,7 @@ private:
                                             uint16_t blockCount, int64_t srcStride, int64_t dstStride, int64_t runCount,
                                             int64_t l1OffsetStep)
     {
-        constexpr int32_t BLOCK_NUM_REG = asc::te::get_vf_len() / AscendC::ONE_BLK_SIZE;
+        constexpr int32_t BLOCK_NUM_REG = asc_get_vf_len() / AscendC::ONE_BLK_SIZE;
         uint32_t blockLen = BLOCK_NUM_REG;
         if (blockCount == 0 || blockLen == 0) {
             return;
@@ -813,17 +814,18 @@ private:
     __aicore__ inline void CopyVecOut2L1NzKSplit(uint64_t l1BaseBytes, int64_t l1Offset, __ubuf__ uint8_t* ubLocal,
                                                  int32_t bubKLen, int32_t bubNLen)
     {
-        constexpr int32_t BLOCK_NUM_REG = asc::te::get_vf_len() / AscendC::ONE_BLK_SIZE;
+        constexpr int32_t BLOCK_NUM_REG = asc_get_vf_len() / AscendC::ONE_BLK_SIZE;
         if (bubKLen < bubNLen) {
             uint16_t blockCount = static_cast<uint16_t>((Blaze::Gemm::BLOCK_CUBE >> 1) * bubNLen * sizeof(xType) /
-                                                        asc::te::get_vf_len());
+                                                        AscendC::VECTOR_REG_WIDTH);
             int64_t srcStride = (CeilDiv<int64_t>(vecKBL1Len_, Blaze::Gemm::BLOCK_CUBE) * 2 - 1) * BLOCK_NUM_REG;
-            int64_t dstStride = (kBL1Len_ * Blaze::Gemm::BLOCK_CUBE - asc::te::get_vf_len()) / AscendC::ONE_BLK_SIZE;
+            int64_t dstStride = (kBL1Len_ * Blaze::Gemm::BLOCK_CUBE - AscendC::VECTOR_REG_WIDTH) /
+                                AscendC::ONE_BLK_SIZE;
             CopyNzKSplitRuns(l1BaseBytes, l1Offset, ubLocal, blockCount, srcStride, dstStride,
-                             CeilDiv<int64_t>(bubKLen, Blaze::Gemm::BLOCK_CUBE >> 1), asc::te::get_vf_len());
+                             CeilDiv<int64_t>(bubKLen, Blaze::Gemm::BLOCK_CUBE >> 1), AscendC::VECTOR_REG_WIDTH);
         } else {
             uint16_t blockCount = static_cast<uint16_t>(bubKLen * Blaze::Gemm::BLOCK_CUBE * sizeof(xType) /
-                                                        asc::te::get_vf_len());
+                                                        AscendC::VECTOR_REG_WIDTH);
             int64_t srcStride = (prologueParams_.BL1Pingpong - 1) * BLOCK_NUM_REG;
             int64_t dstStride = 0;
             CopyNzKSplitRuns(l1BaseBytes, l1Offset, ubLocal, blockCount, srcStride, dstStride,

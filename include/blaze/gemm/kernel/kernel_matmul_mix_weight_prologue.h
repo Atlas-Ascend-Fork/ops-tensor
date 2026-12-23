@@ -77,7 +77,7 @@ private:
     using BiasL1Tensor = decltype(L1Storage{}.MakeBiasTensor(uint64_t{}, int64_t{}));
     static constexpr uint16_t FP4_PACK_SHIFT = 1U;
     static constexpr uint64_t OUTPUT_SYNC_ID_BASE = QUADRUPLE_BUFFER_COUNT;
-    static constexpr uint64_t VECTOR_ELEMENT_COUNT = static_cast<uint64_t>(asc::te::get_vf_len()) / sizeof(OutType);
+    static constexpr uint64_t VECTOR_ELEMENT_COUNT = static_cast<uint64_t>(AscendC::VECTOR_REG_WIDTH) / sizeof(OutType);
     static constexpr auto COPY_GM_TO_UB_ATOM = asc::te::make_copy(asc::te::copy_gm_to_ub{});
     static constexpr auto COPY_UB_TO_L1_ATOM = asc::te::make_copy(asc::te::copy_ub_to_l1{});
     static constexpr auto COPY_WEIGHT_GM_TO_UB_ATOM = asc::te::make_copy(Blaze::Gemm::Tile::CopyGM2UBWeight{});
@@ -264,7 +264,7 @@ __aicore__ inline uint64_t BLAZE_MATMUL_MIX_WEIGHT_PROLOGUE_CLASS::SingleBiasSiz
     if (!mmadParams.hasBias) {
         return 0UL;
     }
-    constexpr uint64_t VECTOR_ELEM = static_cast<uint64_t>(asc::te::get_vf_len()) / sizeof(BiasType);
+    constexpr uint64_t VECTOR_ELEM = static_cast<uint64_t>(AscendC::VECTOR_REG_WIDTH) / sizeof(BiasType);
     const uint64_t baseN = static_cast<uint64_t>(asc::te::get<MNK_N>(mmadParams.l1TileShape));
     return CeilAlign(baseN, VECTOR_ELEM) * sizeof(BiasType);
 }

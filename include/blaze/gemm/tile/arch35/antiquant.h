@@ -107,7 +107,7 @@ using AscendC::Reg::RegTensor;
 class AntiquantImplBase {
 protected:
     template <typename T>
-    static constexpr uint32_t VECTOR_REG_SIZE = asc::te::get_vf_len() / sizeof(T);
+    static constexpr uint32_t VECTOR_REG_SIZE = AscendC::VECTOR_REG_WIDTH / sizeof(T);
     static constexpr RegNS::CastTrait S8_TO_FP16_TRAIT_ODD = {
         RegNS::RegLayout::ZERO, RegNS::SatMode::UNKNOWN, RegNS::MaskMergeMode::ZEROING, AscendC::RoundMode::UNKNOWN};
 

@@ -131,7 +131,6 @@ private:
     __aicore__ inline void CopyScaleFromUb2Gm(uint16_t rowCount, uint32_t scaleCols, uint32_t scaleCopyCols,
                                               uint64_t gmOffset);
 
-#ifdef __NPU_ARCH__
     static constexpr AscendC::Reg::CastTrait TO_FLOAT = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN,
                                                          AscendC::Reg::MaskMergeMode::ZEROING,
                                                          AscendC::RoundMode::UNKNOWN};
@@ -143,7 +142,7 @@ private:
     static __simd_vf__ inline void SigmoidMulVf(__ubuf__ DataTypeIn* gate, __ubuf__ DataTypeMul* mul, uint16_t rows,
                                                 uint32_t cols, uint32_t stride)
     {
-        constexpr uint32_t lanes = asc::te::get_vf_len() / sizeof(float);
+        constexpr uint32_t lanes = asc_get_vf_len() / sizeof(float);
         const uint16_t repeats = static_cast<uint16_t>((cols + lanes - 1U) / lanes);
         AscendC::Reg::RegTensor<float> one;
         AscendC::Reg::Duplicate(one, 1.0F);
@@ -173,7 +172,6 @@ private:
             }
         }
     }
-#endif // __NPU_ARCH__
 
     const Params* params_{nullptr};
     __gm__ int8_t* quantOutputGmAddr_{nullptr};

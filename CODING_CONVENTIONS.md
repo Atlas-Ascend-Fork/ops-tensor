@@ -587,21 +587,3 @@ auto collect = [&](const Gemm::BufferSlot& firstBank) __aicore__ {
 // 正确，函数声明
 __aicore__ void GetFirstBank() {}
 ```
-
-### 2.21 禁止使用 VECTOR_REG_WIDTH，统一使用 asc::te::get_vf_len()
-
-向量寄存器宽度必须使用 Tensor API 提供的 `asc::te::get_vf_len()` 获取，禁止使用 `AscendC::VECTOR_REG_WIDTH` 常量或 C API 的 `asc_get_vf_len()`：
-`VECTOR_REG_WIDTH` 为 AscendC 设备侧常量，在 CANN 9.0.0/9.1.0 工具链的 host 解析 pass 不可见，混合编译（如 examples `--asc-aicore-lang` 单源编译）时会在类作用域非依赖初始化处编译失败；`asc_get_vf_len()` 为 C API，其定义按 `__NPU_ARCH__` 架构条件引入，同样存在 host pass 无定义的问题。Tensor API 的 `asc::te::get_vf_len()`（`tensor_api/utils/utils.h`）在 host/device 两端均可用，是唯一推荐的获取方式。
-
-```cpp
-// 错误：使用 AscendC::VECTOR_REG_WIDTH 常量（host pass 不可见）
-constexpr uint32_t elementsPerRepeat = AscendC::VECTOR_REG_WIDTH / sizeof(T);
-
-// 错误：使用 C API 的 asc_get_vf_len()（定义仅 device pass 引入）
-constexpr uint32_t elementsPerRepeat = asc_get_vf_len() / sizeof(T);
-
-// 正确：使用 Tensor API
-constexpr uint32_t elementsPerRepeat = asc::te::get_vf_len() / sizeof(T);
-```
-
-注意：`asc::te::get_vf_len()` 的底层定义按 arch 条件引入，在类模板的非依赖 constexpr 初始化式中仍会因 host pass 求值失败，此类场景需结合 2.5/2.16 使用 `__NPU_ARCH__` 包裹或将初始化移入 `__aicore__` 方法。

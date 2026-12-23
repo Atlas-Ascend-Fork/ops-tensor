@@ -80,7 +80,7 @@ inline void PergroupDataCopy(MaskReg& dst, uint8_t* src)
     // fixture maps only that scratch page; transfer its actual bytes to the
     // simulator's UB before forwarding the real register load.
     if (reinterpret_cast<uintptr_t>(src) == maskAddress) {
-        constexpr size_t bytes = asc::te::get_vf_len() / 8;
+        constexpr size_t bytes = AscendC::VECTOR_REG_WIDTH / 8;
         std::memcpy(physical, src, bytes);
         if (trace) {
             ++trace->maskLoads;

@@ -118,7 +118,7 @@ __global__ __aicore__ void BlockAttnResPrepareKernel(GM_ADDR blockResidual, GM_A
     params.epilogueParams.eWorkspaceElems = tiling.eWorkspaceElems;
     params.epilogueParams.vUbElems = tiling.vUbElems;
     params.epilogueParams.dotUbElems = tiling.dotUbElems;
-    params.epilogueParams.reduceUbElems = asc::te::get_vf_len() / sizeof(float);
+    params.epilogueParams.reduceUbElems = asc_get_vf_len() / sizeof(float);
     params.epilogueParams.softmaxUbElems = tiling.softmaxUbElems;
     params.epilogueParams.workspacePerCoreElems = tiling.workspacePerCoreElems;
     params.epilogueParams.epsilon = tiling.epsilon;

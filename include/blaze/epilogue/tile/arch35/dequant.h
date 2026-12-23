@@ -331,9 +331,8 @@ private:
 
         DequantW4Pergroup32NKParams<XType, WType, SType> vfParams;
         vfParams.outerExtend = static_cast<uint16_t>(nLen);
-        vfParams.innerExtend = static_cast<uint16_t>(
-            Blaze::Gemm::CeilDiv<int64_t>(Blaze::Gemm::CeilAlign<int64_t>(kLen, UB_ALIGN_SIZE_FOR_4_BITS),
-                                          static_cast<int64_t>(asc::te::get_vf_len())));
+        vfParams.innerExtend = static_cast<uint16_t>(Blaze::Gemm::CeilDiv<int64_t>(
+            Blaze::Gemm::CeilAlign<int64_t>(kLen, UB_ALIGN_SIZE_FOR_4_BITS), static_cast<int64_t>(asc_get_vf_len())));
         vfParams.dataBlockStride = static_cast<uint32_t>(dataBlockStride);
         vfParams.repeatStride = vfParams.dataBlockStride * static_cast<uint32_t>(OFFSET_8);
         vfParams.outDimOffset = static_cast<int32_t>(static_cast<int64_t>(AscendC::ONE_BLK_SIZE) -
@@ -383,7 +382,7 @@ private:
         DequantW4PergroupKNParams<XType, WType, SType> vfParams;
         vfParams.groupNumUb = groupNumUb;
         vfParams.vLLoopNumInGroup = static_cast<uint32_t>(static_cast<int64_t>(GroupSize) * C0_SIZE_B8 /
-                                                          static_cast<int64_t>(asc::te::get_vf_len()));
+                                                          static_cast<int64_t>(asc_get_vf_len()));
         vfParams.n1LoopNum = static_cast<uint32_t>(n1LoopNum);
         vfParams.bubNLen = static_cast<uint32_t>(n1LoopNum * C0_SIZE_B8);
         vfParams.scaleN1Stride = static_cast<uint32_t>(scaleRowPitch / n1LoopNum);
@@ -668,7 +667,7 @@ private:
               typename X2ScaleType, typename BiasDtype>
     static __simd_vf__ inline void DequantVf(DqVfParams<DataTypeOut, AccType, X2ScaleType, BiasDtype> params)
     {
-        uint32_t eleNumPerVf = asc::te::get_vf_len() / sizeof(AccType);
+        uint32_t eleNumPerVf = asc_get_vf_len() / sizeof(AccType);
         AscendC::Reg::MaskReg maskB16 = AscendC::Reg::CreateMask<bfloat16_t, AscendC::Reg::MaskPattern::ALL>();
         for (uint16_t mIdx = 0; mIdx < params.mSize; mIdx++) {
             uint32_t elementNum = static_cast<uint32_t>(params.nSize);
@@ -695,7 +694,7 @@ private:
     template <typename AccType>
     __aicore__ inline static uint32_t EleNumPerVf()
     {
-        return static_cast<uint32_t>(asc::te::get_vf_len() / sizeof(AccType));
+        return static_cast<uint32_t>(asc_get_vf_len() / sizeof(AccType));
     }
 
     template <typename AccType>

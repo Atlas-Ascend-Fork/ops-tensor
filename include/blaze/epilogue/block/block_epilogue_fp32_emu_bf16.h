@@ -120,7 +120,9 @@ public:
             asc::te::make_mem_ptr<asc::te::location::gm>(cGmAddr_ + AscendC::Std::get<0>(coord)),
             Blaze::Gemm::MakeNDExtLayout<float>(mLen, nLen, AscendC::Std::get<1>(coord)));
 
+#ifdef __NPU_ARCH__
         const uint32_t repeats = blkElems_ / FP32_LANES; // vector repeats of one row block
+#endif
         constexpr float invScale = Blaze::Gemm::MATMUL_FP32_EMU_BF16_SPLIT_INV_SCALE;
         for (uint32_t r0 = 0U; r0 < mLen; r0 += blkRows_) {
             const uint32_t rows = Blaze::Gemm::Min(blkRows_, mLen - r0);
@@ -132,7 +134,9 @@ public:
             //    them belong to the next tile or lie beyond the workspace.
             for (uint32_t j = 0U; j < Blaze::Gemm::MATMUL_FP32_EMU_BF16_WKS_ACC_COUNT; ++j) {
                 LoadChain(SLOT_SUM + j, j, 0U, 0U, blkOff, rows);
+#ifdef __NPU_ARCH__
                 asc_vf_call<ZeroVf>(UbBlkPtr(SLOT_COMP + j), repeats);
+#endif
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
@@ -150,10 +154,12 @@ public:
                     }
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+#ifdef __NPU_ARCH__
                     for (uint32_t j = 0U; j < Blaze::Gemm::MATMUL_FP32_EMU_BF16_WKS_ACC_COUNT; ++j) {
                         asc_vf_call<TwoSumVf>(UbBlkPtr(SLOT_SUM + j), UbBlkPtr(SLOT_COMP + j), UbBlkPtr(SLOT_PART + j),
                                               repeats);
                     }
+#endif
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
                 }
@@ -167,6 +173,7 @@ public:
             //    step: scale the source sum into P0 and TwoSum it into the
             //    target sum, then fold the scaled source compensation into the
             //    target compensation.
+#ifdef __NPU_ARCH__
             asc_vf_call<ScaleVf>(UbBlkPtr(SLOT_PART), UbBlkPtr(SLOT_SUM + ACC2), repeats, invScale);
             asc_vf_call<TwoSumVf>(UbBlkPtr(SLOT_SUM + ACC1), UbBlkPtr(SLOT_COMP + ACC1), UbBlkPtr(SLOT_PART), repeats);
             asc_vf_call<ScaleVf>(UbBlkPtr(SLOT_PART), UbBlkPtr(SLOT_COMP + ACC2), repeats, invScale);
@@ -176,6 +183,7 @@ public:
             asc_vf_call<ScaleVf>(UbBlkPtr(SLOT_PART), UbBlkPtr(SLOT_COMP + ACC1), repeats, invScale);
             asc_vf_call<AccumulateVf>(UbBlkPtr(SLOT_COMP + ACC0), UbBlkPtr(SLOT_PART), repeats);
             asc_vf_call<AccumulateVf>(UbBlkPtr(SLOT_SUM + ACC0), UbBlkPtr(SLOT_COMP + ACC0), repeats);
+#endif
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
 
@@ -212,8 +220,8 @@ private:
     // minimum block height.
     static constexpr uint32_t ROW_ALIGN = 8U;
 #ifdef __NPU_ARCH__
-    // fp32 lanes of one vector register (get_vf_len bytes per register).
-    static constexpr uint32_t FP32_LANES = static_cast<uint32_t>(asc::te::get_vf_len()) / sizeof(float);
+    // fp32 lanes of one vector register (asc_get_vf_len bytes per register).
+    static constexpr uint32_t FP32_LANES = static_cast<uint32_t>(asc_get_vf_len()) / sizeof(float);
 #endif
 
     // UB slot (blkRows_ x baseN, row width baseN) at blkElems_ fp32 granularity.
@@ -252,6 +260,7 @@ private:
 
     // Zero out count fp32 elements.
 
+#ifdef __NPU_ARCH__
     static __simd_vf__ inline void ZeroVf(__ubuf__ float* dst, uint32_t repeats)
     {
         auto fullMask = AscendC::Reg::CreateMask<float>();
@@ -310,6 +319,7 @@ private:
             AscendC::Reg::DataCopy<float, AscendC::Reg::StoreDist::DIST_NORM_B32>(dst + i * FP32_LANES, v, fullMask);
         }
     }
+#endif
 
     __gm__ float* wksFp32_{nullptr}; // FP32 accumulator region of the workspace
     __gm__ float* cGmAddr_{nullptr}; // ND FP32 output

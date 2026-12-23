@@ -101,31 +101,6 @@ set(ASCEND_ARCH_DIR "${ARCH}-linux")
 message(STATUS "Examples CANN arch dir: ${ASCEND_ARCH_DIR}")
 
 ##############################################################################
-# 3.5 CANN Version Detection
-##############################################################################
-# 解析 ascend_toolkit_install.info 的 version 字段，得到与 ASC_DEVKIT_VERSION_NUM
-# 同构的数值（如 9.1.0 -> 90100000），供样例按 CANN 版本门控（CANN_MIN 关键字）。
-set(BLAZE_CANN_VERSION_NUM 0)
-set(_cann_info_file "${ASCEND_HOME_PATH}/${ASCEND_ARCH_DIR}/ascend_toolkit_install.info")
-if(EXISTS "${_cann_info_file}")
-    file(STRINGS "${_cann_info_file}" _cann_info_lines)
-    foreach(_cann_line IN LISTS _cann_info_lines)
-        if(_cann_line MATCHES "^version=([0-9]+)\\.([0-9]+)\\.([0-9]+)")
-            math(EXPR BLAZE_CANN_VERSION_NUM
-                 "${CMAKE_MATCH_1} * 10000000 + ${CMAKE_MATCH_2} * 100000 + ${CMAKE_MATCH_3}")
-        endif()
-    endforeach()
-endif()
-if(BLAZE_CANN_VERSION_NUM)
-    message(STATUS "Examples CANN version: ${BLAZE_CANN_VERSION_NUM}")
-else()
-    message(STATUS "Cannot determine CANN version from ${_cann_info_file}; CANN_MIN gating disabled")
-endif()
-unset(_cann_info_file)
-unset(_cann_info_lines)
-unset(_cann_line)
-
-##############################################################################
 # 4. Public Include Directories
 ##############################################################################
 add_compile_options(
@@ -185,7 +160,6 @@ file(WRITE "${OPS_EXAMPLE_MANIFEST}" "# target|soc|status|source_dir\n")
 macro(ops_example_add_executable NAME)
     set(_ex_srcs ${ARGN})
     set(_ex_vers "")
-    set(_ex_cann_min "")
 
     # Optional leading "VER <version>" pair
     list(LENGTH _ex_srcs _ex_len)
@@ -198,24 +172,9 @@ macro(ops_example_add_executable NAME)
         endif()
     endif()
 
-    # Optional leading "CANN_MIN <num>" pair (ASC_DEVKIT_VERSION_NUM 同构数值，
-    # 如 90100000 表示 CANN >= 9.1.0)；依赖新版本工具链组件（如 pto 头文件）的
-    # 样例用其在旧版本 CANN 下自动跳过。
-    list(LENGTH _ex_srcs _ex_len)
-    if(_ex_len GREATER 1)
-        list(GET _ex_srcs 0 _ex_kw)
-        if("${_ex_kw}" STREQUAL "CANN_MIN")
-            list(GET _ex_srcs 1 _ex_cann_min)
-            list(REMOVE_AT _ex_srcs 0 1)
-        endif()
-    endif()
-
     string(REPLACE ";" "," _ex_ver_str "${_ex_vers}")
     if(NOT _ex_ver_str)
         set(_ex_ver_str "-")
-    endif()
-    if(NOT _ex_cann_min)
-        set(_ex_cann_min "-")
     endif()
 
     set(_ex_enabled TRUE)
@@ -224,10 +183,6 @@ macro(ops_example_add_executable NAME)
         if(_ex_hit EQUAL -1)
             set(_ex_enabled FALSE)
         endif()
-    endif()
-    if(BLAZE_CANN_VERSION_NUM GREATER 0 AND NOT _ex_cann_min STREQUAL "-" AND
-       BLAZE_CANN_VERSION_NUM LESS _ex_cann_min)
-        set(_ex_enabled FALSE)
     endif()
 
     if(_ex_enabled)

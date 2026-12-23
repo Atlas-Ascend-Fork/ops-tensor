@@ -150,6 +150,17 @@ private:
         __ubuf__ InType_* weight4BitPhyAddr;
         __ubuf__ OutType_* weight8BitPhyAddr;
     };
+    static __simd_callee__ inline void DecodeFastWeight(
+        AscendC::Reg::RegTensor<int8_t>& decoded, AscendC::Reg::RegTensor<int8_t>& shifted,
+        AscendC::Reg::RegTensor<int8_t>& rightShifted, AscendC::Reg::RegTensor<int8_t>& packed,
+        AscendC::Reg::RegTensor<int8_t>& laneShift, AscendC::Reg::RegTensor<int8_t>& rightShift,
+        AscendC::Reg::RegTensor<int8_t>& mask, AscendC::Reg::MaskReg& active)
+    {
+        AscendC::Reg::ShiftLeft(shifted, packed, laneShift, active);
+        AscendC::Reg::ShiftRight(rightShifted, shifted, rightShift, active);
+        AscendC::Reg::And(decoded, rightShifted, mask, active);
+    }
+
     static constexpr bool IS_E1M2 = AscendC::IsSameType<InType, fp4x2_e1m2_t>::value;
     static constexpr uint32_t SHIFT_RIGHT_SIZE = IS_E1M2 ? 0x3U : 0x2U;
     static constexpr uint32_t SHIFT_LEFT_SIZE = 0x4U;
@@ -161,26 +172,13 @@ private:
     static constexpr uint64_t PACKED_K32_ROW_WORDS = PACKED_K32_ROW_BYTES / GATHER_WORD_BYTES;
     static constexpr uint64_t PACKED_K64_ROW_WORDS = PACKED_K64_ROW_BYTES / GATHER_WORD_BYTES;
     static constexpr uint64_t K32_SLABS_PER_K64 = C0_SIZE_B4 / C0_SIZE_B8;
+    static constexpr uint64_t N_ROWS_PER_VF = static_cast<uint64_t>(AscendC::VECTOR_REG_WIDTH) / C0_SIZE_B8;
+    static constexpr uint64_t INPUT_GROUP_WORDS = N_ROWS_PER_VF * PACKED_K64_ROW_WORDS;
+    static constexpr uint32_t GATHER_WORD_COUNT = static_cast<uint32_t>(AscendC::VECTOR_REG_WIDTH) /
+                                                  FP4_VALUES_PER_BYTE / GATHER_WORD_BYTES;
     static constexpr uint16_t INDEX_GROUP_WORD_SHIFT = 3;
     static_assert((1UL << INDEX_GROUP_WORD_SHIFT) == PACKED_K32_ROW_WORDS,
                   "Gather index shift must match the packed K32 row size in uint16 words");
-
-#ifdef __NPU_ARCH__
-    static constexpr uint64_t N_ROWS_PER_VF = static_cast<uint64_t>(asc::te::get_vf_len()) / C0_SIZE_B8;
-    static constexpr uint64_t INPUT_GROUP_WORDS = N_ROWS_PER_VF * PACKED_K64_ROW_WORDS;
-    static constexpr uint32_t GATHER_WORD_COUNT = static_cast<uint32_t>(asc::te::get_vf_len()) / FP4_VALUES_PER_BYTE /
-                                                  GATHER_WORD_BYTES;
-
-    static __simd_callee__ inline void DecodeFastWeight(
-        AscendC::Reg::RegTensor<int8_t>& decoded, AscendC::Reg::RegTensor<int8_t>& shifted,
-        AscendC::Reg::RegTensor<int8_t>& rightShifted, AscendC::Reg::RegTensor<int8_t>& packed,
-        AscendC::Reg::RegTensor<int8_t>& laneShift, AscendC::Reg::RegTensor<int8_t>& rightShift,
-        AscendC::Reg::RegTensor<int8_t>& mask, AscendC::Reg::MaskReg& active)
-    {
-        AscendC::Reg::ShiftLeft(shifted, packed, laneShift, active);
-        AscendC::Reg::ShiftRight(rightShifted, shifted, rightShift, active);
-        AscendC::Reg::And(decoded, rightShifted, mask, active);
-    }
 
     static __simd_callee__ inline void InitializeGather(AscendC::Reg::RegTensor<uint16_t>& gatherIndex,
                                                         AscendC::Reg::RegTensor<uint16_t>& indexGroup,
@@ -280,7 +278,6 @@ private:
         ShiftW4ToW8ExtendedCallee(left);
         ShiftW4ToW8ExtendedCallee(right);
     }
-#endif // __NPU_ARCH__
 
     template <typename W, typename O>
     __aicore__ static inline ContinuousWeightParams MakeContinuousWeightParams(const W& input, const O& output)
@@ -291,7 +288,7 @@ private:
         params.loopKNum = AscendC::Std::get<1>(AscendC::Std::get<0>(input.layout().shape())) * K32_SLABS_PER_K64;
         params.nRealSizeAlign = AscendC::Std::get<1>(AscendC::Std::get<1>(input.layout().shape())) * BLOCK_CUBE;
         params.innerDstStride = AscendC::Std::get<1>(AscendC::Std::get<1>(output.layout().stride()));
-        params.innerLoopNum = (params.nRealSizeAlign * C0_SIZE_B8) / static_cast<uint64_t>(asc::te::get_vf_len());
+        params.innerLoopNum = (params.nRealSizeAlign * C0_SIZE_B8) / static_cast<uint64_t>(asc_get_vf_len());
         params.loopKDstStride = params.innerLoopNum * params.innerDstStride;
         return params;
     }
@@ -838,9 +835,8 @@ WQGMM_MX_PROLOGUE_TEMPLATE_PARAM
 __aicore__ inline auto WQGMM_MX_PROLOGUE_CLASS::MakeWeight8BitTensor(uint64_t mte2RealK, uint64_t nL1Size)
 {
     constexpr uint64_t SLOT_STRIDE = V3A8w4Fast ? WEIGHT_8BIT_TOTAL_SIZE / WEIGHT_8BIT_BUFFER_NUM :
-                                                  static_cast<uint64_t>(asc::te::get_vf_len()) * sizeof(OutType);
-    constexpr uint64_t INNER_SIZE = static_cast<uint64_t>(asc::te::get_vf_len()) *
-                                    (V3A8w4Fast ? 1UL : WEIGHT_8BIT_BUFFER_NUM);
+                                                  AscendC::VECTOR_REG_WIDTH * sizeof(OutType);
+    constexpr uint64_t INNER_SIZE = AscendC::VECTOR_REG_WIDTH * (V3A8w4Fast ? 1UL : WEIGHT_8BIT_BUFFER_NUM);
     return asc::te::make_tensor(
         asc::te::make_mem_ptr<asc::te::location::ub, OutType>(
             WEIGHT_8BIT_INIT_OFFSET + (ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1)) * SLOT_STRIDE),
@@ -1697,7 +1693,7 @@ private:
     __aicore__ static inline auto MakeMxConvertedWeightTensor(uint64_t mte2RealK, uint64_t nL1Size, uint64_t baseOffset,
                                                               uint64_t slot, uint64_t bufferCount)
     {
-        constexpr uint64_t vectorElements = static_cast<uint64_t>(asc::te::get_vf_len());
+        constexpr uint64_t vectorElements = AscendC::VECTOR_REG_WIDTH;
         const uint64_t innerSize = vectorElements * bufferCount;
         const uint64_t offset = baseOffset + slot * vectorElements * sizeof(OutType);
         return asc::te::make_tensor(

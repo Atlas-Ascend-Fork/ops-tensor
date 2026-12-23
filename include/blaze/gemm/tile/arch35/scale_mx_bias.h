@@ -38,7 +38,7 @@ public:
                           AscendC::Std::is_same_v<BiasOutLayoutPattern, asc::te::nd_ext_layout_ptn>,
                       "ScaleMxBias requires contiguous NDExt bias tensors");
 
-        constexpr uint64_t VECTOR_REG_BYTE_SIZE = static_cast<uint64_t>(asc::te::get_vf_len());
+        constexpr uint64_t VECTOR_REG_BYTE_SIZE = static_cast<uint64_t>(asc_get_vf_len());
         constexpr uint64_t VECTOR_ELEMENTS = VECTOR_REG_BYTE_SIZE / sizeof(BiasType);
         uint64_t elementCount = static_cast<uint64_t>(asc::te::get_total_column_shape(biasInTensor.layout()));
         ScaleMxBiasParams params{static_cast<uint16_t>(CeilDiv(elementCount, VECTOR_ELEMENTS)),
@@ -64,7 +64,7 @@ private:
     static __simd_callee__ inline void ScaleMxBiasCallee(ScaleMxBiasParams params)
     {
         namespace MicroAPI = AscendC::MicroAPI;
-        constexpr uint64_t VECTOR_REG_BYTE_SIZE = static_cast<uint64_t>(asc::te::get_vf_len());
+        constexpr uint64_t VECTOR_REG_BYTE_SIZE = static_cast<uint64_t>(asc_get_vf_len());
         constexpr uint64_t VECTOR_ELEMENTS = VECTOR_REG_BYTE_SIZE / sizeof(BiasType);
         constexpr BiasType MX_BIAS_FACTOR = static_cast<BiasType>(1.0F / MX_WEIGHT_CONVERSION_SCALE);
 

@@ -118,7 +118,7 @@ Params MakeParams()
     params.epilogueParams.eWorkspaceElems = static_cast<uint64_t>(S_ALIGN) * N_ALIGN;
     params.epilogueParams.vUbElems = static_cast<uint64_t>(TOTAL_N) * BASE_D_ALIGN;
     params.epilogueParams.dotUbElems = static_cast<uint64_t>(S_ALIGN) * N_ALIGN;
-    params.epilogueParams.reduceUbElems = asc::te::get_vf_len() / sizeof(float);
+    params.epilogueParams.reduceUbElems = AscendC::VECTOR_REG_WIDTH / sizeof(float);
     params.epilogueParams.softmaxUbElems = static_cast<uint64_t>(SOFTMAX_STAT_NUM) * S_ALIGN;
     params.epilogueParams.workspacePerCoreElems = WORKSPACE_PER_CORE_ELEMS;
     params.schedulerParams.totalWorkUnits = 1U;
@@ -504,7 +504,7 @@ TEST_F(BlockAttnResPrepareTest, RuntimeTokenGroupingPreservesBatchedBOrdering)
 TEST_F(BlockAttnResPrepareTest, MaximumVectorWidthNLaunches)
 {
     auto params = MakeParams();
-    constexpr uint32_t MAX_N = asc::te::get_vf_len() / sizeof(float);
+    constexpr uint32_t MAX_N = AscendC::VECTOR_REG_WIDTH / sizeof(float);
     params.problemShape = {TOTAL_S, MAX_N, TOTAL_D, TOTAL_T};
     params.mm1Params.nL1 = MAX_N;
     params.mm1Params.nL0 = MAX_N;

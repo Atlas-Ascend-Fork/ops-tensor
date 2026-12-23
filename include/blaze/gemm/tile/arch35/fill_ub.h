@@ -42,7 +42,7 @@ public:
             return;
         }
 
-        constexpr uint32_t elementsPerRepeat = asc::te::get_vf_len() / sizeof(T);
+        constexpr uint32_t elementsPerRepeat = AscendC::VECTOR_REG_WIDTH / sizeof(T);
         auto repeatTimes = CeilDiv(elementCount, static_cast<uint64_t>(elementsPerRepeat));
         asc_vf_call<FillWithValueVf>((__ubuf__ T*)dstTensor.data().get(), fillValue,
                                      static_cast<uint32_t>(elementCount), static_cast<uint16_t>(repeatTimes));
@@ -52,7 +52,7 @@ private:
     static __simd_vf__ inline void FillWithValueVf(__ubuf__ T* dstUbAddr, T fillValue, uint32_t elementCount,
                                                    uint16_t repeatTimes)
     {
-        constexpr uint32_t elementsPerRepeat = asc::te::get_vf_len() / sizeof(T);
+        constexpr uint32_t elementsPerRepeat = AscendC::VECTOR_REG_WIDTH / sizeof(T);
         AscendC::Reg::RegTensor<T> fillReg;
         AscendC::Reg::MaskReg fullMask = AscendC::Reg::CreateMask<T, AscendC::Reg::MaskPattern::ALL>();
         AscendC::Reg::Duplicate<T, AscendC::Reg::MaskMergeMode::ZEROING>(fillReg, fillValue, fullMask);

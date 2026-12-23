@@ -38,7 +38,7 @@ public:
     explicit MaskPage(uintptr_t mask) : pageSize_(sysconf(_SC_PAGESIZE))
     {
         const auto page = mask / pageSize_ * pageSize_;
-        if (page < 65536 || mask + asc::te::get_vf_len() / 8 > AscendC::TOTAL_UB_SIZE)
+        if (page < 65536 || mask + AscendC::VECTOR_REG_WIDTH / 8 > AscendC::TOTAL_UB_SIZE)
             return;
         address_ = mmap(reinterpret_cast<void*>(page), pageSize_, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -169,7 +169,7 @@ void Execute(const Case& c)
         loads += actual[lane].loads;
         stores += actual[lane].stores;
         if (c.nz)
-            EXPECT_EQ(actual[lane].maskWords, actual[lane].maskLoads * (asc::te::get_vf_len() / 8 / 8));
+            EXPECT_EQ(actual[lane].maskWords, actual[lane].maskLoads * (AscendC::VECTOR_REG_WIDTH / 8 / 8));
     }
     EXPECT_GT(loads, 0U);
     EXPECT_GT(stores, 0U);
