@@ -39,9 +39,6 @@ enum OpType : int8_t {
     OP_TYPE_MATMUL_BMM_BROADCAST = 5,
     OP_TYPE_MATMUL_BMM_ITERBATCH_BROADCAST = 6,
     OP_TYPE_MATMUL_BMM_ITERBATCH = 7,
-    // Broadcast variants of the iter-batch broadcast kernel.
-    OP_TYPE_MATMUL_BMM_ITERBATCH_BROADCAST_A = 8,
-    OP_TYPE_MATMUL_BMM_ITERBATCH_BROADCAST_B = 9,
 };
 
 template <int8_t OP_TYPE, typename DTYPE_X1, typename DTYPE_X2, typename DTYPE_Y, typename DTYPE_BIAS,
@@ -74,12 +71,6 @@ __global__ __aicore__ void mat_mul_kernel_entry(GM_ADDR x1GM, GM_ADDR x2GM, GM_A
             *reinterpret_cast<const MatMulV3BmmBroadcastTilingData*>(&tilingData));
     } else if constexpr (OP_TYPE == OP_TYPE_MATMUL_BMM_ITERBATCH_BROADCAST) {
         MatMulV3UT::MatMulIterBatchBroadcastWrapper<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS>(
-            x1GM, x2GM, biasGM, yGM, workspaceGM, *reinterpret_cast<const MatMulV3IterBatchTilingData*>(&tilingData));
-    } else if constexpr (OP_TYPE == OP_TYPE_MATMUL_BMM_ITERBATCH_BROADCAST_A) {
-        MatMulV3UT::MatMulIterBatchBroadcastWrapper<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, true, false>(
-            x1GM, x2GM, biasGM, yGM, workspaceGM, *reinterpret_cast<const MatMulV3IterBatchTilingData*>(&tilingData));
-    } else if constexpr (OP_TYPE == OP_TYPE_MATMUL_BMM_ITERBATCH_BROADCAST_B) {
-        MatMulV3UT::MatMulIterBatchBroadcastWrapper<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, false, true>(
             x1GM, x2GM, biasGM, yGM, workspaceGM, *reinterpret_cast<const MatMulV3IterBatchTilingData*>(&tilingData));
     } else if constexpr (OP_TYPE == OP_TYPE_MATMUL_BMM_ITERBATCH) {
         MatMulV3UT::MatMulIterBatchWrapper<DTYPE_X1, DTYPE_X2, DTYPE_Y, DTYPE_BIAS, L0C2OUT_MODE>(

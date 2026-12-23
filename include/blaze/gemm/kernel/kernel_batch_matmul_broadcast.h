@@ -60,25 +60,18 @@ public:
     using MakeLayoutBias = asc::te::frame_layout_format<LayoutBias, AscendC::Std::Int<asc::te::c0_element<BiasType>>>;
 
     struct BatchInfo {
-        uint64_t aBatchDim0 = 1UL;
-        uint64_t bBatchDim0 = 1UL;
-        uint64_t aBatchDim1 = 1UL;
-        uint64_t bBatchDim1 = 1UL;
-        uint64_t cBatchDim1 = 1UL;
-        uint64_t aBatchDim2 = 1UL;
-        uint64_t bBatchDim2 = 1UL;
-        uint64_t cBatchDim2 = 1UL;
-        uint64_t aBatchDim3 = 1UL;
-        uint64_t bBatchDim3 = 1UL;
-        uint64_t cBatchDim3 = 1UL;
-        uint64_t biasBatchDimAll = 1UL;
-        // Appended 8D batch axes (dim0 outermost); keep positional init compatible.
-        uint64_t aBatchDim4 = 1UL;
-        uint64_t bBatchDim4 = 1UL;
-        uint64_t cBatchDim4 = 1UL;
-        uint64_t aBatchDim5 = 1UL;
-        uint64_t bBatchDim5 = 1UL;
-        uint64_t cBatchDim5 = 1UL;
+        uint32_t aBatchDim0 = 1UL;
+        uint32_t bBatchDim0 = 1UL;
+        uint32_t aBatchDim1 = 1UL;
+        uint32_t bBatchDim1 = 1UL;
+        uint32_t cBatchDim1 = 1UL;
+        uint32_t aBatchDim2 = 1UL;
+        uint32_t bBatchDim2 = 1UL;
+        uint32_t cBatchDim2 = 1UL;
+        uint32_t aBatchDim3 = 1UL;
+        uint32_t bBatchDim3 = 1UL;
+        uint32_t cBatchDim3 = 1UL;
+        uint32_t biasBatchDimAll = 1UL;
     };
 
     struct Params {
@@ -110,13 +103,10 @@ public:
         BlockMmad blockMmad;
         blockMmad.Init(params.mmadParams);
 
-        // Normalize batch extents (0 -> 1) once so layouts and indexing agree.
-        BatchInfo batchInfo = params.batchInfo;
-        NormalizeBatchInfo(batchInfo);
-        uint64_t totalABatches = batchInfo.aBatchDim0 * batchInfo.aBatchDim1 * batchInfo.aBatchDim2 *
-                                 batchInfo.aBatchDim3 * batchInfo.aBatchDim4 * batchInfo.aBatchDim5;
-        uint64_t totalBBatches = batchInfo.bBatchDim0 * batchInfo.bBatchDim1 * batchInfo.bBatchDim2 *
-                                 batchInfo.bBatchDim3 * batchInfo.bBatchDim4 * batchInfo.bBatchDim5;
+        uint64_t totalABatches = static_cast<uint64_t>(params.batchInfo.aBatchDim0) * params.batchInfo.aBatchDim1 *
+                                 params.batchInfo.aBatchDim2 * params.batchInfo.aBatchDim3;
+        uint64_t totalBBatches = static_cast<uint64_t>(params.batchInfo.bBatchDim0) * params.batchInfo.bBatchDim1 *
+                                 params.batchInfo.bBatchDim2 * params.batchInfo.bBatchDim3;
 
         auto layoutA = MakeLayoutA{}(totalABatches, m_, k_);
         auto layoutB = MakeLayoutB{}(totalBBatches, k_, n_);
@@ -146,7 +136,7 @@ public:
             curBatchIdx_ = static_cast<uint64_t>(asc::te::get<MNK_B>(tileCoord));
 
             if (preBatchIdx != curBatchIdx_) {
-                UpdateBatchIndex(batchInfo);
+                UpdateBatchIndex(params.batchInfo);
                 preBatchIdx = curBatchIdx_;
             }
             // Block offset
@@ -170,29 +160,6 @@ public:
     }
 
 private:
-    __aicore__ inline static uint64_t ClampBatchDim(uint64_t dim) { return (dim == 0U) ? 1UL : dim; }
-
-    __aicore__ inline static void NormalizeBatchInfo(BatchInfo& info)
-    {
-        info.aBatchDim0 = ClampBatchDim(info.aBatchDim0);
-        info.aBatchDim1 = ClampBatchDim(info.aBatchDim1);
-        info.aBatchDim2 = ClampBatchDim(info.aBatchDim2);
-        info.aBatchDim3 = ClampBatchDim(info.aBatchDim3);
-        info.aBatchDim4 = ClampBatchDim(info.aBatchDim4);
-        info.aBatchDim5 = ClampBatchDim(info.aBatchDim5);
-        info.bBatchDim0 = ClampBatchDim(info.bBatchDim0);
-        info.bBatchDim1 = ClampBatchDim(info.bBatchDim1);
-        info.bBatchDim2 = ClampBatchDim(info.bBatchDim2);
-        info.bBatchDim3 = ClampBatchDim(info.bBatchDim3);
-        info.bBatchDim4 = ClampBatchDim(info.bBatchDim4);
-        info.bBatchDim5 = ClampBatchDim(info.bBatchDim5);
-        info.cBatchDim1 = ClampBatchDim(info.cBatchDim1);
-        info.cBatchDim2 = ClampBatchDim(info.cBatchDim2);
-        info.cBatchDim3 = ClampBatchDim(info.cBatchDim3);
-        info.cBatchDim4 = ClampBatchDim(info.cBatchDim4);
-        info.cBatchDim5 = ClampBatchDim(info.cBatchDim5);
-    }
-
     __aicore__ inline void Init(Params const& params)
     {
         auto blockMmadParams = params.mmadParams;
@@ -208,50 +175,30 @@ private:
 
     __aicore__ inline void UpdateBatchIndex(BatchInfo const& batchInfo)
     {
-        // dim0..dim5: outermost to innermost.
-        const uint64_t cDim1 = batchInfo.cBatchDim1;
-        const uint64_t cDim2 = batchInfo.cBatchDim2;
-        const uint64_t cDim3 = batchInfo.cBatchDim3;
-        const uint64_t cDim4 = batchInfo.cBatchDim4;
-        const uint64_t cDim5 = batchInfo.cBatchDim5;
-        const uint64_t aDim0 = batchInfo.aBatchDim0;
-        const uint64_t aDim1 = batchInfo.aBatchDim1;
-        const uint64_t aDim2 = batchInfo.aBatchDim2;
-        const uint64_t aDim3 = batchInfo.aBatchDim3;
-        const uint64_t aDim4 = batchInfo.aBatchDim4;
-        const uint64_t aDim5 = batchInfo.aBatchDim5;
-        const uint64_t bDim0 = batchInfo.bBatchDim0;
-        const uint64_t bDim1 = batchInfo.bBatchDim1;
-        const uint64_t bDim2 = batchInfo.bBatchDim2;
-        const uint64_t bDim3 = batchInfo.bBatchDim3;
-        const uint64_t bDim4 = batchInfo.bBatchDim4;
-        const uint64_t bDim5 = batchInfo.bBatchDim5;
-
-        uint64_t cBatchStrideDim4 = cDim5;
-        uint64_t cBatchStrideDim3 = cDim4 * cBatchStrideDim4;
-        uint64_t cBatchStrideDim2 = cDim3 * cBatchStrideDim3;
-        uint64_t cBatchStrideDim1 = cDim2 * cBatchStrideDim2;
-        uint64_t cBatchStrideDim0 = cDim1 * cBatchStrideDim1;
+        uint64_t cBatchStrideDim1 = static_cast<uint64_t>(batchInfo.cBatchDim2) * batchInfo.cBatchDim3;
+        uint64_t cBatchStrideDim0 = static_cast<uint64_t>(batchInfo.cBatchDim1) * cBatchStrideDim1;
         uint64_t batchC0Index = curBatchIdx_ / cBatchStrideDim0;
         uint64_t batchC1Index = curBatchIdx_ % cBatchStrideDim0 / cBatchStrideDim1;
-        uint64_t batchC2Index = curBatchIdx_ % cBatchStrideDim1 / cBatchStrideDim2;
-        uint64_t batchC3Index = curBatchIdx_ % cBatchStrideDim2 / cBatchStrideDim3;
-        uint64_t batchC4Index = curBatchIdx_ % cBatchStrideDim3 / cBatchStrideDim4;
-        uint64_t batchC5Index = curBatchIdx_ % cBatchStrideDim4;
+        uint64_t batchC2Index = curBatchIdx_ % cBatchStrideDim1 / batchInfo.cBatchDim3;
+        uint64_t batchC3Index = curBatchIdx_ % batchInfo.cBatchDim3;
 
-        batchAIndex_ = batchC0Index % aDim0;
-        batchAIndex_ = batchAIndex_ * aDim1 + batchC1Index % aDim1;
-        batchAIndex_ = batchAIndex_ * aDim2 + batchC2Index % aDim2;
-        batchAIndex_ = batchAIndex_ * aDim3 + batchC3Index % aDim3;
-        batchAIndex_ = batchAIndex_ * aDim4 + batchC4Index % aDim4;
-        batchAIndex_ = batchAIndex_ * aDim5 + batchC5Index % aDim5;
+        uint64_t batchA0Index = batchC0Index % batchInfo.aBatchDim0;
+        uint64_t batchA1Index = batchC1Index % batchInfo.aBatchDim1;
+        uint64_t batchA2Index = batchC2Index % batchInfo.aBatchDim2;
+        uint64_t batchA3Index = batchC3Index % batchInfo.aBatchDim3;
+        batchAIndex_ = batchA0Index;
+        batchAIndex_ = batchAIndex_ * batchInfo.aBatchDim1 + batchA1Index;
+        batchAIndex_ = batchAIndex_ * batchInfo.aBatchDim2 + batchA2Index;
+        batchAIndex_ = batchAIndex_ * batchInfo.aBatchDim3 + batchA3Index;
 
-        batchBIndex_ = batchC0Index % bDim0;
-        batchBIndex_ = batchBIndex_ * bDim1 + batchC1Index % bDim1;
-        batchBIndex_ = batchBIndex_ * bDim2 + batchC2Index % bDim2;
-        batchBIndex_ = batchBIndex_ * bDim3 + batchC3Index % bDim3;
-        batchBIndex_ = batchBIndex_ * bDim4 + batchC4Index % bDim4;
-        batchBIndex_ = batchBIndex_ * bDim5 + batchC5Index % bDim5;
+        uint64_t batchB0Index = batchC0Index % batchInfo.bBatchDim0;
+        uint64_t batchB1Index = batchC1Index % batchInfo.bBatchDim1;
+        uint64_t batchB2Index = batchC2Index % batchInfo.bBatchDim2;
+        uint64_t batchB3Index = batchC3Index % batchInfo.bBatchDim3;
+        batchBIndex_ = batchB0Index;
+        batchBIndex_ = batchBIndex_ * batchInfo.bBatchDim1 + batchB1Index;
+        batchBIndex_ = batchBIndex_ * batchInfo.bBatchDim2 + batchB2Index;
+        batchBIndex_ = batchBIndex_ * batchInfo.bBatchDim3 + batchB3Index;
     }
 
     template <typename TensorA, typename TensorB>
