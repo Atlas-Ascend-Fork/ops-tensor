@@ -49,6 +49,13 @@ public:
         uint32_t cBatchDim2 = 1;
         uint32_t cBatchDim3 = 1;
         uint8_t isHf32 = 0;
+        // Appended 8D batch axes (dim0 outermost); keep positional init compatible.
+        uint32_t aBatchDim4 = 1;
+        uint32_t bBatchDim4 = 1;
+        uint32_t cBatchDim4 = 1;
+        uint32_t aBatchDim5 = 1;
+        uint32_t bBatchDim5 = 1;
+        uint32_t cBatchDim5 = 1;
     };
 
 public:
@@ -65,42 +72,42 @@ public:
         iterBatchL0_ = params.iterBatchL0;
         broadcastAxisA_ = params.broadcastAxisA;
         broadcastAxisB_ = params.broadcastAxisB;
-        aBatchDim0_ = params.aBatchDim0;
-        aBatchDim1_ = params.aBatchDim1;
-        aBatchDim2_ = params.aBatchDim2;
-        aBatchDim3_ = params.aBatchDim3;
-        bBatchDim0_ = params.bBatchDim0;
-        bBatchDim1_ = params.bBatchDim1;
-        bBatchDim2_ = params.bBatchDim2;
-        bBatchDim3_ = params.bBatchDim3;
-        cBatchDim0_ = params.cBatchDim0;
-        cBatchDim1_ = params.cBatchDim1;
-        cBatchDim2_ = params.cBatchDim2;
-        cBatchDim3_ = params.cBatchDim3;
+        const int64_t aBatchDims[MAX_BATCH_DIM] = {ClampDim(params.aBatchDim0), ClampDim(params.aBatchDim1),
+                                                   ClampDim(params.aBatchDim2), ClampDim(params.aBatchDim3),
+                                                   ClampDim(params.aBatchDim4), ClampDim(params.aBatchDim5)};
+        const int64_t bBatchDims[MAX_BATCH_DIM] = {ClampDim(params.bBatchDim0), ClampDim(params.bBatchDim1),
+                                                   ClampDim(params.bBatchDim2), ClampDim(params.bBatchDim3),
+                                                   ClampDim(params.bBatchDim4), ClampDim(params.bBatchDim5)};
+        const int64_t cBatchDims[MAX_BATCH_DIM] = {ClampDim(params.cBatchDim0), ClampDim(params.cBatchDim1),
+                                                   ClampDim(params.cBatchDim2), ClampDim(params.cBatchDim3),
+                                                   ClampDim(params.cBatchDim4), ClampDim(params.cBatchDim5)};
+        for (uint64_t i = 0; i < MAX_BATCH_DIM; ++i) {
+            aBatchDims_[i] = aBatchDims[i];
+            bBatchDims_[i] = bBatchDims[i];
+            cBatchDims_[i] = cBatchDims[i];
+        }
         InitBatchUnit();
     }
 
+    __aicore__ inline static int64_t ClampDim(uint32_t dim) { return (dim == 0U) ? 1 : static_cast<int64_t>(dim); }
+
+    // broadcastAxis == MAX_BATCH_DIM means no broadcast; keep in sync with ops-nn.
     __aicore__ inline void InitBatchUnit()
     {
         bool isBroadcastA = broadcastAxisA_ < static_cast<int64_t>(MAX_BATCH_DIM);
         int64_t bcAxis = isBroadcastA ? broadcastAxisA_ : broadcastAxisB_;
-        const int64_t cBatchDims[MAX_BATCH_DIM] = {cBatchDim0_, cBatchDim1_, cBatchDim2_, cBatchDim3_};
+        const int64_t* cBatchDims = cBatchDims_;
         if (bcAxis >= static_cast<int64_t>(MAX_BATCH_DIM)) {
             batchBroadcast_ = 1;
             innerProduct_ = 1;
-            outerProduct_ = 1;
-            batchUnit_ = b_;
-            batchUnitCnt_ = CeilDiv(b_, iterBatchL1_);
+            batchUnit_ = (b_ <= 0) ? 1 : b_;
+            batchUnitCnt_ = CeilDiv(batchUnit_, iterBatchL1_);
             return;
         }
         batchBroadcast_ = cBatchDims[bcAxis];
         innerProduct_ = 1;
         for (int64_t i = bcAxis + 1; i < static_cast<int64_t>(MAX_BATCH_DIM); ++i) {
             innerProduct_ *= cBatchDims[i];
-        }
-        outerProduct_ = 1;
-        for (int64_t i = 0; i < bcAxis; ++i) {
-            outerProduct_ *= cBatchDims[i];
         }
         batchUnit_ = (innerProduct_ == 1) ? batchBroadcast_ : innerProduct_;
         batchUnitCnt_ = CeilDiv(batchUnit_, iterBatchL1_);
@@ -132,36 +139,12 @@ public:
         return {0, 0, 0, batchUnitIdx * batchUnit_ + segIdx * iterBatchL1_};
     }
 
-    __aicore__ inline int64_t ComputeABroadcastIndex(int64_t cBatchIdx) const
-    {
-        int64_t cDim123 = cBatchDim1_ * cBatchDim2_ * cBatchDim3_;
-        int64_t cDim23 = cBatchDim2_ * cBatchDim3_;
-        int64_t batchC0 = cBatchIdx / cDim123;
-        int64_t batchC1 = (cBatchIdx % cDim123) / cDim23;
-        int64_t batchC2 = (cBatchIdx % cDim23) / cBatchDim3_;
-        int64_t batchC3 = cBatchIdx % cBatchDim3_;
-        int64_t batchA0 = batchC0 % aBatchDim0_;
-        int64_t batchA1 = batchC1 % aBatchDim1_;
-        int64_t batchA2 = batchC2 % aBatchDim2_;
-        int64_t batchA3 = batchC3 % aBatchDim3_;
-        return batchA0 * (aBatchDim1_ * aBatchDim2_ * aBatchDim3_) + batchA1 * (aBatchDim2_ * aBatchDim3_) +
-               batchA2 * aBatchDim3_ + batchA3;
-    }
+    // Split C batch index over the batch axes (dim0 outermost) and fold into A/B indices.
+    enum class BatchSide : uint8_t { A = 0, B = 1 };
 
-    __aicore__ inline int64_t ComputeBBroadcastIndex(int64_t cBatchIdx) const
+    __aicore__ inline int64_t ComputeBatchIndex(int64_t cBatchIdx, BatchSide side) const
     {
-        int64_t cDim123 = cBatchDim1_ * cBatchDim2_ * cBatchDim3_;
-        int64_t cDim23 = cBatchDim2_ * cBatchDim3_;
-        int64_t batchC0 = cBatchIdx / cDim123;
-        int64_t batchC1 = (cBatchIdx % cDim123) / cDim23;
-        int64_t batchC2 = (cBatchIdx % cDim23) / cBatchDim3_;
-        int64_t batchC3 = cBatchIdx % cBatchDim3_;
-        int64_t batchB0 = batchC0 % bBatchDim0_;
-        int64_t batchB1 = batchC1 % bBatchDim1_;
-        int64_t batchB2 = batchC2 % bBatchDim2_;
-        int64_t batchB3 = batchC3 % bBatchDim3_;
-        return batchB0 * (bBatchDim1_ * bBatchDim2_ * bBatchDim3_) + batchB1 * (bBatchDim2_ * bBatchDim3_) +
-               batchB2 * bBatchDim3_ + batchB3;
+        return ComputeBroadcastIndex(cBatchIdx, side == BatchSide::A ? aBatchDims_ : bBatchDims_);
     }
 
     __aicore__ inline bool IsBroadcastSideSingleBatch() const
@@ -172,6 +155,22 @@ public:
             return false;
         }
         return innerProduct_ == 1;
+    }
+
+private:
+    __aicore__ inline int64_t ComputeBroadcastIndex(int64_t cBatchIdx, const int64_t* batchDims) const
+    {
+        int64_t batchCIdx[MAX_BATCH_DIM];
+        int64_t remain = cBatchIdx;
+        for (int64_t i = MAX_BATCH_DIM - 1; i >= 0; --i) {
+            batchCIdx[i] = remain % cBatchDims_[i];
+            remain /= cBatchDims_[i];
+        }
+        int64_t batchIndex = 0;
+        for (int64_t i = 0; i < static_cast<int64_t>(MAX_BATCH_DIM); ++i) {
+            batchIndex = batchIndex * batchDims[i] + batchCIdx[i] % batchDims[i];
+        }
+        return batchIndex;
     }
 
 private:
@@ -186,23 +185,13 @@ private:
     int64_t baseK_{1};
     int64_t broadcastAxisA_{1};
     int64_t broadcastAxisB_{1};
-    int64_t aBatchDim0_{1};
-    int64_t aBatchDim1_{1};
-    int64_t aBatchDim2_{1};
-    int64_t aBatchDim3_{1};
-    int64_t bBatchDim0_{1};
-    int64_t bBatchDim1_{1};
-    int64_t bBatchDim2_{1};
-    int64_t bBatchDim3_{1};
-    int64_t cBatchDim0_{1};
-    int64_t cBatchDim1_{1};
-    int64_t cBatchDim2_{1};
-    int64_t cBatchDim3_{1};
+    int64_t aBatchDims_[MAX_BATCH_DIM] = {1, 1, 1, 1, 1, 1};
+    int64_t bBatchDims_[MAX_BATCH_DIM] = {1, 1, 1, 1, 1, 1};
+    int64_t cBatchDims_[MAX_BATCH_DIM] = {1, 1, 1, 1, 1, 1};
     int64_t batchUnit_{1};
     int64_t batchUnitCnt_{1};
     int64_t batchBroadcast_{1};
     int64_t innerProduct_{1};
-    int64_t outerProduct_{1};
 };
 
 } // namespace Block

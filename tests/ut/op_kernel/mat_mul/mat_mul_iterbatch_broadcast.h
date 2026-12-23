@@ -59,7 +59,8 @@ __aicore__ inline void MatMulIterBatchBroadcastWrapper(GM_ADDR aGM, GM_ADDR bGM,
     using MatmulKernel = Blaze::Gemm::Kernel::GemmUniversal<ProblemShape, BlockMmad, BlockEpilogue, BlockScheduler>;
 
     uint64_t totalBatch = static_cast<uint64_t>(tilingData.cBatchDim0) * static_cast<uint64_t>(tilingData.cBatchDim1) *
-                          static_cast<uint64_t>(tilingData.cBatchDim2) * static_cast<uint64_t>(tilingData.cBatchDim3);
+                          static_cast<uint64_t>(tilingData.cBatchDim2) * static_cast<uint64_t>(tilingData.cBatchDim3) *
+                          static_cast<uint64_t>(tilingData.cBatchDim4) * static_cast<uint64_t>(tilingData.cBatchDim5);
 
     using Params = typename MatmulKernel::Params;
     Params params = {
@@ -77,7 +78,10 @@ __aicore__ inline void MatMulIterBatchBroadcastWrapper(GM_ADDR aGM, GM_ADDR bGM,
          static_cast<uint32_t>(tilingData.bBatchDim1),     static_cast<uint32_t>(tilingData.bBatchDim2),
          static_cast<uint32_t>(tilingData.bBatchDim3),     static_cast<uint32_t>(tilingData.cBatchDim0),
          static_cast<uint32_t>(tilingData.cBatchDim1),     static_cast<uint32_t>(tilingData.cBatchDim2),
-         static_cast<uint32_t>(tilingData.cBatchDim3),     static_cast<uint8_t>(tilingData.isHf32)}};
+         static_cast<uint32_t>(tilingData.cBatchDim3),     static_cast<uint8_t>(tilingData.isHf32),
+         static_cast<uint32_t>(tilingData.aBatchDim4),     static_cast<uint32_t>(tilingData.bBatchDim4),
+         static_cast<uint32_t>(tilingData.cBatchDim4),     static_cast<uint32_t>(tilingData.aBatchDim5),
+         static_cast<uint32_t>(tilingData.bBatchDim5),     static_cast<uint32_t>(tilingData.cBatchDim5)}};
 
     MatmulKernel kernel;
     kernel(params);

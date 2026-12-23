@@ -76,10 +76,6 @@ public:
         m_ = static_cast<uint64_t>(asc::te::get<MNK_M>(params.problemShape));
         n_ = static_cast<uint64_t>(asc::te::get<MNK_N>(params.problemShape));
         k_ = static_cast<uint64_t>(asc::te::get<MNK_K>(params.problemShape));
-        b_ = static_cast<uint64_t>(params.schedulerParams.cBatchDim0) *
-             static_cast<uint64_t>(params.schedulerParams.cBatchDim1) *
-             static_cast<uint64_t>(params.schedulerParams.cBatchDim2) *
-             static_cast<uint64_t>(params.schedulerParams.cBatchDim3);
         aGmAddr_ = reinterpret_cast<__gm__ AType*>(params.mmadParams.aGmAddr);
         bGmAddr_ = reinterpret_cast<__gm__ BType*>(params.mmadParams.bGmAddr);
         cGmAddr_ = reinterpret_cast<__gm__ CType*>(params.mmadParams.cGmAddr);
@@ -113,15 +109,17 @@ public:
         mmadParams.aBroadcastSingleBatch = aSingleBatch;
         mmadParams.bBroadcastSingleBatch = bSingleBatch;
         blockMmad.Init(mmadParams);
-        uint64_t totalABatches = static_cast<uint64_t>(
-            params.schedulerParams.aBatchDim0 * params.schedulerParams.aBatchDim1 * params.schedulerParams.aBatchDim2 *
-            params.schedulerParams.aBatchDim3);
-        uint64_t totalBBatches = static_cast<uint64_t>(
-            params.schedulerParams.bBatchDim0 * params.schedulerParams.bBatchDim1 * params.schedulerParams.bBatchDim2 *
-            params.schedulerParams.bBatchDim3);
-        uint64_t totalCBatches = static_cast<uint64_t>(
-            params.schedulerParams.cBatchDim0 * params.schedulerParams.cBatchDim1 * params.schedulerParams.cBatchDim2 *
-            params.schedulerParams.cBatchDim3);
+        const BlockSchedulerParams& schParams = params.schedulerParams;
+        // Clamp unset batch axes (0 -> 1) so layouts stay valid.
+        uint64_t totalABatches = ClampBatchDim(schParams.aBatchDim0) * ClampBatchDim(schParams.aBatchDim1) *
+                                 ClampBatchDim(schParams.aBatchDim2) * ClampBatchDim(schParams.aBatchDim3) *
+                                 ClampBatchDim(schParams.aBatchDim4) * ClampBatchDim(schParams.aBatchDim5);
+        uint64_t totalBBatches = ClampBatchDim(schParams.bBatchDim0) * ClampBatchDim(schParams.bBatchDim1) *
+                                 ClampBatchDim(schParams.bBatchDim2) * ClampBatchDim(schParams.bBatchDim3) *
+                                 ClampBatchDim(schParams.bBatchDim4) * ClampBatchDim(schParams.bBatchDim5);
+        uint64_t totalCBatches = ClampBatchDim(schParams.cBatchDim0) * ClampBatchDim(schParams.cBatchDim1) *
+                                 ClampBatchDim(schParams.cBatchDim2) * ClampBatchDim(schParams.cBatchDim3) *
+                                 ClampBatchDim(schParams.cBatchDim4) * ClampBatchDim(schParams.cBatchDim5);
 
         auto layoutA3D = asc::te::make_frame_layout<LayoutA>(totalABatches, m_, k_);
         auto layoutB3D = asc::te::make_frame_layout<LayoutB>(totalBBatches, k_, n_);
@@ -136,8 +134,10 @@ public:
             auto blockCoord = bs.GetBlockCoord(blockIdx);
             uint64_t startBatchIdx = static_cast<uint64_t>(asc::te::get<MNK_B>(blockCoord));
             uint64_t curIterBatchL1 = static_cast<uint64_t>(asc::te::get<MNK_B>(blockShape));
-            uint64_t aGmStartBatch = static_cast<uint64_t>(bs.ComputeABroadcastIndex(startBatchIdx));
-            uint64_t bGmStartBatch = static_cast<uint64_t>(bs.ComputeBBroadcastIndex(startBatchIdx));
+            uint64_t aGmStartBatch = static_cast<uint64_t>(
+                bs.ComputeBatchIndex(startBatchIdx, BlockScheduler::BatchSide::A));
+            uint64_t bGmStartBatch = static_cast<uint64_t>(
+                bs.ComputeBatchIndex(startBatchIdx, BlockScheduler::BatchSide::B));
             uint64_t al1Count = aSingleBatch ? 1UL : curIterBatchL1;
             uint64_t bl1Count = bSingleBatch ? 1UL : curIterBatchL1;
             uint64_t agmStart = A_BROADCAST ? aGmStartBatch : startBatchIdx;
@@ -154,13 +154,17 @@ public:
     }
 
 private:
+    __aicore__ inline static uint64_t ClampBatchDim(uint32_t dim)
+    {
+        return (dim == 0U) ? 1UL : static_cast<uint64_t>(dim);
+    }
+
     static constexpr bool A_BROADCAST = DispatchPolicy::A_BROADCAST;
     static constexpr bool B_BROADCAST = DispatchPolicy::B_BROADCAST;
     bool isBias_ = false;
     uint64_t m_{1};
     uint64_t n_{1};
     uint64_t k_{1};
-    uint64_t b_{1};
     __gm__ AType* aGmAddr_;
     __gm__ BType* bGmAddr_;
     __gm__ CType* cGmAddr_;
