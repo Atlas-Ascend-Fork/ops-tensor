@@ -144,16 +144,21 @@ public:
     }
 
 private:
-    __aicore__ inline auto MakeLayoutA2D(Params const& params)
+    __aicore__ inline auto MakeLayoutAGm(Params const& params)
     {
-        auto layoutA = MakeLayoutA{}(m_, k_);
+        // batch归一化到≥1
+        const int64_t batch = AscendC::Std::max(asc::te::get<MNK_B>(params.problemShape), 1L);
+        auto layoutA = MakeLayoutA{}(batch, m_, k_);
         if constexpr (!TRANS_A) {
             // 连续场景下rowStride表示k或1, 非连续场景下表示m轴的stride
             uint64_t rowStride = params.mmadParams.rowStride == 0 ? k_ : params.mmadParams.rowStride;
+            // batch间距: m_*rowStride
             layoutA = asc::te::make_pattern_layout<LayoutA, asc::te::layout_trait_default<>>(
-                asc::te::make_shape(asc::te::make_shape(asc::te::_1{}, m_), asc::te::make_shape(asc::te::_1{}, k_)),
-                asc::te::make_stride(asc::te::make_stride(asc::te::_0{}, rowStride),
-                                     asc::te::make_stride(asc::te::_0{}, asc::te::_1{})));
+                asc::te::make_shape(batch, asc::te::make_shape(asc::te::make_shape(asc::te::_1{}, m_),
+                                                               asc::te::make_shape(asc::te::_1{}, k_))),
+                asc::te::make_stride(m_ * rowStride,
+                                     asc::te::make_stride(asc::te::make_stride(asc::te::_0{}, rowStride),
+                                                          asc::te::make_stride(asc::te::_0{}, asc::te::_1{}))));
         }
         return layoutA;
     }
@@ -163,20 +168,23 @@ private:
         if constexpr (IS_SLICE_POLICY) {
             return MakeLayoutA3DForSlice(params);
         } else {
-            return MakeLayoutA2D(params);
+            return MakeLayoutAGm(params);
         }
     }
 
+    // Block-A切片: 常规路径按coordB切batch维后取(m,k)块; slice policy无batch维, coordB不参与
     template <typename GmATensor>
-    __aicore__ inline auto MakeBlockA(const GmATensor& gmA, Params const& params, int64_t coordM, int64_t shapeM,
-                                      int64_t shapeK)
+    __aicore__ inline auto MakeBlockA(const GmATensor& gmA, Params const& params, int64_t coordB, int64_t coordM,
+                                      int64_t shapeM, int64_t shapeK)
     {
         if constexpr (IS_SLICE_POLICY) {
             int64_t sliceM = static_cast<int64_t>(params.schParams.sliceM);
             return gmA.slice(asc::te::make_coord(coordM / sliceM, asc::te::make_coord(0L, 0L)),
                              asc::te::make_shape(shapeM / sliceM, asc::te::make_shape(sliceM, shapeK)));
         } else {
-            return gmA.slice(AscendC::MakeCoord(coordM, 0L), AscendC::MakeShape(shapeM, shapeK));
+            auto gmABatch = asc::te::squeeze<0>(gmA.slice(asc::te::make_coord(coordB, asc::te::make_coord(0L, 0L)),
+                                                          asc::te::make_shape(1L, asc::te::make_shape(m_, k_))));
+            return gmABatch.slice(AscendC::MakeCoord(coordM, 0L), AscendC::MakeShape(shapeM, shapeK));
         }
     }
 
@@ -185,14 +193,19 @@ private:
                                          int64_t totalBlockNums)
     {
         auto layoutA = MakeLayoutGmA(params);
-        auto layoutB = MakeLayoutB{}(k_, n_);       // ND layout for B
-        auto layoutC = MakeLayoutC{}(m_, n_);       // ND layout for C
-        auto layoutBias = MakeLayoutBias{}(1L, n_); // ND layout for Bias
+        // B按[B,K,N]密排; batch归一化同MakeLayoutAGm
+        const int64_t batch = AscendC::Std::max(asc::te::get<MNK_B>(params.problemShape), 1L);
+        auto layoutB = MakeLayoutB{}(batch, k_, n_); // ND layout for B
+        auto layoutC = MakeLayoutC{}(batch, m_, n_); // ND layout for C
+        auto layoutBias = MakeLayoutBias{}(1L, n_);  // ND layout for Bias
         // A,B,C Gm Tensor
         auto gmA = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(aGmAddr_), layoutA);
         auto gmB = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(bGmAddr_), layoutB);
         auto gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cGmAddr_), layoutC);
         auto gmBias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(biasGmAddr_), layoutBias);
+        // B全载: B跨batch共享, 取首batch的2D视图
+        auto gmcurB = asc::te::squeeze<0>(gmB.slice(asc::te::make_coord(0L, asc::te::make_coord(0L, 0L)),
+                                                    asc::te::make_shape(1L, asc::te::make_shape(k_, n_))));
         if constexpr (IS_SLICE_POLICY) {
             SetL2Cache(gmA, gmB, params.schParams.l2CacheMode);
         }
@@ -212,21 +225,18 @@ private:
             }
             TupleShape validBlockShape{shapeM, shapeN, shapeK, asc::te::get<MNK_B>(blockShape)};
 
-            // Batch offsets (element units, no-op when batch_ == 1 for MM):
-            // pointer arithmetic on typed __gm__ pointers, inline at the tensor construction site.
-            auto gmABatch = asc::te::make_tensor(
-                asc::te::make_mem_ptr<asc::te::location::gm>(aGmAddr_ + coordB * m_ * k_), layoutA);
-            auto gmBBatch = asc::te::make_tensor(
-                asc::te::make_mem_ptr<asc::te::location::gm>(bGmAddr_ + coordB * k_ * n_), layoutB);
-            auto gmBlockA = MakeBlockA(gmABatch, params, coordM, shapeM, shapeK);
-            auto gmBlockB = gmBBatch.slice(AscendC::MakeCoord(0L, coordN), AscendC::MakeShape(shapeK, shapeN));
+            // 按coordB切batch维取本batch的A/B块(零成本视图)
+            auto gmBlockA = MakeBlockA(gmA, params, coordB, coordM, shapeM, shapeK);
+            auto gmBlockB = asc::te::squeeze<0>(
+                gmB.slice(asc::te::make_coord(coordB, asc::te::make_coord(0L, coordN)),
+                          asc::te::make_shape(1L, asc::te::make_shape(shapeK, shapeN))));
 
             auto gmBlockBias = gmBias.slice(AscendC::MakeCoord(0L, coordN), AscendC::MakeShape(1L, shapeN));
             if ASCEND_IS_AIC {
                 if constexpr (Blaze::Epilogue::Block::HasGetAccumulatorTensor<BlockEpilogue>::value) {
                     auto ubLocal = epilogueOp.GetAccumulatorTensor({shapeM, shapeN});
                     if constexpr (BlockMmad::DispatchPolicy::FULL_LOAD_MODE == B_FULL_LOAD_MODE) {
-                        blockMmad(gmBlockA, gmB, gmBias, ubLocal, validBlockShape);
+                        blockMmad(gmBlockA, gmcurB, gmBias, ubLocal, validBlockShape);
                     } else {
                         blockMmad(gmBlockA, gmBlockB, gmBlockBias, ubLocal, validBlockShape);
                     }
@@ -235,7 +245,7 @@ private:
                     auto ubLocal = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, CType>(0),
                                                         layoutUB);
                     if constexpr (BlockMmad::DispatchPolicy::FULL_LOAD_MODE == B_FULL_LOAD_MODE) {
-                        blockMmad(gmBlockA, gmB, gmBias, ubLocal, validBlockShape);
+                        blockMmad(gmBlockA, gmcurB, gmBias, ubLocal, validBlockShape);
                     } else {
                         blockMmad(gmBlockA, gmBlockB, gmBlockBias, ubLocal, validBlockShape);
                     }
