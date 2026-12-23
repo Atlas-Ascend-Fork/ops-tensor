@@ -99,7 +99,7 @@ BlockMmad
 | BlockMmadMx | MatmulWithScaleMx | GM | MxFP4/MxFP8 | ScaleA + ScaleB | 可配置 (2、3 或 4) | 可配置 | 支持 | 无 | QBMM MX Kernel |
 | BlockMmadA8W8Mix | MatmulWithScaleMix | UB (L0C→UB) | int8/HiFloat8/FP8 | 不在本层（由 epilogue 处理） | 可配置 (2 或 4) | 可配置 | int32（int8 输入） | 无（Kernel 层处理） | QBMM MIX Kernel |
 | BlockMmadQGmmMx | GroupedMatmulWithScaleMx | GM 或拼接 UB | MxFP4/MxFP8；SwiGLU 路径为 MXFP8 | ScaleA + ScaleB | 可配置双/三缓冲 | 可配置 | 支持；SwiGLU 路径无 Bias | Kernel 层同步 | QGMM MX / SwiGLU MX Kernel |
-| BlockMmadMxL0CPingpong | MatmulWithScaleMxL0CPingpong | GM | MxFP4/MxFP8 | ScaleA + ScaleB | 可配置 (2、3 或 4) | 固定双缓冲 | 支持 | 无 | QBMM MX L0C PingPong Kernel |
+| BlockMmadMxL0CPingpong | MatmulWithScaleMxL0CPingpong | GM | MxFP4/MxFP8/HiF4 | ScaleA + ScaleB | 可配置 (2、3 或 4) | 固定双缓冲 | 支持 | 无 | QBMM MX L0C PingPong Kernel |
 | BlockMmad（MX 权重前处理） | MatmulWithWeightQuantMx / GroupedMatmulWithWeightQuantMx | GM | FP8 + packed FP4 | ScaleA + ScaleB | 2 或 4 | 固定单缓冲 | AIV 提供 | 有（Kernel 层 ready/free 标志） | QBMM Weight ND/NZ；GMM Weight NZ、A 跨 B 块复用 |
 | BlockMmadMatmulIterbatch | MatmulIterBatch | GM 或 UB | 不支持 | 不支持 | 整组双缓冲 | 可配置 | 支持 | 有（Fixpipe 模式） | IterBatch Matmul |
 | BlockMmad（MatmulFp32EmuBf16Policy） | MatmulEmuBf16 | GM workspace（3 个尺度桶） | 不支持（FP32 输入已拆成 BF16） | 不支持 | 固定双缓冲 | 固定单缓冲（3 桶区） | 支持（fp32） | 无（Kernel 层 SyncAll） | FP32 仿真 BF16x9 Kernel |

@@ -11,10 +11,11 @@
 传入非零 `mL0/nL0` 时，由 Host 决定不切分、切 M 或切 N，所有 K-L1 段执行相同计划。
 
 ## 使用限制
-- 仅支持 `__NPU_ARCH__ == 3510`。
+
+- 支持 `__NPU_ARCH__ == 3510`、`9201`、`9202`，其中 K 外层执行路径仅在 `9202` 生效。
 - 仅支持 AIC 计算，不支持 AIV 计算。
 - 仅支持 `MatmulWithScaleMxL0CPingpong` 调度策略。
-- 输入量化类型支持 MxFP4/MxFP8，Scale 类型固定为 `fp8_e8m0_t`。
+- 输入量化类型支持 MxFP4/MxFP8（Scale 类型 `fp8_e8m0_t`）和 HiF4（Scale 类型 `hif4_scale`，仅在 `__NPU_ARCH__ == 9201/9202` 下识别）。
 - 输出通过 Fixpipe 搬出到输出 Tensor，支持 GM 或 UB，不支持 workspace。
 - 子块拆分由模板内部执行，调用侧传入的 `singleShape` 需要与 GM Tensor Slice 保持一致。
 - SplitK 场景下，仅最后一个 SplitK 分片写回输出。

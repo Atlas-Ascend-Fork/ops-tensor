@@ -47,7 +47,8 @@ AtomicAdd 的输出初值为 7。另有整块不切分和零 M/N 沿用旧策略
 ## HiF4 冒烟测试（Ascend960）
 
 `arch92/test_qbmm_mx_hif4.cpp` 覆盖 batched 与 without_batch 的 HiF4 scale 寻址，
-并静态校验 `MxScaleKLen`、`GetScaleC0`、`GetScaleGmPos` 的 HiF4 语义。
+并覆盖 HiF4 L0C ping-pong（含 A full-load 及显式切分触发 9202 K 外层路径的 splitM/splitN），
+同时静态校验 `MxScaleKLen`、`GetScaleC0`、`GetScaleGmPos` 的 HiF4 语义。
 该用例仅在 `--soc=ascend960` 时编入：
 
 ```bash

@@ -268,7 +268,7 @@ qbmm(params);  // 或 qbmm.Run(params);
 
 ### 显式 L0 子块计划
 
-带 batch 的 MXFP8/MXFP4 调用方可以选用 `MatmulWithScaleMxL0CPingpong`，将 Host 选择的计算子块写入 `mmadParams`。以下示例沿用上节的数据类型和布局。
+带 batch 的 MXFP8/MXFP4/HiF4 调用方可以选用 `MatmulWithScaleMxL0CPingpong`，将 Host 选择的计算子块写入 `mmadParams`。以下示例沿用上节的数据类型和布局。
 
 ```cpp
 using PingpongPolicy = Blaze::Gemm::MatmulWithScaleMxL0CPingpong<Blaze::Gemm::NONE_FULL_LOAD_MODE, false>;

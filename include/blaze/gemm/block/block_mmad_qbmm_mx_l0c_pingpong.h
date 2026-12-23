@@ -62,10 +62,11 @@ public:
     static constexpr bool WEIGHT_NZ = IsWeightNz<LayoutB>::value;
     static constexpr bool TRANS_A = IsTrans<LayoutA>::value;
     static constexpr bool TRANS_B = IsTrans<LayoutB>::value;
-    // The L0C ping-pong scale buffers are sized and typed for fp8_e8m0_t; the 4-byte hif4_scale
-    // contract is only implemented by block_mmad_qbmm_mx.h.
-    static_assert(!IsHif4<AType>() && !IsHif4<BType>(),
-                  "QBMM MX L0C ping-pong does not support HiF4 scale; use block_mmad_qbmm_mx.h.");
+    // MX scale is fp8_e8m0_t (1 byte per 32 K elements); HiF4 scale is hif4_scale (4 bytes per 64 K
+    // elements). A and B of one kernel share the scale type, so it follows AType.
+    using ScaleType = MxScaleType<AType>;
+    using ScaleLayoutC0Trait = AscendC::Std::conditional_t<IsHif4<AType>(), asc::te::c0_element_half,
+                                                           AscendC::Std::Int<SCALE_C0>>;
 
     struct L1Params {
         uint64_t kL1;
@@ -157,7 +158,7 @@ public:
         constexpr uint64_t sizeShift = IsFp4<AType>() ? 1 : 0;
         uint64_t l1HalfBufNum = l1BufNum_ >> 1;
         uint64_t bL1OneBuffer = (baseN_ * kL1_) >> sizeShift;
-        uint64_t scaleBL1OneBuffer = baseN_ * (Align64(scaleKL1_) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+        uint64_t scaleBL1OneBuffer = baseN_ * MxScaleKLen<AType>(scaleKL1_) * sizeof(ScaleType);
         uint64_t biasL1OneBuffer = isBias_ ? baseN_ * sizeof(BiasType) : 0;
         if constexpr (DispatchPolicy::FULL_LOAD_MODE == NONE_FULL_LOAD_MODE) {
             InitNoneFullLoadL1BufferOffsets(baseM, l1HalfBufNum, bL1OneBuffer, scaleBL1OneBuffer, biasL1OneBuffer);
@@ -180,7 +181,7 @@ public:
         const bool isLastSplitK = splitKIdx == splitKNum_ - 1;
         const uint64_t scaleKIter = CeilDiv(scaleKL1_, kL1_);
         uint64_t scaleKIterIdx = 0;
-        const uint64_t scaleKOffsetStride = (Align64(kL1_) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+        const uint64_t scaleKOffsetStride = MxScaleKLen<AType>(kL1_);
         for (uint64_t iter0 = 0; iter0 < kL1Iter_; ++iter0) {
             ProcessL1Iteration(gmA, gmB, gmScaleA, gmScaleB, gmBias, gmC, tileL1L0Param, iter0, scaleKOffsetStride,
                                scaleKIter, scaleKIterIdx, isFirstSplitK, isLastSplitK);
@@ -213,6 +214,17 @@ private:
         TensorScaleB_ scaleB;
     };
 
+    // Which operand is shared between M/N iterations: it stays in the L0 half sharedPingPongId instead
+    // of taking the ping-pong half of this call. The sync flags always follow the other operand.
+    enum class SharedOperand : uint8_t { NONE, B, A };
+
+    // Indices of the L1 tensor list: scale A, scale B, A, B, bias.
+    static constexpr uint64_t TENSOR_LIST_SCALE_A = 0UL;
+    static constexpr uint64_t TENSOR_LIST_SCALE_B = 1UL;
+    static constexpr uint64_t TENSOR_LIST_A = 2UL;
+    static constexpr uint64_t TENSOR_LIST_B = 3UL;
+    static constexpr uint64_t TENSOR_LIST_BIAS = 4UL;
+
     __aicore__ inline uint64_t AlignC0(uint64_t value)
     {
         if constexpr (IsFp4<AType>()) {
@@ -240,7 +252,7 @@ private:
         constexpr uint64_t sizeShift = IsFp4<AType>() ? 1 : 0;
         constexpr uint64_t halfL1Size = AscendC::TOTAL_L1_SIZE >> 1;
         uint64_t aL1OneBuffer = (baseM * Align64(kL1_)) >> sizeShift;
-        uint64_t scaleAL1OneBuffer = baseM * (Align64(scaleKL1_) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+        uint64_t scaleAL1OneBuffer = baseM * MxScaleKLen<AType>(scaleKL1_) * sizeof(ScaleType);
         if (l1BufNum_ == TRIPLE_BUFFER_COUNT) {
             // Triple-buffer: keep buffers 0/2 in the front half and buffer 1 in the back half.
             // L1 space: A0|A2|B0|B2|AScale0|BScale0|bias0|...|A1|B1|AScale1|BScale1|bias1
@@ -287,7 +299,7 @@ private:
         }
         uint64_t kAlign = Align64(k_);
         uint64_t aL1OneBuffer = (mAlign * kAlign) >> sizeShift;
-        uint64_t scaleAL1OneBuffer = baseM * (Align64(k_) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+        uint64_t scaleAL1OneBuffer = baseM * MxScaleKLen<AType>(k_) * sizeof(ScaleType);
         if (l1BufNum_ == TRIPLE_BUFFER_COUNT) {
             // Triple-buffer full-load: B0|B2|BScale0|bias0|A|AScale|...|B1|BScale1|bias1
             l1BufferBOffset_[0] = 0UL;
@@ -367,12 +379,12 @@ private:
                                           const TileL1L0Param& tileL1L0Param, uint64_t scaleL1BufId, uint64_t kL1Offset,
                                           uint64_t scaleGmOffset, bool needCopyScale)
     {
-        const uint64_t scaleKL1Len = (Align64(scaleKL1_) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+        const uint64_t scaleKL1Len = MxScaleKLen<AType>(scaleKL1_);
         const uint64_t scaleBL1Offset = l1BufferScaleBOffset_[scaleL1BufId];
-        auto layoutScaleBL1 = asc::te::make_frame_layout<asc::te::nn_layout_ptn, AscendC::Std::Int<SCALE_C0>>(
+        auto layoutScaleBL1 = asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleLayoutC0Trait>(
             scaleKL1Len, tileL1L0Param.curN);
         auto tensorScaleBL1 = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::l1, AscendC::fp8_e8m0_t>(scaleBL1Offset), layoutScaleBL1);
+            asc::te::make_mem_ptr<asc::te::location::l1, ScaleType>(scaleBL1Offset), layoutScaleBL1);
         if constexpr (DispatchPolicy::FULL_LOAD_MODE == NONE_FULL_LOAD_MODE) {
             return CopyPartialScalesToL1(gmScaleA, gmScaleB, tensorScaleBL1, tileL1L0Param, scaleL1BufId, kL1Offset,
                                          scaleGmOffset, scaleKL1Len, needCopyScale);
@@ -389,16 +401,16 @@ private:
                                                  uint64_t scaleKL1Len, bool needCopyScale)
     {
         const uint64_t scaleAL1Offset = l1BufferScaleAOffset_[scaleL1BufId];
-        auto layoutScaleAL1 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, AscendC::Std::Int<SCALE_C0>>(
-            tileL1L0Param.curM, scaleKL1Len);
+        auto layoutScaleAL1 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, ScaleLayoutC0Trait>(tileL1L0Param.curM,
+                                                                                                     scaleKL1Len);
         auto tensorScaleAL1 = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::l1, AscendC::fp8_e8m0_t>(scaleAL1Offset), layoutScaleAL1);
+            asc::te::make_mem_ptr<asc::te::location::l1, ScaleType>(scaleAL1Offset), layoutScaleAL1);
         if (needCopyScale) {
             auto CopyScaleGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{},
                                                      Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(SCALE_BUFFER_FLAG_0 + scaleL1BufId);
             const uint64_t curScaleKL1 = Min(scaleKL1_, k_ - kL1Offset);
-            const uint64_t curScaleKLen = (Align64(curScaleKL1) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+            const uint64_t curScaleKLen = MxScaleKLen<AType>(curScaleKL1);
             auto gmBlockScaleA = gmScaleA.slice(asc::te::make_coord(0, scaleGmOffset),
                                                 asc::te::make_shape(tileL1L0Param.curM, curScaleKLen));
             asc::te::copy(CopyScaleGM2L1, tensorScaleAL1, gmBlockScaleA);
@@ -416,17 +428,17 @@ private:
                                                   bool needCopyScale)
     {
         const uint64_t scaleAL1Offset = l1BufferScaleAOffset_[0];
-        const uint64_t scaleKLen = (Align64(k_) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
-        auto layoutScaleAL1 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, AscendC::Std::Int<SCALE_C0>>(
-            tileL1L0Param.curM, scaleKLen);
+        const uint64_t scaleKLen = MxScaleKLen<AType>(k_);
+        auto layoutScaleAL1 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, ScaleLayoutC0Trait>(tileL1L0Param.curM,
+                                                                                                     scaleKLen);
         auto tensorScaleAL1 = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::l1, AscendC::fp8_e8m0_t>(scaleAL1Offset), layoutScaleAL1);
+            asc::te::make_mem_ptr<asc::te::location::l1, ScaleType>(scaleAL1Offset), layoutScaleAL1);
         auto CopyScaleGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{},
                                                  Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         if (needCopyScale) {
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(SCALE_BUFFER_FLAG_0 + scaleL1BufId);
             const uint64_t curScaleKL1 = Min(scaleKL1_, k_ - kL1Offset);
-            const uint64_t curScaleKLen = (Align64(curScaleKL1) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+            const uint64_t curScaleKLen = MxScaleKLen<AType>(curScaleKL1);
             auto gmBlockScaleB = gmScaleB.slice(asc::te::make_coord(scaleGmOffset, 0),
                                                 asc::te::make_shape(curScaleKLen, tileL1L0Param.curN));
             asc::te::copy(CopyScaleGM2L1, tensorScaleBL1, gmBlockScaleB);
@@ -515,10 +527,12 @@ private:
                                                         asc::te::make_shape(scaleKL1Len, tileL1L0Param.curN));
         auto tensorBlockScaleAL1 = tensorScaleAL1.slice(asc::te::make_coord(0, scaleAKOffset),
                                                         asc::te::make_shape(tileL1L0Param.curM, scaleKL1Len));
+        auto tensorListL1 = AscendC::Std::make_tuple(tensorBlockScaleAL1, tensorBlockScaleBL1, tensorAL1, tensorBL1,
+                                                     tensorBiasL1);
         const uint64_t baseK = baseK_;
         const bool hasBias = isBias_;
         const uint64_t kL0Iter = Blaze::Gemm::CeilDiv(tileL1L0Param.curGmKL1, baseK);
-        const uint64_t scaleK0OffsetStride = (Align64(baseK) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+        const uint64_t scaleK0OffsetStride = MxScaleKLen<AType>(baseK);
         const bool isLastL1Iter = (iter0 + 1 == kL1Iter_);
         const uint64_t tileM = tileL1L0Param.curM;
         const uint64_t tileN = tileL1L0Param.curN;
@@ -528,6 +542,18 @@ private:
         const bool canReuse = explicitL0Plan_ && kL1_ <= DOUBLE_BUFFER_COUNT * baseK;
         const bool needBiasInL1 = hasBias && iter0 == 0 && isFirstSplitK;
         constexpr uint64_t halfL0cSize = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9202)
+        // 9202 large-K windows run the M/N loops inside each K round instead of the default
+        // K-inside-M/N order below.
+        const bool splitM = mL0_ < tileM;
+        const bool splitN = nL0_ < tileN;
+        if (explicitL0Plan_ && (splitM != splitN) && // single-dim split; the Host never emits a double split
+            (kL1Iter_ > DOUBLE_BUFFER_COUNT || kL0Iter > DOUBLE_BUFFER_COUNT)) {
+            IterateKLoopOuter(splitM, tileL1L0Param, iter0, scaleK0OffsetStride, biasBtOffset, isFirstSplitK,
+                              isLastSplitK, tensorListL1, gmC);
+            return;
+        }
+#endif
         uint64_t sliceId = 0;
         for (uint64_t m = 0; m < tileM; m += stepM) {
             const uint64_t curM = Min(stepM, tileM - m);
@@ -552,31 +578,87 @@ private:
                 for (uint16_t k = 0; k < kL0Iter; ++k) {
                     ProcessL0Iteration(iter0, k, kL0Iter, scaleK0OffsetStride, isFirstSplitK, isLastSplitK,
                                        needBiasInL1, m, n, curM, curN, tileL1L0Param.curPadKL1, !(canReuse && n > 0),
-                                       !(canReuse && m > 0), tensorBlockScaleAL1, tensorBlockScaleBL1, tensorAL1,
-                                       tensorBL1, tensorBiasL1, cBlock, tensorBt, gmC);
+                                       !(canReuse && m > 0), tensorListL1, cBlock, tensorBt, gmC);
+                    l0PingPong_++;
                 }
             }
         }
     }
 
-    template <typename TensorScaleAL1, typename TensorScaleBL1, typename TensorAL1, typename TensorBL1,
-              typename TensorBiasL1, typename TensorL0C, typename TensorBT, typename TensorC>
+    // The K loop is the outer loop and the M/N loops run inside each K round (splitMode: true
+    // splits M with B shared, false splits N with A shared). The shared operand is loaded once per
+    // round into its own L0 half (ping-ponging per round); the split operand alternates L0 halves
+    // per M/N iteration so the next iteration's copy overlaps the previous iteration's mmad. Each
+    // M/N iteration accumulates into its own L0C half across all rounds and windows. The shared
+    // half needs no flag: it is rewritten two rounds later, after the split-half wait has covered
+    // both readers.
+    template <typename TensorListL1_, typename TensorC_>
+    __aicore__ inline void IterateKLoopOuter(bool splitMode, const TileL1L0Param& tileL1L0Param, uint64_t iter0,
+                                             uint64_t scaleK0OffsetStride, uint64_t biasBtOffset, bool isFirstSplitK,
+                                             bool isLastSplitK, TensorListL1_& tensorListL1, TensorC_ const& gmC)
+    {
+        const uint64_t tileM = tileL1L0Param.curM;
+        const uint64_t tileN = tileL1L0Param.curN;
+        const uint64_t stepM = mL0_;
+        const uint64_t stepN = nL0_;
+        const uint64_t kL0Iter = CeilDiv(tileL1L0Param.curGmKL1, baseK_);
+        constexpr uint64_t halfL0cSize = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
+        const bool needBiasInL1 = isBias_ && iter0 == 0 && isFirstSplitK;
+        for (uint16_t k = 0; k < kL0Iter; ++k) {
+            uint64_t sliceId = 0;
+            for (uint64_t m = 0; m < tileM; m += stepM) {
+                const uint64_t curM = Min(stepM, tileM - m);
+                for (uint64_t n = 0; n < tileN; n += stepN, ++sliceId) {
+                    const uint64_t curN = Min(stepN, tileN - n);
+                    const auto layout = asc::te::frame_layout_format<asc::te::nz_layout_ptn,
+                                                                     AscendC::Std::Int<C0_SIZE_L0C>>{}(curM, curN);
+                    auto c = asc::te::make_tensor(
+                        asc::te::make_mem_ptr<asc::te::location::l0c, float>(sliceId * halfL0cSize), layout);
+                    auto layoutBt = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, Align16(curN));
+                    auto tensorBt = asc::te::make_tensor(
+                        asc::te::make_mem_ptr<asc::te::location::bias, float>(biasBtOffset + n * sizeof(float)),
+                        layoutBt);
+                    // The shared operand is copied by the first slice only; the second slice reuses its L0 half.
+                    const bool copyShared = sliceId == 0;
+                    // The K-outer path advances l0PingPong_ once per K round instead of once per slice.
+                    ProcessL0Iteration(iter0, k, kL0Iter, scaleK0OffsetStride, isFirstSplitK, isLastSplitK,
+                                       needBiasInL1, m, n, curM, curN, tileL1L0Param.curPadKL1, splitMode || copyShared,
+                                       !splitMode || copyShared, tensorListL1, c, tensorBt, gmC,
+                                       sliceId & L0_PING_PONG_MASK, splitMode ? SharedOperand::B : SharedOperand::A);
+                }
+            }
+            l0PingPong_++;
+        }
+    }
+
+    template <typename TensorListL1, typename TensorL0C, typename TensorBT, typename TensorC>
     __aicore__ inline void ProcessL0Iteration(uint64_t iter0, uint16_t iter1, uint64_t kL0Iter,
                                               uint64_t scaleK0OffsetStride, bool isFirstSplitK, bool isLastSplitK,
                                               bool needBiasInL1, uint64_t mOffset, uint64_t nOffset, uint64_t curMmadM,
                                               uint64_t curMmadN, uint64_t curPadKL1, bool copyA, bool copyB,
-                                              TensorScaleAL1& tensorBlockScaleAL1, TensorScaleBL1& tensorBlockScaleBL1,
-                                              TensorAL1& tensorAL1, TensorBL1& tensorBL1, TensorBiasL1& tensorBiasL1,
-                                              TensorL0C& tensorL0C, TensorBT& tensorBt, TensorC const& gmC)
+                                              TensorListL1& tensorListL1, TensorL0C& tensorL0C, TensorBT& tensorBt,
+                                              TensorC const& gmC, uint64_t splitPingPongId = 0UL,
+                                              SharedOperand shared = SharedOperand::NONE)
     {
+        auto tensorBlockScaleAL1 = AscendC::Std::get<TENSOR_LIST_SCALE_A>(tensorListL1);
+        auto tensorBlockScaleBL1 = AscendC::Std::get<TENSOR_LIST_SCALE_B>(tensorListL1);
+        auto tensorAL1 = AscendC::Std::get<TENSOR_LIST_A>(tensorListL1);
+        auto tensorBL1 = AscendC::Std::get<TENSOR_LIST_B>(tensorListL1);
+        auto tensorBiasL1 = AscendC::Std::get<TENSOR_LIST_BIAS>(tensorListL1);
         const uint64_t kL0Offset = iter1 * baseK_;
         const uint64_t curKL0 = Min(baseK_, curPadKL1 - kL0Offset);
-        const uint64_t scaleKL0Len = (Align64(curKL0) >> ALIGN_64_BYTES_SHIFT) * MXFP_MULTI_BASE_SIZE;
+        const uint64_t scaleKL0Len = MxScaleKLen<AType>(curKL0);
         const uint64_t scaleK0Offset = iter1 * scaleK0OffsetStride;
         const bool needBias = needBiasInL1 && iter1 == 0;
-        const uint64_t l0PingPongId = l0PingPong_ & L0_PING_PONG_MASK;
+        // The default path ping-pongs both operands per call; K-outer passes the split slice id explicitly.
+        const uint64_t l0PingPongId = shared == SharedOperand::NONE ? (l0PingPong_ & L0_PING_PONG_MASK) :
+                                                                      (splitPingPongId & L0_PING_PONG_MASK);
+        const uint64_t sharedPingPongId = l0PingPong_ & L0_PING_PONG_MASK;
         constexpr uint64_t halfL0Size = AscendC::TOTAL_L0A_SIZE / DOUBLE_BUFFER_COUNT;
-        const uint64_t l0Offset = halfL0Size * l0PingPongId;
+        // A shared operand stays in the half sharedPingPongId; the other operand takes the half of this call.
+        const uint64_t aPingPongId = shared == SharedOperand::A ? sharedPingPongId : l0PingPongId;
+        const uint64_t bPingPongId = shared == SharedOperand::B ? sharedPingPongId : l0PingPongId;
+        const uint64_t l0Offset = halfL0Size * aPingPongId;
         const uint16_t mte1WaitMFlag = static_cast<uint16_t>(l0PingPongId + M_MTE1_FLAG_0);
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(mte1WaitMFlag);
         auto tensorAL0 = CopyAToL0(tensorAL1, tensorBlockScaleAL1, mOffset, curMmadM, kL0Offset, scaleK0Offset, curKL0,
@@ -589,7 +671,7 @@ private:
             asc::te::copy(CopyL12BT, tensorBt, tensorBlockBiasL1);
         }
         auto tensorBL0 = CopyBToL0(tensorBL1, tensorBlockScaleBL1, nOffset, curMmadN, kL0Offset, scaleK0Offset, curKL0,
-                                   scaleKL0Len, (AscendC::TOTAL_L0B_SIZE / DOUBLE_BUFFER_COUNT) * l0PingPongId, copyB);
+                                   scaleKL0Len, (AscendC::TOTAL_L0B_SIZE / DOUBLE_BUFFER_COUNT) * bPingPongId, copyB);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0PingPongId);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0PingPongId);
         const bool isFinalAccumulation = (iter0 + 1 == kL1Iter_) && (iter1 + 1 == kL0Iter) && isLastSplitK;
@@ -601,7 +683,6 @@ private:
             CopyL0CToOut(gmCBlock, tensorL0C, asc::te::unit_flag_mode::enable_update);
         }
         AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(mte1WaitMFlag);
-        l0PingPong_++;
     }
 
     template <typename TensorAL1, typename TensorScaleAL1>
@@ -620,10 +701,11 @@ private:
         if (copyA) {
             asc::te::copy(CopyL12L0A, tensorAL0, tensorBlockAL1);
         }
-        auto layoutScaleAL0 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, AscendC::Std::Int<SCALE_C0>>(
-            curMmadM, scaleKL0Len);
+        auto layoutScaleAL0 = asc::te::make_frame_layout<asc::te::zz_layout_ptn, ScaleLayoutC0Trait>(curMmadM,
+                                                                                                     scaleKL0Len);
         auto tensorScaleAL0 = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::l0scalea, AscendC::fp8_e8m0_t>(l0Offset >> 4), layoutScaleAL0);
+            asc::te::make_mem_ptr<asc::te::location::l0scalea, ScaleType>(l0Offset / GetScaleDivisor<AType>()),
+            layoutScaleAL0);
         auto CopyL12L0ScaleA = asc::te::make_copy(asc::te::copy_l1_to_l0scalea{});
         if (copyA) {
             asc::te::copy(CopyL12L0ScaleA, tensorScaleAL0,
@@ -648,10 +730,11 @@ private:
         if (copyB) {
             asc::te::copy(CopyL12L0B, tensorBL0, tensorBlockBL1);
         }
-        auto layoutScaleBL0 = asc::te::make_frame_layout<asc::te::nn_layout_ptn, AscendC::Std::Int<SCALE_C0>>(
-            scaleKL0Len, curMmadN);
+        auto layoutScaleBL0 = asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleLayoutC0Trait>(scaleKL0Len,
+                                                                                                     curMmadN);
         auto tensorScaleBL0 = asc::te::make_tensor(
-            asc::te::make_mem_ptr<asc::te::location::l0scaleb, AscendC::fp8_e8m0_t>(l0Offset >> 4), layoutScaleBL0);
+            asc::te::make_mem_ptr<asc::te::location::l0scaleb, ScaleType>(l0Offset / GetScaleDivisor<AType>()),
+            layoutScaleBL0);
         auto CopyL12L0ScaleB = asc::te::make_copy(asc::te::copy_l1_to_l0scaleb{});
         if (copyB) {
             asc::te::copy(CopyL12L0ScaleB, tensorScaleBL0,
