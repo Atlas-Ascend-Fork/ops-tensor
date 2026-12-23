@@ -61,11 +61,11 @@ private:
     static constexpr bool IS_HIFLOAT8_INPUT = AscendC::Std::is_same_v<AType, hifloat8_t> &&
                                               AscendC::Std::is_same_v<BType, hifloat8_t>;
     static constexpr bool IS_FP8_INPUT = IsFp8<AType>() && IsFp8<BType>();
-    static constexpr bool IS_SUPPORTED_OUTPUT = AscendC::Std::is_one_of_v<OutType, half, bfloat16_t, float>;
+    static constexpr bool IS_SUPPORTED_OUTPUT = AscendC::Std::is_one_of_v<OutType, half, bfloat16_t, float, hifloat8_t>;
 
     static_assert(IS_INT8_INPUT || IS_HIFLOAT8_INPUT || IS_FP8_INPUT,
                   "QBMM Mix: AType/BType must both be int8_t, both be hifloat8_t, or each be fp8_e4m3fn_t/fp8_e5m2_t.");
-    static_assert(IS_SUPPORTED_OUTPUT, "QBMM Mix: BlockEpilogue::OutType must be half/bfloat16_t/float.");
+    static_assert(IS_SUPPORTED_OUTPUT, "QBMM Mix: BlockEpilogue::OutType must be half/bfloat16_t/float/hifloat8_t.");
     static_assert(AscendC::Std::is_same_v<typename BlockEpilogue::L0CType, L0CType>,
                   "QBMM Mix: BlockEpilogue::L0CType must match BlockMmad::L0CType.");
     static_assert(AscendC::Std::is_one_of_v<LayoutA, asc::te::nd_ext_layout_ptn, asc::te::dn_ext_layout_ptn>,

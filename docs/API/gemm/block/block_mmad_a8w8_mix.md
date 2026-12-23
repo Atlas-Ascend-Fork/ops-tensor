@@ -2,33 +2,33 @@
 > [代码位置](../../../../include/blaze/gemm/block/block_mmad_a8w8_mix.h)
 
 ## 功能说明
-MIX 模板 A8W8 量化矩阵乘 Block，基于 Tensor API，仅在 **AIC** 上执行。完成 int8 × int8 的 int32 累加，并通过 fixpipe（NoQuant，原始拷贝）把 L0C 结果搬到 UB；**本层不做 scale/bias**，反量化由 AIV 侧的 [block_epilogue_dequant](../../epilogue/block/block_epilogue_dequant.md) 完成。支持 ND / WeightNz（FRACTAL_NZ）权重布局、L1/L0 双缓冲、A 矩阵全载模式。
+该 Block 在 **AIC** 上执行量化矩阵乘，通过 Fixpipe（NoQuant）将 L0C 累加结果搬到 UB。AIV 侧的 [BlockEpilogueDequant](../../epilogue/block/block_epilogue_dequant.md) 完成反量化、浮点 bias 加法和输出转换。支持 ND / WeightNz（FRACTAL_NZ）权重布局、L1/L0 双缓冲和 A 矩阵全载。
 
 **继承自**：[Block Mmad 基础框架](./block_mmad.md)
 
 ## 特殊约束
 
 ### 调度策略限制
-仅特化于 `MatmulWithScaleMix<A_FULL_LOAD_MODE, ATOMIC_ADD>`（ScheduleType = `KernelMmadWithScaleMix`）。不支持 `MatmulMultiBlockBasic` / `MatmulMultiBlockWithStreamK` / `MatmulWithScaleMx`。
+QBMM 使用 `MatmulWithScaleMix` 调度策略。多 Batch 和单 Batch 分别选择 `KernelMmadWithScaleMix` 和 `KernelMmadWithScaleMixWithoutBatch`。
 
 ### 量化数据类型
-- A/B：int8（A8W8）。
-- L0C 累加类型 `L0CType = GetMmDstType<AType>::Type`（int8 → int32）。
-- C0_SIZE = `asc::te::c0_element<int8_t>`（32）；C0_SIZE_L0C = 16。
+
+- A/B 均为 `int8_t` 时，`L0CType` 为 `int32_t`。
+- A/B 均为 `hifloat8_t` 或均为 FP8（`fp8_e4m3fn_t`、`fp8_e5m2_t` 可混用）时，`L0CType` 为 `float`。
 
 ### 计算模式与输出目标
 - 仅 AIC 模式。
-- 输出走 **L0C → UB**（`CopyL0C2UB`，`FINAL_ACCUMULATION` + `DUAL_DST_SPLIT_M` trait），**不写 GM、不支持 workspace**。最终 GM 写由 AIV epilogue 负责。
+- 输出走 **L0C → UB**，最终由 AIV epilogue 写回 GM。
 
 ### Scale / Bias
-本层不处理 scale 与 bias。`Params` 保存 A/B 的 GM 地址及 L1/L0 切分参数；输出 Tensor 由 `operator()` 的 `ubC` 参数传入。
+int8 输入使用 int32 bias 时，设置 `Params::isBias` 并传入 `gmBias`，由 AIC 用 bias 初始化累加器。省略 `gmBias` 时执行无 bias 的矩阵乘。scale 和浮点 bias 由 AIV 处理。
 
 ## 特殊静态常量
 | 常量 | 说明 |
 |------|------|
 | WEIGHT_NZ | B 是否为 NZ 格式（`IsWeightNz<LayoutB>`） |
 | TRANS_A / TRANS_B | A/B 是否转置 |
-| C0_SIZE | C0 对齐大小（int8: 32） |
+| C0_SIZE | `asc::te::c0_element<AType>`，上述 8 位输入均为 32 |
 | C0_SIZE_L0C | L0C 的 C0（16），定义于 `common_utils.h` |
 | DOUBLE_BUFFER_COUNT | 双缓冲数量（2），定义于 `common_utils.h` |
 
@@ -36,8 +36,8 @@ MIX 模板 A8W8 量化矩阵乘 Block，基于 Tensor API，仅在 **AIC** 上�
 | 类型 | 说明 |
 |------|------|
 | BType | 权重类型，取自 `BTypeTuple` 的第 0 元素 |
-| X2ScaleType | x2Scale 类型，取自 `BTypeTuple` 的第 1 元素 |
-| L0CType | L0C 累加类型（int8 → int32） |
+| X2ScaleType | `BTypeTuple` 的第 1 个元素，省略时为 `void` |
+| L0CType | AIC 写入 UB 的累加类型，由 `AType` 决定 |
 | MakeLayoutAL1 / MakeLayoutBL1 | 据 TRANS_A/TRANS_B 选择 ZN/NZ 的 L1 FrameLayout |
 
 ## 特殊数据结构
@@ -53,6 +53,8 @@ struct Params {
     uint64_t kBL1{0};           // B 的 L1 K 轴切分
     uint64_t l1BufferNum{0};    // L1 缓冲数量
     bool enableL0CPingPong{false}; // 是否启用 L0C 双缓冲
+    GM_ADDR biasGmAddr{nullptr};   // int32 bias 的 GM 地址
+    bool isBias{false};            // 是否启用 int32 bias
 };
 ```
 
@@ -60,8 +62,8 @@ struct Params {
 
 ### 构造/析构函数
 ```
-__aicore__ inline BlockMmad()    // SetFlag MTE1_MTE2 ×4，开启 MMLayoutTransform
-__aicore__ inline ~BlockMmad()   // WaitFlag MTE1_MTE2 ×4，关闭 MMLayoutTransform
+__aicore__ inline BlockMmad()    // 设置同步标志，开启 MMLayoutTransform
+__aicore__ inline ~BlockMmad()   // 等待同步标志，关闭 MMLayoutTransform
 ```
 
 ### Init函数
@@ -75,25 +77,22 @@ __aicore__ inline void Init(const Params& params)
 
 ### operator函数
 ```
-template <typename TensorA, typename TensorB, typename TensorC>
-__aicore__ inline void operator()(
-    TensorA gmA,            // A 矩阵 GM Tensor（当前 tile）
-    TensorB gmB,            // B 矩阵 GM Tensor（当前 tile）
-    TensorC ubC,            // L0C 结果输出到 UB 的 Tensor
-    BlockShape singleShape) // Tile 形状
+template <typename TensorA, typename TensorB, typename TensorC, typename TensorBias = decltype(nullptr)>
+__aicore__ inline void operator()(const TensorA& gmA, const TensorB& gmB, TensorC ubC, BlockShape singleShape,
+                                  const TensorBias& gmBias = nullptr)
 ```
 执行流程：
 1. 据 `kAL1_` / `kBL1_` 关系选择迭代策略：`IterateABL1` / `IterateAL1BL1` / `IterateBL1AL1`。
-2. 在 L0C（NZLayout，`CeilAlign(curM, 2)` 对齐）完成 int32 累加。
-3. `CopyL0C2UB`（NoQuant，FINAL_ACCUMULATION，DUAL_DST_SPLIT_M）把 L0C 搬到 `ubC`。
+2. 在 L0C（NZLayout，`CeilAlign(curM, 2)` 对齐）完成 `L0CType` 累加。
+3. 使用 `CopyL0C2UBTraitMix` 将累加结果原样搬到 `ubC`，arch35 按 M 维切分给两个 AIV 子块。
 4. `enableL0cPingPong_` 时切换 L0C ping-pong。
 
 ## 数据流
 ```
-GM(int8 A) ─┐
-GM(int8 B) ─┴→ L1(NZ/ZN) → L0A/L0B → L0C(int32 累加) ─fixpipe NoQuant→ UB(int32)
+GM(A) ─┐
+GM(B) ─┴→ L1(NZ/ZN) → L0A/L0B → L0C(int32/fp32) ─Fixpipe NoQuant→ UB(int32/fp32)
 ```
-> 后续 dequant（× x2Scale [× x1Scale] + bias → bf16/fp16/fp32）由 AIV epilogue 完成。
+> AIV 使用 fp32 计算 `acc × x2Scale [× x1Scale] [+ bias]`，再转换为 `BlockEpilogue::OutType`。
 
 ## 性能优化建议
 - `l1BufferNum`：2 或 4，平衡 L1 占用与流水线并行度。
@@ -101,5 +100,6 @@ GM(int8 B) ─┴→ L1(NZ/ZN) → L0A/L0B → L0C(int32 累加) ─fixpipe NoQu
 - `dbL0C`：启用 L0C 双缓冲，重叠 AIC 累加与 AIV 后处理。
 
 ## 适用场景
-- int8 量化矩阵乘的 AIC 计算层。
+
+- int8、HiF8 或 FP8 量化矩阵乘的 AIC 计算层。
 - ND / WeightNz（FRACTAL_NZ）布局；配合 MIX Kernel + dequant epilogue 使用。

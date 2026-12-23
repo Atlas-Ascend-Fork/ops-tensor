@@ -75,7 +75,7 @@ private:
 |------|------|--------|
 | **空操作** | `BlockEpilogueEmpty` | 无（占位符） |
 | **Fixpipe 直写** | `BlockEpilogueFixpipe` | UB → 可选 ReLU → GM |
-| **反量化** | `BlockEpilogueDequant` | int32→fp32→×scale→+bias→cast→GM |
+| **反量化** | [BlockEpilogueDequant](./block/block_epilogue_dequant.md) | int32/fp32 累加值 → fp32 缩放 → 可选浮点 bias → 转换为输出类型 → GM |
 | **MX 量化+激活** | `BlockEpilogueGeluMxQuant` | fp32→GELU→bf16→MaxExp→Scale→FP8/FP4→GM |
 | **SwiGLU+MX 量化** | `BlockEpilogueSwigluMxQuant` | fp32→SwiGLU→bf16→MX 量化→GM |
 | **Swish+MX 量化** | [BlockEpilogueSwishMxQuant](./block/block_epilogue_swish_mx_quant.md) | fp32→Swish(x, β)→bf16→MXFP8 量化→GM，保留完整 N |

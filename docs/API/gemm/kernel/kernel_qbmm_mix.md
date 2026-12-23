@@ -2,10 +2,8 @@
 > [代码位置](../../../../include/blaze/gemm/kernel/kernel_qbmm_mix.h)
 
 ## 功能说明
-该 Kernel 面向支持 Batch 广播的 MIX 量化矩阵乘场景，采用 AIC（cube）与 AIV（vector）双核协同：
-AIC 完成矩阵乘，并通过 Fixpipe（NoQuant）将 L0C 中的 int32 累加结果搬入 UB；AIV 执行反量化和
-Bias 计算，输出 bf16/fp16/fp32。Kernel 支持多 Batch 和尾块切分，调度行为与
-`QuantBmmPertokenRegbaseKernel` / `AL1FullLoad` 保持一致。
+该 Kernel 支持多 Batch 广播和尾块切分。AIC 在 L0C 中完成矩阵乘累加，通过 Fixpipe（NoQuant）将 int32 或 fp32 累加结果搬到 UB。
+AIV 以 fp32 执行反量化，加上可选的浮点 bias，转换为 `BlockEpilogue::OutType` 后写回 GM。
 
 **继承自**：[Kernel Matmul 基础框架](./kernel.md)
 **配套组件**：[block_mmad_a8w8_mix](../block/block_mmad_a8w8_mix.md)（AIC 矩阵乘）+ [block_epilogue_dequant](../../epilogue/block/block_epilogue_dequant.md)（AIV 反量化）
@@ -17,33 +15,31 @@ Bias 计算，输出 bf16/fp16/fp32。Kernel 支持多 Batch 和尾块切分，�
 
 ### 计算模式
 AIC + AIV 双核：
-- `ASCEND_IS_AIC`：执行 cube 矩阵乘，L0C→UB（fixpipe NoQuant），不做 scale/bias。
+
+- `ASCEND_IS_AIC` 在 int8 输入时可用 int32 bias 初始化累加器，HiF8 和 FP8 输入使用 fp32 累加。
 - `ASCEND_IS_AIV`：执行 dequant 向量后处理，写最终结果到 GM。
 
 ### 量化格式支持
 
 Kernel 在模板实例化时通过 `static_assert` 校验以下组合：
 
-- A/B 支持 `int8_t` 同型、`hifloat8_t` 同型，以及 `fp8_e4m3fn_t` / `fp8_e5m2_t` 的 FP8 组合；
-- BlockEpilogue 输出支持 `half`、`bfloat16_t` 和 `float`；
-- `LayoutA` 支持 ND/DN，`LayoutB` 支持 ND/DN/NZ/ZN；
-- BlockEpilogue 的 L0C 类型必须与 BlockMmad 一致。
+- A/B 支持 `int8_t` 同型、`hifloat8_t` 同型，以及 `fp8_e4m3fn_t` / `fp8_e5m2_t` 的 FP8 组合。
+- `BlockEpilogue::OutType` 独立于 A/B 类型进行校验，可取 `half`、`bfloat16_t`、`float` 或 `hifloat8_t`。
+- `LayoutA` 支持 ND/DN，`LayoutB` 支持 ND/DN/NZ/ZN。
+- `BlockEpilogue::L0CType` 必须与 `BlockMmad::L0CType` 一致。int8 输入对应 `int32_t`，HiF8 和 FP8 输入对应 `float`。
 
-dtype/format 校验不包含 bias 类型、`LayoutBias` 或 scale 类型约束，也不按 A/B 类型限制
-bias/scale 组合。`BlockEpilogueDequant` 仍根据 `Params::biasDtype` 分派实际 bias 搬运；
-scale 的有效类型和量化模式由原有实现及调用方保证。
+使用 `BlockEpilogueDequant` 时，实际的浮点 bias 类型由 `epilogueParams.biasDtype` 指定。算子可以进一步限制输入、输出、bias 和 scale 的组合。
 
-`BlockMmad` 的 `LayoutC` 是占位标签，不参与实际输出布局选择，因此不对其增加编译期断言。
-真实的 L0C→UB 和 epilogue 写回仍使用实现中构造的 ND 布局；这不表示支持 DN 物理输出。
+`BlockMmad` 的 `LayoutC` 和 `LayoutBias` 是占位标签。L0C 到 UB 的搬运和 epilogue 写回均使用 ND 布局。
 
-x2Scale 支持 per-channel / per-tensor，x1Scale 支持 per-token / per-tensor（可选）。不在上述范围内的
-dtype 或 format 组合会在 Kernel 入口产生明确的编译错误。
+x2Scale 支持 per-channel / per-tensor，x1Scale 支持 per-token / per-tensor，也可以省略。各模式的类型要求见
+[Block Epilogue Dequant](../../epilogue/block/block_epilogue_dequant.md)。
 
 ### BlockScheduler 限制
-仅支持 `BlockSchedulerQbmm`，支持 4 维 Batch 切分与尾块切分（mTailTile / nTailTile）。
+`BlockSchedulerQuantBatchMatmulV3` 支持尾块切分（mTailTile / nTailTile）。
 
 ### Batch 维度限制
-支持 4 维 Batch（batchA1/A2/A3/A4、batchB1/B2/B3/B4、batchC1/C2/C3/C4），需满足广播规则 `batchA = batchC × multiA`、`batchB = batchC × multiB`。`batchC1..C4` 必须 ≥ 1（作为循环上界与除数）；Kernel 内含除零防御卫语句，畸形 0 输入会直接返回。
+支持 4 维 Batch 广播。每一维的 `batchA` 和 `batchB` 分别为 1 或等于对应的 `batchC`。`batchC1` 到 `batchC4` 均须大于 0，任一为 0 时 `ProcessWithBatch` 直接返回。
 
 ## 特殊成员方法
 
@@ -59,7 +55,7 @@ template <
     class ProblemShape,      // 问题形状类型 (m, n, k, batch)
     class BlockMmad,         // BlockMmad（A8W8 MIX），ScheduleType 必须为 KernelMmadWithScaleMix
     class BlockEpilogue,     // BlockEpilogueDequant（AIV 反量化后处理）
-    class BlockScheduler>    // BlockSchedulerQbmm 调度器
+    class BlockScheduler>    // BlockSchedulerQuantBatchMatmulV3 调度器
 ```
 
 ### 模板参数说明
@@ -68,7 +64,7 @@ template <
 | ProblemShape | 问题形状类型，包含 m、n、k、b（batch） |
 | BlockMmad | A8W8 MIX BlockMmad，基于 `MatmulWithScaleMix` 调度策略 |
 | BlockEpilogue | `BlockEpilogueDequant`，AIV 侧反量化后处理 |
-| BlockScheduler | BlockSchedulerQbmm 调度器 |
+| BlockScheduler | BlockSchedulerQuantBatchMatmulV3 调度器 |
 
 ## 特殊类型别名
 
@@ -77,7 +73,7 @@ template <
 | WEIGHT_NZ | B 矩阵是否为 NZ 格式（继承自 BlockMmad） |
 | TRANS_A / TRANS_B | A/B 是否转置（继承自 BlockMmad） |
 | IS_ATOMIC_ADD | 是否启用 Atomic Add（继承自 BlockMmad::DispatchPolicy） |
-| C0_SIZE | C0 对齐大小（int8: 32） |
+| C0_SIZE | 由 `asc::te::c0_element<AType>` 决定 |
 | MakeLayoutA / MakeLayoutB | A/B 的 FrameLayout 构建器 |
 
 ## 特殊数据结构
@@ -86,7 +82,7 @@ template <
 ```
 struct Params {
     ProblemShape problemShape;       // 问题 shape (m, n, k, batch)
-    BlockMmadParams mmadParams;      // mmad 参数（A/B/C GM 地址）
+    BlockMmadParams mmadParams;        // A/B 地址、可选的 int32 bias 和切分参数
     BlockSchedulerParams schParams;  // scheduler 参数（含 mTailTile / nTailTile）
     QBMMTiling qbmmParams;           // QBMM 特有 tiling
     EpilogueParams epilogueParams;   // dequant epilogue 参数
@@ -96,7 +92,9 @@ struct Params {
 ### QBMMTiling
 ```
 struct QBMMTiling {
-    uint32_t batchA1..A4, batchB1..B4, batchC1..C4;  // 4 维 Batch
+    uint32_t batchA1, batchA2, batchA3, batchA4;
+    uint32_t batchB1, batchB2, batchB3, batchB4;
+    uint32_t batchC1, batchC2, batchC3, batchC4;
     uint32_t biasThreeDim;     // bias 是否为 3 维（按 batch 偏移）
     uint32_t x1QuantMode;      // x1（per-token / per-tensor）量化模式
     uint32_t x2QuantMode;      // x2（per-channel / per-tensor）量化模式
@@ -128,7 +126,7 @@ __aicore__ inline void Run(const Params& params)
 2. 构造 BlockScheduler。
 3. AIC：用 `{baseM, baseN, baseK}` 与 `kAL1/kBL1/nBufferNum/dbL0C` 初始化 BlockMmad。
 4. AIV：用 `epilogueParams` 初始化 BlockEpilogueDequant。
-5. 单 Batch（`b == 1`）：`AddBatchOffset` + `ProcessSingleBatch`；多 Batch：`ProcessWithBatch`。
+5. 单 Batch（`b == 1`）直接调用 `ProcessSingleBatch`。多 Batch 由 `ProcessWithBatch` 逐批更新地址后调用 `ProcessSingleBatch`。
 
 ### ProcessWithBatch函数
 ```
@@ -157,13 +155,9 @@ __aicore__ inline void ProcessSingleBatch(
 
 ## 调用示例
 
-完整可编译、可运行并带 golden 校验的示例见
-[quant_batch_matmul_mix](../../../../examples/acl/quant_batch_matmul/quant_batch_matmul_mix/README.md)，
-对应 CSV 场景为 `qbmm_mix`。
+可运行的 [quant_batch_matmul_mix 样例](../../../../examples/acl/quant_batch_matmul/quant_batch_matmul_mix/README.md) 中，CSV 用例 `qbmm_mix` 使用 int8 输入、fp16 输出。
 
-以下示例以单路 `int8` 输入、`bfloat16_t` 输出为例。GM 地址和切分参数由上层 host tiling
-计算后传入 Kernel；示例显式填写全部组件参数，便于区分 MMAD、Scheduler、QBMM 和 Epilogue
-各自负责的字段。
+以下组装示例使用 `int8_t` 输入、`bfloat16_t` 输出和可选的浮点 bias。GM 地址和切分参数由调用方传入。
 
 ### 组件组装
 
@@ -179,15 +173,15 @@ using LayoutB = asc::te::nd_ext_layout_ptn;
 using LayoutC = asc::te::nd_ext_layout_ptn;
 using LayoutBias = asc::te::nd_ext_layout_ptn;
 using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
-using BTypeTuple = AscendC::Std::tuple<BType, uint64_t>;
+using BTypeTuple = AscendC::Std::tuple<BType, X2ScaleType>;
 
 constexpr uint64_t FULL_LOAD_MODE = Blaze::Gemm::NONE_FULL_LOAD_MODE;
 using DispatchPolicy = Blaze::Gemm::MatmulWithScaleMix<FULL_LOAD_MODE, false>;
 using BlockMmad = Blaze::Gemm::Block::BlockMmad<
     DispatchPolicy, AType, LayoutA, BTypeTuple, LayoutB,
-    int32_t, LayoutC, BiasType, LayoutBias>;
+    OutType, LayoutC, BiasType, LayoutBias>;
 using BlockEpilogue = Blaze::Epilogue::Block::BlockEpilogueDequant<
-    OutType, BiasType, X2ScaleType, X1ScaleType, int32_t>;
+    OutType, BiasType, X2ScaleType, X1ScaleType, typename BlockMmad::L0CType>;
 using BlockScheduler = Blaze::Gemm::Block::BlockSchedulerQuantBatchMatmulV3<
     ProblemShape, FULL_LOAD_MODE, LayoutA, LayoutB, AType>;
 using QBMMKernel = Blaze::Gemm::Kernel::GemmUniversal<
@@ -256,9 +250,9 @@ kernel(params);
 
 ## 数据流
 ```
-AIC:  GM(int8 A/B) → L1 → L0A/L0B → L0C(int32) --fixpipe NoQuant--> UB
+AIC:  GM(A/B) → L1 → L0A/L0B → L0C(int32/fp32) --Fixpipe NoQuant--> UB
                                    │  (Sync::NotifyVector)
-AIV:  UB(int32) × x2Scale [× x1Scale] + bias --VF dequant--> GM(bf16/fp16/fp32)
+AIV:  UB(int32/fp32) → fp32 × x2Scale [× x1Scale] [+ bias] → Cast → GM(OutType)
 ```
 
 ## 性能优化建议
@@ -269,6 +263,7 @@ AIV:  UB(int32) × x2Scale [× x1Scale] + bias --VF dequant--> GM(bf16/fp16/fp32
   处理路径时，需要同步检查另一条路径的状态更新逻辑。
 
 ## 适用场景
-- 支持多 Batch 的 int8 量化 Matmul（per-token / per-channel / per-tensor）。
+
+- 多 Batch 的 int8、HiF8 或 FP8 量化 Matmul。
 - WeightNz（FRACTAL_NZ）权重布局下的量化 MatMul。
 - 带 bias（bf16/fp16/fp32）的量化推理。

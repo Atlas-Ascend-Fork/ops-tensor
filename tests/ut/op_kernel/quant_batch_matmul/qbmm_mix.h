@@ -10,7 +10,7 @@
 
 /**
  * \file qbmm_mix.h
- * \brief QBMM MIX A8W8 Kernel UT Wrapper（AIC int8 GEMM + AIV 反量化）。
+ * \brief QBMM MIX Kernel UT Wrapper（AIC 矩阵乘 + AIV 反量化）。
  *        与 qbmm_cube.h 的 fixpipe wrapper 平级：装配 MatmulWithScaleMix / BlockEpilogueDequant /
  *        GemmUniversal（多 batch / 单 batch without_batch 特化），并填好各子 Params。
  */
@@ -35,7 +35,7 @@
 
 namespace QBMMUT {
 
-// MIX 路径的公共类型装配：AIC 侧 int8 GEMM（int32 L0C→UB），AIV 侧反量化。
+// AIC 将 int32（int8 输入）或 fp32（HiF8/FP8 输入）累加结果搬到 UB，AIV 执行反量化。
 template <typename AType, typename BType, typename OutType, typename X2ScaleType, typename X1ScaleType,
           typename BiasType, uint64_t FullLoadMode = Blaze::Gemm::NONE_FULL_LOAD_MODE,
           typename LayoutA_ = asc::te::nd_ext_layout_ptn, typename LayoutB_ = asc::te::nd_ext_layout_ptn,

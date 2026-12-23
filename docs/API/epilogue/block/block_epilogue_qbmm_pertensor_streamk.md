@@ -145,9 +145,9 @@ __aicore__ inline void DequantAndStore();
    acc / dst / bias tensor 及 x2 / x1 的 fp32 占位 tensor（x2 恒为 per-tensor 标量语义，
    raw scale dtype 已由 `ReadRawX2ScaleScalar` 解析进 `x2ScaleScalar_`）；
 4. 无 AIV bias 时 InitDequant 已把 x2*x1 预合并（并 `0xFFFFE000` 掩码）进
-   `x2ScaleScalar_`，调用 `Tile::Dequant<B32ToFpTag>::Run<PER_TENSOR, NONE, false, BiasDtype>`
-   以单条 Muls 复现 fixpipe 行为；有 AIV bias 时 x2/x1 保持分离，分别按
-   `Run<PER_TENSOR, PER_TENSOR/NONE, true, BiasDtype>` 相乘后再加 bias；
+   `x2ScaleScalar_`，调用 `Tile::Dequant<B32ToFpTag>::Run<PER_TENSOR, NONE, false>`
+   以单条 Muls 复现 Fixpipe 行为。有 AIV bias 时调用 `Run<PER_TENSOR, PER_TENSOR, true>`
+   或 `Run<PER_TENSOR, NONE, true>`，先缩放，再加 bias。
 5. cast 为 `OutType` 并写回 GM。
 
 ## Workspace 和 UB 对齐

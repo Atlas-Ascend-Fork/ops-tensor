@@ -1,5 +1,14 @@
 # Quant Batch Matmul Kernel UT
 
+## HiF8 输出模板组装（arch35）
+
+[`arch35/test_quant_batch_matmul.cpp`](./arch35/test_quant_batch_matmul.cpp) 中的 `QBMMTemplateContractTest` 包含两组 HiF8 输出检查。
+
+- `HiF8RequantOutputAssemblies` 检查 HiF8 输入下 Cube 和 MIX 的带 Batch、单 Batch 模板组装。
+- `HiF8OutputWithFp8Inputs` 检查 E4M3FN 和 E5M2 混合输入下的 Cube 带 Batch 模板和 MIX 单 Batch 模板。
+
+这两组用例检查模板类型、参数结构和调用签名。验证 `Dequant<B32ToFpTag>::Run` 的函数体需要编译实际调用该接口的设备代码，输出舍入和溢出行为需要在设备上校验。
+
 ## MX Mix 内部行为测试
 
 `arch35/test_qbmm_mx_mix.cpp` 检查 `kernel_qbmm_mx_mix.h` 的调度和地址计算，

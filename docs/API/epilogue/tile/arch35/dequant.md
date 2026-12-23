@@ -8,7 +8,7 @@ Tile 级反量化组件，在**两个轴**上完成编译期分发：
 
 1. **类模板参数（量化对象 tag）**——选择反量化的对象与流水线阶段：
    - `Fp4ToFp8Tag`：prologue，packed FP4 权重 × per-group scale → FP8，MMAD **前**，喂 L1 分形布局；
-   - `B32ToFpTag`：epilogue，任意 int32/fp32 输入 × x2Scale × x1Scale + bias → fp32/bf16/fp16（不限 MMAD 累加结果）。
+   - `B32ToFpTag` 在 epilogue 中对 int32/fp32 数据应用 x2Scale、可选的 x1Scale 和 bias，输出 fp32/bf16/fp16/HiF8。输入可以来自 MMAD 或其他计算。
 2. **Run 模板参数（量化粒度 `DequantMode`）**——每个家族支持一个子集，由 Run 入口的
    static_assert 强制；dtype 与 layout 差异由 Run 的张量参数推导，不由 tag 决定。
 
@@ -19,17 +19,14 @@ prologue 发起（无 AIC guard）；B32 为 AIV-only（保留 AIC 早退 guard�
 
 ### 架构
 
-仅 dav-3510（`__NPU_ARCH__ == 3510`），经
-[compute.h](../compute.md) 派发引入；上层组件依赖 `blaze/epilogue/tile/compute.h`，
-不直接 include 本头文件。
+定义 `__NPU_ARCH__` 时，[compute.h](../compute.md) 引入 `arch35/dequant.h`。
+上层组件统一包含 `blaze/epilogue/tile/compute.h`。
 
 ### 接口形态
 
-函数模板不能偏特化，因此第一轴扩展点定义为类模板 `Dequant<DequantTag>`（DequantTag
-为量化对象 tag），主模板只有声明，不支持的 tag 在实例化时 static_assert 报错；`Run` 为静态成员
-函数模板，第二轴（粒度）走其模板参数：
+`Dequant<DequantTag>` 的主模板只有声明。两个显式特化分别提供静态成员函数模板 `Run`。
 
-- 量化对象 + 流水线阶段 → 类模板参数（tag）+ 类模板偏特化
+- 量化对象和流水线阶段由 `DequantTag` 选择。
 - 量化粒度（`DequantMode`）→ `Run` 的模板参数，家族内不支持的组合由入口 static_assert 拦截
 - dtype/layout/存储位置 → 从 `Run` 的张量参数类型经 `static_assert` + `if constexpr` 门禁与分派
 
@@ -43,7 +40,7 @@ prologue 发起（无 AIC guard）；B32 为 AIV-only（保留 AIC 早退 guard�
 
 **B32 家族**（`Dequant<B32ToFpTag>`）：
 - `x2Gran` 仅 PER_TENSOR / PER_CHANNEL；`x1Gran` 仅 NONE / PER_TENSOR / PER_TOKEN；
-- 输入 `int32_t` / `float`（任意来源，不限 MMAD 累加结果）；输出 `float` / `bfloat16_t` / `half`；
+- 输入 `int32_t` / `float`，输出 `float` / `bfloat16_t` / `half` / `hifloat8_t`。
 - x2Scale `float` / `bfloat16_t` / `half`；bias `float` / `bfloat16_t` / `half`；
 - x1Scale 张量固定 fp32（per-token 的 `DIST_BRC_B32` 广播加载按 fp32 寄存器相乘）；
 - 五个 Tensor 均须为 **UB** tensor 且均为 `nd_ext_layout_ptn`。
@@ -66,7 +63,7 @@ enum class DequantMode : uint8_t {
 
 ```cpp
 struct Fp4ToFp8Tag {}; // prologue: packed FP4 weight -> FP8, MMAD 前
-struct B32ToFpTag {};      // int32/fp32 -> fp32/bf16/fp16（×x2/x1 scale + bias，任意来源）
+struct B32ToFpTag {};  // int32/fp32 -> fp32/bf16/fp16/HiF8
 ```
 
 ### `A8W4TcgDequantParams`
@@ -123,14 +120,14 @@ __aicore__ inline static void Run(const AccTensor& accTensor, const DstTensor& d
 | 参数            | 说明                                                                                                                              |
 | :-------------- | :-------------------------------------------------------------------------------------------------------------------------------- |
 | `accTensor`     | 累加器（int32/fp32），UB，行距 = nSrcAligned（Block 侧布局）                                                                       |
-| `dstTensor`     | 输出（fp32/bf16/fp16），UB ping-pong，行距 = nDstAligned                                                                           |
+| `dstTensor`     | 输出（fp32/bf16/fp16/HiF8），UB ping-pong，行距 = nDstAligned                                                                      |
 | `x2ScaleTensor` | `PER_CHANNEL` → 单行向量（跨行复用，按 vfBlock 偏移索引）；`PER_TENSOR` → 占位张量（不解引用），数值走 `x2ScaleScalar`                 |
 | `x1ScaleTensor` | `PER_TOKEN` → fp32 线性 mSize 项（Block 已套用行偏移）；否则占位张量                                                                |
-| `biasTensor`    | `hasBias` → fp32/bf16/fp16 单行向量（跨行复用，元素类型即 bias 计算类型，由 Tile 从张量推导）；否则占位张量                     |
+| `biasTensor`    | `hasBias` 为 true 时传入 fp32/bf16/fp16 单行向量，跨行复用。bf16/fp16 先转为 fp32 再相加。其余情况传入占位张量。                  |
 | 标量槽          | 未启用的 stage 不读取；`PER_TENSOR` 的值经对应 scalar 传入，禁用槽传 `1.0f`                                                          |
 
 **StreamK 无 bias 的「x2*x1 预合并 + 0xFFFFE000 尾数掩码」属于 Block 侧 Init 关注点**：
-Block 把（可能已合并的）标量经 `x2ScaleScalar` 传入并调用 `Run<PER_TENSOR, NONE>`，
+Block 把（可能已合并的）标量经 `x2ScaleScalar` 传入并调用 `Run<PER_TENSOR, NONE, false>`，
 Tile 本身不感知。
 
 ## 计算流程
@@ -159,10 +156,13 @@ Tile 本身不感知。
 3. **× x1Scale**：`PER_TENSOR` 单条 `Muls` / `PER_TOKEN` `DIST_BRC_B32` 广播 + `Mul` /
    `NONE` 寄存器直拷；
 4. **+ bias**：fp32 直加 / 16F 展宽后加 / 无 bias 直拷；
-5. **输出 cast + store**：fp32 `DIST_NORM_B32` / 16F `DIST_PACK_B32`。
+5. **输出转换与存储**按 `dstTensor` 的元素类型选择。
 
-16F 输出收窄为 **NO_SAT**（dequant 谱系），与 Gelu 的 half-SAT 策略**刻意不同**——
-各家族保留各自的精度基线，不要跨家族统一。
+| 输出类型 | fp32 转换方式 | 存储方式 |
+|----------|---------------|----------|
+| `float` | 直接写出 | `DIST_NORM_B32` |
+| `bfloat16_t` / `half` | `CAST_RINT`，`NO_SAT` | `DIST_PACK_B32` |
+| `hifloat8_t` | `CAST_ROUND`，`NO_SAT` | `DIST_PACK4_B32` |
 
 ## 与 Block 层的关系
 
@@ -201,7 +201,7 @@ using DequantMode = Blaze::Epilogue::Tile::DequantMode;
 // accTensor: int32 UB (m, n, nSrcAligned)；dstTensor: bf16 UB ping-pong；
 // x2ScaleTensor: per-channel 单行向量；x1ScaleTensor: fp32 per-token 向量；
 // biasTensor: bf16 单行向量；禁用槽位传同 dtype 占位张量、标量传 1.0f。
-B32ToFpDequant::Run<DequantMode::PER_CHANNEL, DequantMode::PER_TOKEN, true, bfloat16_t>(
+B32ToFpDequant::Run<DequantMode::PER_CHANNEL, DequantMode::PER_TOKEN, true>(
     accTensor, dstTensor, x2ScaleTensor, x1ScaleTensor, biasTensor,
-    x2ScaleScalar, 1.0f, mSize, nSize, nSrcAligned, nDstAligned);
+    1.0f, 1.0f, mSize, nSize, nSrcAligned, nDstAligned);
 ```

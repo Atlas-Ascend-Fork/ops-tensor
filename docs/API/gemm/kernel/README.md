@@ -76,8 +76,8 @@ KernelMatmul
 | KernelQbmmMx | 仅 AIC | MX FP4/MX FP8 | ScaleA + ScaleB | 无 | 不需要 | 多 batch | BlockSchedulerQbmm | 无 | MX 量化 Matmul（支持多 Batch） |
 | KernelQbmmMxActivationQuant | AIC + AIV | GELU: MX FP4/FP8；SwiGLU/Swish: MX FP8 | ScaleA + ScaleB | GELU/SwiGLU/Swish MX Quant | 不需要 | 多 batch | BlockSchedulerQuantBatchMatmulV3 | 有 | 量化 Matmul + 激活 + 动态 MX 量化 |
 | KernelQbmmMxWithoutBatch | 仅 AIC | MX FP4/MX FP8 | ScaleA + ScaleB | 无 | 不需要 | 单 batch | BlockSchedulerQbmm | 无 | MX 量化 Matmul（Batch = 1） |
-| KernelQbmmMix | AIC + AIV 双核 | int8 (A8W8) | x2Scale + x1Scale(可选) | BlockEpilogueDequant | 不需要 | 多 batch | BlockSchedulerQbmm | 有 | int8 量化 Matmul（支持多 Batch，ND/WeightNz） |
-| KernelQbmmMixWithoutBatch | AIC + AIV 双核 | int8 (A8W8) | x2Scale + x1Scale(可选) | BlockEpilogueDequant | 不需要 | 单 batch | BlockSchedulerQbmm | 有 | int8 量化 Matmul（Batch = 1，ND/WeightNz） |
+| KernelQbmmMix | AIC + AIV 双核 | int8/HiFloat8/FP8 | x2Scale + x1Scale(可选) | BlockEpilogueDequant | 不需要 | 多 batch | BlockSchedulerQuantBatchMatmulV3 | 有 | 量化 Matmul（支持多 Batch，ND/WeightNz） |
+| KernelQbmmMixWithoutBatch | AIC + AIV 双核 | int8/HiFloat8/FP8 | x2Scale + x1Scale(可选) | BlockEpilogueDequant | 不需要 | 单 batch | BlockSchedulerQuantBatchMatmulV3 | 有 | 量化 Matmul（Batch = 1，ND/WeightNz） |
 | KernelQgmmMx | 仅 AIC | MX FP4/MX FP8 | ScaleA + ScaleB | 无 | 不需要 | group list | BlockSchedulerGmmSwatWithTailSplit | 无 | 量化 Grouped Matmul |
 | KernelGmmSwiGluMix | AIC + AIV 双核 | INT8 (A8W8) | xScale + per-channel/per-group wScale + 输出 FP32 yScale | tuple<BlockEpilogueDequantSwiglu, BlockEpiloguePerTokenQuant> | 需要 | group list | BlockSchedulerGmmSwatWithTailSplit | 有 | Grouped Matmul + SwiGLU + per-token INT8 动态量化 |
 | KernelQgmmSwiGluMx | AIC + AIV 双核 | MXFP8 | ScaleA + ScaleB + 输出 E8M0 scale | BlockEpilogueSwigluMxQuant | 不需要 | group list | BlockSchedulerGmmSwatWithTailSplit | 有 | Grouped Matmul + SwiGLU mode 2 + MX 量化 |

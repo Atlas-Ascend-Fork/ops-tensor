@@ -13,7 +13,7 @@
  * \brief Vector dequantization tile, dispatched on two axes:
  *        1. class template parameter (quantized-object tag): Fp4ToFp8Tag (prologue
  *           packed-FP4 weight -> FP8, before MMAD, feeding L1 fractal layouts), B32ToFpTag
- *           (any int32/fp32 source -> fp32/bf16/fp16 with x2/x1 scales + bias; the source is
+ *           (any int32/fp32 source -> fp32/bf16/fp16/HiF8 with x2/x1 scales + bias; the source is
  *           not required to be an MMAD accumulator).
  *        2. Run template parameter (quantization granularity, DequantMode): per-tensor / per-channel /
  *           per-token / per-group. Dtypes and layouts are derived from the Run tensor arguments.
@@ -24,8 +24,7 @@
  *        - Dequant<B32ToFpTag>: x2 scale (PER_TENSOR/PER_CHANNEL) * x1 scale (NONE/PER_TENSOR/
  *          PER_TOKEN) + bias, one VF launch per Run call, register-resident end to end. AIV-only
  *          (AIC guard retained). Do NOT unify the guards across families.
- *        - 16F output narrowing of the B32 family is NO_SAT (dequant lineage), deliberately
- *          different from Gelu's half-SAT policy; per-family precision baselines are kept.
+ *        - B32 output narrowing uses NO_SAT with CAST_RINT for half/bf16 and CAST_ROUND for HiF8.
  */
 
 #pragma once
@@ -55,7 +54,7 @@ enum class DequantMode : uint8_t {
 // Quantized-object tags (class template parameter): the first dispatch axis. The tag selects
 // the dequant semantics (object + pipeline stage); layouts and dtypes follow the tensors.
 struct Fp4ToFp8Tag {}; // prologue: packed FP4 weight -> FP8, before MMAD
-struct B32ToFpTag {};  // int32/fp32 -> fp32/bf16/fp16 with x2/x1 scales + bias (any source)
+struct B32ToFpTag {};  // int32/fp32 -> fp32/bf16/fp16/HiF8 with x2/x1 scales + bias (any source)
 
 // Per-group W4 runtime parameters: validK floors validK / GROUP_SIZE (a trailing partial K
 // group is not converted), a value no layout encodes; scaleMaskAddr carries the VF-internal
@@ -412,14 +411,12 @@ private:
 // GetVecLen alignment both exist). Dtypes are derived from the tensor arguments; disabled mode
 // slots receive placeholder tensors constructed with the real dtype (never dereferenced).
 // Semantics notes:
-// - 16F output narrowing is NO_SAT (dequant lineage). This is deliberately different from
-//   Gelu's half-SAT policy (clamp at 65504); each tile family keeps its own precision
-//   baseline. Do NOT unify across families.
+// - B32 uses NO_SAT for half, bf16 and HiF8. Gelu has its own saturation policy for half.
 // - Per-token x1Scale dtype is fixed fp32 (the DIST_BRC_B32 broadcast load multiplies fp32
 //   registers).
 // - The streamk no-bias "x2*x1 pre-merge + 0xFFFFE000 mantissa mask" is a Block-side Init
 //   concern: the Block passes the (possibly merged) scalar via x2ScaleScalar and calls
-//   Run<PER_TENSOR, NONE>; the tile stays unaware.
+//   Run<PER_TENSOR, NONE, false>.
 // - AIV-only (AIC guard): the W4 prologue family is issued from the AIV side and carries no
 //   guard; do NOT unify the guards across families.
 template <>
@@ -429,7 +426,7 @@ public:
      * Full-chain entry (compile-time dispatch of the granularity matrix; only the subset
      * each Block uses gets instantiated):
      *   accTensor    : AccType (int32_t/fp32), UB, row pitch = nSrcAligned (Block-side layout)
-     *   dstTensor    : DataTypeOut (fp32/bf16/fp16), UB ping-pong, row pitch = nDstAligned
+     *   dstTensor    : DataTypeOut (fp32/bf16/fp16/HiF8), UB ping-pong, row pitch = nDstAligned
      *   x2ScaleTensor: x2Gran==PER_CHANNEL -> single-row vector (reused across rows, indexed
      *                  by vfBlock offset); PER_TENSOR -> placeholder tensor (never
      *                  dereferenced), the value travels via x2ScaleScalar
@@ -462,9 +459,8 @@ public:
         static_assert(
             x1Gran == DequantMode::NONE || x1Gran == DequantMode::PER_TENSOR || x1Gran == DequantMode::PER_TOKEN,
             "B32 dequant x1 granularity must be NONE, PER_TENSOR or PER_TOKEN.");
-        static_assert(AscendC::Std::is_same_v<DataTypeOut, float> || AscendC::Std::is_same_v<DataTypeOut, bfloat16_t> ||
-                          AscendC::Std::is_same_v<DataTypeOut, half>,
-                      "B32 dequant only supports float / bfloat16_t / half output.");
+        static_assert(AscendC::Std::is_one_of_v<DataTypeOut, float, bfloat16_t, half, hifloat8_t>,
+                      "B32 dequant only supports float / bfloat16_t / half / hifloat8_t output.");
         static_assert(AscendC::Std::is_same_v<AccType, int32_t> || AscendC::Std::is_same_v<AccType, float>,
                       "B32 dequant input must be int32_t or float.");
         static_assert(AscendC::Std::is_same_v<X2ScaleType, float> || AscendC::Std::is_same_v<X2ScaleType, bfloat16_t> ||
@@ -519,6 +515,10 @@ private:
     static constexpr AscendC::Reg::CastTrait CT_32F_TO_16F = {
         AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
         AscendC::RoundMode::CAST_RINT};
+    // Fixpipe uses round-half-away for HiF8. NO_SAT matches its Inf/NaN mode for per-instruction casts.
+    static constexpr AscendC::Reg::CastTrait CT_32F_TO_HIF8 = {
+        AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT, AscendC::Reg::MaskMergeMode::ZEROING,
+        AscendC::RoundMode::CAST_ROUND};
     // 16F -> fp32 widening, ZERO / ONE register halves (same name and value as mx_quant.h).
     static constexpr AscendC::Reg::CastTrait CT_16F_TO_32F_ZERO = {
         AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::UNKNOWN, AscendC::Reg::MaskMergeMode::ZEROING,
@@ -635,14 +635,16 @@ private:
         }
     }
 
-    // Stage 5: fp32 -> DataTypeOut cast + store (float: DIST_NORM_B32 / 16F: DIST_PACK_B32).
+    // Stage 5: cast and pack one output element per FP32 lane.
     template <typename DataTypeOut>
     static __simd_callee__ inline void CastAndStoreCallee(__ubuf__ DataTypeOut* dst, uint32_t dstUbOffset,
                                                           AscendC::Reg::RegTensor<float>& src,
                                                           AscendC::Reg::MaskReg& maskN)
     {
         AscendC::Reg::RegTensor<DataTypeOut> castResultOutReg;
-        if constexpr (!AscendC::IsSameType<DataTypeOut, float>::value) {
+        if constexpr (AscendC::IsSameType<DataTypeOut, hifloat8_t>::value) {
+            AscendC::Reg::Cast<DataTypeOut, float, CT_32F_TO_HIF8>(castResultOutReg, src, maskN);
+        } else if constexpr (!AscendC::IsSameType<DataTypeOut, float>::value) {
             AscendC::Reg::Cast<DataTypeOut, float, CT_32F_TO_16F>(castResultOutReg, src, maskN);
         } else {
             castResultOutReg = src;
@@ -650,6 +652,9 @@ private:
         if constexpr (AscendC::IsSameType<DataTypeOut, float>::value) {
             AscendC::Reg::DataCopy<DataTypeOut, AscendC::Reg::StoreDist::DIST_NORM_B32>(dst + dstUbOffset,
                                                                                         castResultOutReg, maskN);
+        } else if constexpr (AscendC::IsSameType<DataTypeOut, hifloat8_t>::value) {
+            AscendC::Reg::DataCopy<DataTypeOut, AscendC::Reg::StoreDist::DIST_PACK4_B32>(dst + dstUbOffset,
+                                                                                         castResultOutReg, maskN);
         } else {
             AscendC::Reg::DataCopy<DataTypeOut, AscendC::Reg::StoreDist::DIST_PACK_B32>(dst + dstUbOffset,
                                                                                         castResultOutReg, maskN);

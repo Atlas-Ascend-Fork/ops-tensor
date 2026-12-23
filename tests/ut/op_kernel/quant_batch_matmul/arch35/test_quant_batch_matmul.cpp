@@ -2396,6 +2396,27 @@ TEST(QBMMTemplateContractTest, ProductionAssembliesPreserveArch35DtypeParameters
                                            Blaze::Gemm::NONE_FULL_LOAD_MODE>();
 }
 
+TEST(QBMMTemplateContractTest, HiF8RequantOutputAssemblies)
+{
+    CheckCubeTensorApiAssembly<Blaze::Gemm::KernelMmadWithScaleFixpipeQuant, hifloat8_t, hifloat8_t, uint64_t,
+                               hifloat8_t, float, ND, NZ, Blaze::Gemm::NONE_FULL_LOAD_MODE>();
+    CheckCubeTensorApiAssembly<Blaze::Gemm::KernelMmadWithScaleFixpipeQuantWithoutBatch, hifloat8_t, hifloat8_t,
+                               int64_t, hifloat8_t, float, ND, ND, Blaze::Gemm::A_FULL_LOAD_MODE>();
+    CheckMixTensorApiAssembly<Blaze::Gemm::KernelMmadWithScaleMix, hifloat8_t, hifloat8_t, float, hifloat8_t, float, ND,
+                              ND, Blaze::Gemm::NONE_FULL_LOAD_MODE>();
+    CheckMixTensorApiAssembly<Blaze::Gemm::KernelMmadWithScaleMixWithoutBatch, hifloat8_t, hifloat8_t, float,
+                              hifloat8_t, float, ND, ND, Blaze::Gemm::A_FULL_LOAD_MODE>();
+}
+
+TEST(QBMMTemplateContractTest, HiF8OutputWithFp8Inputs)
+{
+    // Check the tensor templates independently of the operator's public dtype combinations.
+    CheckCubeTensorApiAssembly<Blaze::Gemm::KernelMmadWithScaleFixpipeQuant, fp8_e4m3fn_t, fp8_e5m2_t, uint64_t,
+                               hifloat8_t, float, ND, ND, Blaze::Gemm::NONE_FULL_LOAD_MODE>();
+    CheckMixTensorApiAssembly<Blaze::Gemm::KernelMmadWithScaleMixWithoutBatch, fp8_e4m3fn_t, fp8_e5m2_t, float,
+                              hifloat8_t, float, ND, ND, Blaze::Gemm::A_FULL_LOAD_MODE>();
+}
+
 class QBMMPertensorStreamKTest : public testing::Test {};
 
 TEST_F(QBMMPertensorStreamKTest, TemplateContracts)

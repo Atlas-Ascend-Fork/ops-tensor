@@ -69,11 +69,11 @@ private:
                                       AscendC::Std::tuple<bfloat16_t, int32_t>, AscendC::Std::tuple<int8_t, int32_t>,
                                       AscendC::Std::tuple<int32_t, int32_t>>,
         "QBMM Cube requires half/bfloat16_t/int8_t/int32_t CType and int32_t BiasType for int8_t A/B.");
-    static_assert(
-        !(IS_HIFLOAT8_INPUT || IS_FP8_INPUT) ||
-            AscendC::Std::is_one_of_v<OutputBiasTypePair, AscendC::Std::tuple<half, float>,
-                                      AscendC::Std::tuple<bfloat16_t, float>, AscendC::Std::tuple<float, float>>,
-        "QBMM Cube requires half/bfloat16_t/float CType and float BiasType for HiFloat8/FP8 A/B.");
+    static_assert(!(IS_HIFLOAT8_INPUT || IS_FP8_INPUT) ||
+                      AscendC::Std::is_one_of_v<
+                          OutputBiasTypePair, AscendC::Std::tuple<half, float>, AscendC::Std::tuple<bfloat16_t, float>,
+                          AscendC::Std::tuple<float, float>, AscendC::Std::tuple<hifloat8_t, float>>,
+                  "QBMM Cube requires half/bfloat16_t/float/hifloat8_t CType and float BiasType for HiFloat8/FP8 A/B.");
     static_assert(AscendC::Std::is_one_of_v<ScaleGmType, uint64_t, int64_t, bfloat16_t, float>,
                   "QBMM Cube only supports uint64_t/int64_t/bfloat16_t/float ScaleGmType.");
     static_assert(AscendC::Std::is_one_of_v<LayoutA, asc::te::nd_ext_layout_ptn, asc::te::dn_ext_layout_ptn>,

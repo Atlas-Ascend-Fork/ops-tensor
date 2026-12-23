@@ -9,7 +9,7 @@
 | [arch35/confidence_head_fused](./arch35/confidence_head_fused.md) | FP32 logits 的温度/clamp/sigmoid，仅公开静态 Run |
 | [arch35/sigmoid](./arch35/sigmoid.md) | Tile 级 sigmoid，FP32 输入与 float/FP16/BF16 输出，源和目的可使用不同的行跨度 |
 | [arch35/swish](./arch35/swish.md) | FP32 Swish → BF16 RINT，尾部补零到 32 元素边界 |
-| [arch35/dequant](./arch35/dequant.md) | Tile 级反量化（双轴 API：类模板 tag 选量化对象、Run 模板 `DequantMode` 选粒度）：Fp4ToFp8Tag per-group 权重 → FP8；B32ToFpTag int32/fp32 ×scale + bias → fp32/bf16/fp16 |
+| [arch35/dequant](./arch35/dequant.md) | Tile 级反量化。`Fp4ToFp8Tag` 对 FP4 权重按组反量化到 FP8。`B32ToFpTag` 处理 int32/fp32 输入，输出 fp32/bf16/fp16/HiF8。 |
 | [arch35/mx_quant](./arch35/mx_quant.md) | Tile 级 MX 动态量化链（eMax → scale → FP8/FP4 量化 → 布局转置） |
 | [arch35/process_shared_input](./arch35/process_shared_input.md) | GM→UB 前处理组件：ProcessSharedInput 完成 BF16 shared input 加权初始化，支持 FP32/BF16 输出 |
 | `arch35/initialize_empty_softmax.h` | BlockAttnResPrepare 空输入场景的 softmax 统计量初始化 |

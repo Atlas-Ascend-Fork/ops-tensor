@@ -66,9 +66,10 @@ Fixpipe 反量化使用 X2 scale，支持两类输入方式：
 仅支持 AIC 模式，不支持 AIV 计算。
 
 ### 输出目标
-普通 QBMM 以及 StreamK DP block 直接输出到 C GM：
-- `CType = int32_t`：L0C 累加结果直接搬出。
-- `CType = half/bfloat16_t/float`：通过 Fixpipe 搬出并应用 scalar/per-channel scale。
+普通 QBMM 和 StreamK 的 DP block 将结果写入 C GM。
+
+- [QBMM Cube](../kernel/kernel_qbmm_cube.md) 的 `CType` 为 `int32_t` 时直接写出累加值。其余类型由 Fixpipe 应用标量或 per-channel scale 并转换为 `CType`。HiF8 和 FP8 输入可选 `hifloat8_t` 输出，启用 bias 时在缩放前加入 fp32 bias。
+- [per-tensor StreamK](../kernel/kernel_qbmm_pertensor_streamk.md) 的 DP block 使用标量 scale，输出类型限于 `half`、`bfloat16_t` 和 `float`。
 
 StreamK SK block 输出到 workspace GM：
 - workspace 类型与 `L0CType` 相同；

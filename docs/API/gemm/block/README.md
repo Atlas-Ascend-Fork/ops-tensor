@@ -15,7 +15,7 @@
 | [block_mmad_matmul_fixpipe_opti](./block_mmad_matmul_fixpipe_opti.md) | Fixpipe 非全载矩阵乘 Block，A/B 均流水，输出固定 L0C→UB，用于 Fixpipe1v1/fixpipe1v2 场景 |
 | [block_mmad_a8w8_fixpipe_quant](./block_mmad_a8w8_fixpipe_quant.md) | 量化矩阵乘 Block，支持 int8/HiFloat8/FP8 输入，并通过 Fixpipe 按需反量化 |
 | [block_mmad_qbmm_mx](./block_mmad_qbmm_mx.md) | MX 量化矩阵乘 Block，支持 Scale 因子、MxFP4/MxFP8 量化 |
-| [block_mmad_a8w8_mix](./block_mmad_a8w8_mix.md) | MIX 模板 A8W8 量化矩阵乘 Block，int32 累加 + L0C→UB（fixpipe NoQuant），不做 scale/bias |
+| [block_mmad_a8w8_mix](./block_mmad_a8w8_mix.md) | MIX 量化矩阵乘 Block，使用 Fixpipe（NoQuant）将 int32/fp32 累加结果从 L0C 搬到 UB |
 | [block_mmad_qgmm_mx](./block_mmad_qgmm_mx.md) | MX/HiF4 量化 Grouped Matmul Block，支持两侧独立 Scale 类型及 SwiGLU 的左右 N 半区拼接、NZ/ZN 双源输入 |
 | [block_mmad_qbmm_mx_l0c_pingpong](./block_mmad_qbmm_mx_l0c_pingpong.md) | MX 量化矩阵乘 L0C PingPong Block，支持 N 方向拆分、Scale 复用和 SplitK 写回控制 |
 | [block_mmad_matmul_streamk](./block_mmad_matmul_streamk.md) | StreamK 矩阵乘 Block，支持 workspace 输出、K 轴切分 |
@@ -97,7 +97,7 @@ BlockMmad
 | BlockMmadA8W8FixpipeQuant（StreamK 调度） | MatmulWithScaleFixpipeQuant + KernelQbmmPertensorMultiBlockStreamK | C GM（DP）或 workspace 分块累加结果（SK） | int8/FP8/HiFloat8 | DP 使用 Fixpipe，SK 由 AIV epilogue 处理 | 2 或 4 | 固定单缓冲 | 支持反量化前 bias | 有（Kernel 层处理） | QBMM per-tensor StreamK |
 | BlockMmadA8W8FixpipeQuant | MatmulWithScaleFixpipeQuant | GM | int8/HiFloat8/FP8 | X2 scale + Fixpipe | 可配置 (2、3 或 4) | 可配置 | 支持 | 无 | QBMM Cube Kernel / GMM Cube Kernel |
 | BlockMmadMx | MatmulWithScaleMx | GM | MxFP4/MxFP8 | ScaleA + ScaleB | 可配置 (2、3 或 4) | 可配置 | 支持 | 无 | QBMM MX Kernel |
-| BlockMmadA8W8Mix | MatmulWithScaleMix | UB (L0C→UB) | int8 (A8W8) | 不在本层（由 epilogue 处理） | 可配置 (2 或 4) | 可配置 | 不在本层 | 无（Kernel 层处理） | QBMM MIX Kernel |
+| BlockMmadA8W8Mix | MatmulWithScaleMix | UB (L0C→UB) | int8/HiFloat8/FP8 | 不在本层（由 epilogue 处理） | 可配置 (2 或 4) | 可配置 | int32（int8 输入） | 无（Kernel 层处理） | QBMM MIX Kernel |
 | BlockMmadQGmmMx | GroupedMatmulWithScaleMx | GM 或拼接 UB | MxFP4/MxFP8；SwiGLU 路径为 MXFP8 | ScaleA + ScaleB | 可配置双/三缓冲 | 可配置 | 支持；SwiGLU 路径无 Bias | Kernel 层同步 | QGMM MX / SwiGLU MX Kernel |
 | BlockMmadMxL0CPingpong | MatmulWithScaleMxL0CPingpong | GM | MxFP4/MxFP8 | ScaleA + ScaleB | 可配置 (2、3 或 4) | 固定双缓冲 | 支持 | 无 | QBMM MX L0C PingPong Kernel |
 | BlockMmad（MX 权重前处理） | MatmulWithWeightQuantMx / GroupedMatmulWithWeightQuantMx | GM | FP8 + packed FP4 | ScaleA + ScaleB | 2 或 4 | 固定单缓冲 | AIV 提供 | 有（Kernel 层 ready/free 标志） | QBMM Weight ND/NZ；GMM Weight NZ、A 跨 B 块复用 |

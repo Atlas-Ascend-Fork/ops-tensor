@@ -34,9 +34,9 @@ struct KernelMmadWithScaleFixpipeQuant {};      // Multi-block with fixpipe quan
 struct KernelMmadWithScaleFixpipeQuantWithoutBatch {}; // Multi-block with fixpipe quant scale, without batch broadcast
 struct KernelGroupedMmadWithScaleFixpipeQuant {};      // Grouped S8S4 with fixpipe per-channel/per-group scale
 struct KernelGroupedMmadFixpipeQuant {};           // Grouped multi-block with fixpipe quant scale (A8W8 fixpipe GMM)
-struct KernelMmadWithScaleMix {};                  // Multi-block with fixpipe mix scale (WeightNZ)
+struct KernelMmadWithScaleMix {};                  // QBMM with AIC accumulation and AIV dequantization
 struct KernelGroupedMmadWithScaleMixInplaceAdd {}; // K-grouped inplace addfixpipe T-C
-struct KernelMmadWithScaleMixWithoutBatch {};      // Multi-block with fixpipe mix scale (WeightNZ), without batch
+struct KernelMmadWithScaleMixWithoutBatch {};      // Single-batch QBMM with AIV dequantization
 struct KernelMultiBlockStreamK {};                 // Multi-tile transfer with K-axis spliting and caching
 struct KernelQbmmMultiBlockStreamK {};             // QBMM MX StreamK schedule
 struct KernelQbmmPertensorMultiBlockStreamK {};    // QBMM per-tensor StreamK schedule
@@ -99,7 +99,7 @@ struct MatmulWithScaleFixpipeQuant {
 
 /**
  * @struct MatmulWithScaleMix
- * @brief Mix fixpipe matmul with scale and fixpipe dequant for WeightNZ (Tensor API / Blaze)
+ * @brief MIX matmul with Fixpipe transfer to UB and dequantization on AIV (Tensor API / Blaze)
  * @param [in] FullLoadMode_: full-load mode, 0 = none, A_FULL_LOAD_MODE = A full load
  * @param [in] AtomicAdd_: whether to enable atomic add on output
  */

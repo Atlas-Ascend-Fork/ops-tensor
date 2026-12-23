@@ -12,13 +12,13 @@ Batch 广播和 Bias 处理，并通过 Fixpipe 搬出结果、按需执行 scal
 ## 特殊约束
 
 ### 量化格式支持
-Kernel 保留原有的 A/B、C/Bias 数据类型组合编译期校验，支持范围如下：
+Kernel 通过 `static_assert` 校验下表中的模板类型组合。具体算子支持的输入输出组合由调用方进一步限定。
 
 | AType | BType | CType | BiasType | L0C 累加类型 |
 |-------|-------|-------|----------|---------------|
 | `int8_t` | `int8_t` | `half` / `bfloat16_t` / `int8_t` / `int32_t` | `int32_t` | `int32_t` |
-| `hifloat8_t` | `hifloat8_t` | `half` / `bfloat16_t` / `float` | `float` | `float` |
-| `fp8_e4m3fn_t` / `fp8_e5m2_t` | `fp8_e4m3fn_t` / `fp8_e5m2_t` | `half` / `bfloat16_t` / `float` | `float` | `float` |
+| `hifloat8_t` | `hifloat8_t` | `half` / `bfloat16_t` / `float` / `hifloat8_t` | `float` | `float` |
+| `fp8_e4m3fn_t` / `fp8_e5m2_t` | `fp8_e4m3fn_t` / `fp8_e5m2_t` | `half` / `bfloat16_t` / `float` / `hifloat8_t` | `float` | `float` |
 
 FP8 A/B 支持 E4M3FN、E5M2 的同型或混合组合。Bias 为可选输入，但 `BiasType` 是 BlockMmad 的模板参数；即使运行时不启用 Bias，也需要使用表中与输入类型匹配的 `BiasType` 实例化模板。
 
@@ -74,7 +74,7 @@ Kernel 保留原有的 `ScaleGmType` 编译期类型校验，支持 `uint64_t`�
 支持 4 维 Batch（`batchA1/A2/A3/A4`、`batchB1/B2/B3/B4`、`batchC1/C2/C3/C4`）。多 Batch 路径按 C 的 Batch 空间遍历，并根据 A/B 到 C 的广播倍数计算 GM 地址偏移。
 
 ### Atomic Add 模式
-可选 Atomic Add 模式（`IS_ATOMIC_ADD = true`）。Kernel 在计算开始时配置 atomic add，结束时恢复 atomic none。
+启用 `IS_ATOMIC_ADD` 时，Kernel 调用 `SetAtomicAdd<float>()`，计算结束时恢复 atomic none。HiF8 输出使用 `IS_ATOMIC_ADD = false`。
 
 ## 模板参数
 
