@@ -111,7 +111,7 @@ protected:
         using DataTypeOut = asc::te::get_attribute_element_type<typename DstTensor::element_type*>;
         uint16_t mSize = static_cast<uint16_t>(AscendC::Std::get<1>(AscendC::Std::get<0>(srcTensor.layout().shape())));
         uint16_t nSize = static_cast<uint16_t>(AscendC::Std::get<1>(AscendC::Std::get<1>(srcTensor.layout().shape())));
-        constexpr uint16_t sizePerRepeat = static_cast<uint16_t>(asc_get_vf_len() / sizeof(float));
+        constexpr uint16_t sizePerRepeat = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(float));
         uint16_t oneRowRepeatTimes = Gemm::CeilDiv(static_cast<uint32_t>(nSize), static_cast<uint32_t>(sizePerRepeat));
         uint32_t nAligned = Gemm::Align32(static_cast<uint32_t>(nSize));
         return GeluVfParams<DataTypeOut, DataTypeIn>{reinterpret_cast<__ubuf__ DataTypeOut*>(dstTensor.data().get()),

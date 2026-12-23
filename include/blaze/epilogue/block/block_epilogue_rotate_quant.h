@@ -362,7 +362,7 @@ private:
     __aicore__ inline void QuantizeHif4Tile(int64_t rows, int64_t k)
     {
         static_assert(HIF4_WORKSPACE_BYTES <= AscendC::TOTAL_UB_SIZE, "HiF4 workspace must fit the UB");
-        static_assert(AscendC::VECTOR_REG_WIDTH == HIF4_VECTOR_BYTES,
+        static_assert(asc::te::get_vf_len() == HIF4_VECTOR_BYTES,
                       "HiF4 scale packing requires 256-byte vector registers");
         const bool validK = k == HIF4_ROTATION_K_64 || k == HIF4_ROTATION_K_128 || k == HIF4_ROTATION_K_256;
         const bool valid = validK && rows > 0 && rows <= MN_SIZE / k;
@@ -766,7 +766,7 @@ private:
                                                            __ubuf__ uint16_t* reciprocals, uint32_t totalScale,
                                                            float dstTypeMax)
     {
-        constexpr uint32_t LANES = asc_get_vf_len() / sizeof(float);
+        constexpr uint32_t LANES = asc::te::get_vf_len() / sizeof(float);
         AscendC::Reg::RegTensor<float> maximum;
         AscendC::Reg::RegTensor<float> divisor;
         AscendC::Reg::RegTensor<uint16_t> unpacked;
@@ -1748,7 +1748,7 @@ __simd_callee__ inline void BlockEpilogueRotateQuant<DataTypeIn_, DataTypeOut_, 
                                                                                      __ubuf__ int8_t* srcAddr,
                                                                                      uint32_t count)
 {
-    constexpr uint32_t VF_LEN_8 = asc_get_vf_len() / sizeof(uint8_t);
+    constexpr uint32_t VF_LEN_8 = asc::te::get_vf_len() / sizeof(uint8_t);
     uint16_t loopNum = (count + VF_LEN_8 - 1) / VF_LEN_8;
     AscendC::Reg::RegTensor<int8_t> value;
     AscendC::Reg::UnalignReg unalign;

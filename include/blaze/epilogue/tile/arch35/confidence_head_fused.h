@@ -49,7 +49,7 @@ public:
                           AscendC::Std::is_same_v<asc::te::get_layout_pattern<typename DstTensor::layout_type>,
                                                   asc::te::nd_ext_layout_ptn>,
                       "ConfidenceHeadFused only supports NDExt tensor layouts.");
-        constexpr uint32_t sizePerRepeat = static_cast<uint32_t>(asc_get_vf_len() / sizeof(float));
+        constexpr uint32_t sizePerRepeat = static_cast<uint32_t>(asc::te::get_vf_len() / sizeof(float));
         const uint32_t mSize = static_cast<uint32_t>(asc::te::get<0, 1>(srcTensor.layout().shape()));
         const uint32_t nSize = static_cast<uint32_t>(asc::te::get<1, 1>(srcTensor.layout().shape()));
         VfParams vfParams{reinterpret_cast<__ubuf__ float*>(srcTensor.data().get()),

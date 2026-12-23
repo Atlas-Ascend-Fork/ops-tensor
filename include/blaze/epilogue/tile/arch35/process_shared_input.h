@@ -122,7 +122,7 @@ private:
     __aicore__ inline static void Compute(const OutputTensor& output, const InputTensor& input, uint64_t count,
                                           float weight)
     {
-        constexpr uint64_t VECTOR_LENGTH = asc_get_vf_len() / sizeof(float);
+        constexpr uint64_t VECTOR_LENGTH = asc::te::get_vf_len() / sizeof(float);
         const uint16_t loops = Blaze::Gemm::CeilDiv(count, VECTOR_LENGTH);
         asc_vf_call<VfDoSharedCastAndMuls>(reinterpret_cast<__ubuf__ OutType*>(output.data().get()),
                                            reinterpret_cast<__ubuf__ bfloat16_t*>(input.data().get()), weight,
@@ -141,8 +141,8 @@ __simd_vf__ inline void ProcessSharedInput<OutType_, DoubleBuffered_>::VfDoShare
     uint16_t loopNum, uint64_t curCount)
 {
     constexpr uint32_t VECTOR_REG_LEN = AscendC::IsSameType<OutType, bfloat16_t>::value ?
-                                            asc_get_vf_len() / sizeof(float) :
-                                            asc_get_vf_len() / sizeof(OutType);
+                                            asc::te::get_vf_len() / sizeof(float) :
+                                            asc::te::get_vf_len() / sizeof(OutType);
     uint32_t elementNum = static_cast<uint32_t>(curCount);
     AscendC::Reg::MaskReg mask;
     uint16_t oneRepeatSize = VECTOR_REG_LEN;

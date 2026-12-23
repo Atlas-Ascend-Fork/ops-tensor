@@ -76,7 +76,7 @@ private:
 
 __aicore__ inline void BlockEpiloguePerTokenQuant::Init(const Params& params)
 {
-    constexpr uint32_t vectorBytes = static_cast<uint32_t>(asc_get_vf_len());
+    constexpr uint32_t vectorBytes = static_cast<uint32_t>(asc::te::get_vf_len());
     constexpr uint32_t vectorFloats = vectorBytes / sizeof(float);
 
     params_ = params;
@@ -184,7 +184,7 @@ __aicore__ inline void BlockEpiloguePerTokenQuant::ComputePerTokenQuant(uint32_t
 
     const uint32_t inputPitch = pitch_;
     const uint32_t n = params_.n;
-    const uint32_t elementsPerVf = asc_get_vf_len() / sizeof(float);
+    const uint32_t elementsPerVf = asc::te::get_vf_len() / sizeof(float);
     const uint16_t nLoops = static_cast<uint16_t>(Gemm::CeilDiv(n, elementsPerVf));
 
     asc_vf_call<PerTokenQuantVf>(input, rows, n, inputPitch, elementsPerVf, nLoops, output, scale);

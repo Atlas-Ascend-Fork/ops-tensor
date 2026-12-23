@@ -3,4 +3,5 @@ ops_example_add_executable(mat_mul_streamk VER ascend950 mat_mul_streamk/mat_mul
 ops_example_add_executable(mat_mul_a_fullload VER ascend950 mat_mul_a_fullload/mat_mul_a_fullload.cpp)
 ops_example_add_executable(mat_mul_b_fullload VER ascend950 mat_mul_b_fullload/mat_mul_b_fullload.cpp)
 ops_example_add_executable(mat_mul_fixpipe_opti VER ascend950 mat_mul_fixpipe_opti/mat_mul_fixpipe_opti.cpp)
-ops_example_add_executable(matmul_emu_bf16x9 VER ascend950 matmul_emu_bf16x9/matmul_emu_bf16x9.cpp)
+# 依赖 pto/common/kernel_meta.hpp（CANN 9.1.0 起提供），9.0.0 下自动跳过
+ops_example_add_executable(matmul_emu_bf16x9 VER ascend950 CANN_MIN 90100000 matmul_emu_bf16x9/matmul_emu_bf16x9.cpp)

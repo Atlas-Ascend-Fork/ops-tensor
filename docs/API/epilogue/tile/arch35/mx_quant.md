@@ -148,7 +148,7 @@ __aicore__ inline void GroupMaxAndScale(const SrcTensor& src, const MaxTensor& m
 | totalScale | uint32_t | 组数，应为CeilDiv(totalCount, 32) |
 
 仅当`cfg.alg == MxScaleAlg::OCP`、`zeroScaleOnZeroExp == false`，且
-`totalCount`为`2 * asc_get_vf_len() / sizeof(bfloat16_t)`的整数倍时使用融合VF。
+`totalCount`为`2 * asc::te::get_vf_len() / sizeof(bfloat16_t)`的整数倍时使用融合VF。
 融合路径仍将组最大值写入`maxima`，再通过局部存储屏障保证后续scale计算可读取；
 收益来自合并VF调用，不代表消除了这次UB中间读写。
 不满足条件时依次调用已有`GroupMaxExp`和`GenScale`，因此cuBLAS等算法仍受支持。

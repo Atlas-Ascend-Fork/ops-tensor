@@ -121,7 +121,7 @@ public:
     {
         using MaxElementType = asc::te::get_attribute_element_type<typename MaxTensor::element_type*>;
         static_assert(AscendC::Std::is_same_v<MaxElementType, uint16_t>, "GroupMaxAndScale maxima must be uint16_t.");
-        constexpr uint32_t lanes = asc_get_vf_len() / sizeof(bfloat16_t);
+        constexpr uint32_t lanes = asc::te::get_vf_len() / sizeof(bfloat16_t);
         if (cfg.alg != MxScaleAlg::OCP || cfg.zeroScaleOnZeroExp ||
             totalCount % (lanes * INTERLEAVED_REG_FACTOR) != 0) {
             GroupMaxExp(src, maxima, totalCount, cfg.alg != MxScaleAlg::OCP);
@@ -322,14 +322,14 @@ private:
     // ---- Loop count derivation ----
     __aicore__ inline static uint16_t DataLoopCount(uint32_t totalCount)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
         return static_cast<uint16_t>(
             Gemm::CeilDiv(totalCount, static_cast<uint32_t>(VL_FOR_16F) * INTERLEAVED_REG_FACTOR));
     }
 
     __aicore__ inline static uint16_t ScaleLoopCount(uint32_t totalScale, MxScaleAlg alg)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
         const uint32_t lanes = alg == MxScaleAlg::CUBLAS ? static_cast<uint32_t>(VL_FOR_16F) / HALF_REG_FACTOR :
                                                            static_cast<uint32_t>(VL_FOR_16F);
         return static_cast<uint16_t>(Gemm::CeilDiv(totalScale, lanes));
@@ -367,7 +367,7 @@ private:
         AscendC::Reg::RegTensor<bfloat16_t>& negLimit, AscendC::Reg::RegTensor<uint16_t>& signMask,
         __ubuf__ bfloat16_t*& limitAddr)
     {
-        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc_get_vf_len() / BLOCK_SIZE);
+        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc::te::get_vf_len() / BLOCK_SIZE);
         AscendC::Reg::LoadAlign<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
                                 AscendC::Reg::LoadDist::DIST_E2B_B16>(limit, limitAddr, ELEMENT_AFTER_REDUCE);
         AscendC::Reg::Xor(reinterpret_cast<AscendC::Reg::RegTensor<uint16_t>&>(negLimit),
@@ -388,8 +388,8 @@ private:
     template <bool FULL_BLOCK, bool USE_ABS, bool EVEN_COUNT>
     static __simd_callee__ inline void MaxExpCallee(MxMaxExpVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
-        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc_get_vf_len() / BLOCK_SIZE);
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc::te::get_vf_len() / BLOCK_SIZE);
         __ubuf__ bfloat16_t* srcAddr = params.srcAddr;
         __ubuf__ uint16_t* maxExpAddr = params.maxExpAddr;
         const uint16_t loopCount = params.loopCount;
@@ -439,8 +439,8 @@ private:
     // full codepoint (useExp=false, cuBLAS); limitTensor receives limit.
     static __simd_vf__ inline void MaxExpClampedVf(MxMaxExpClampedVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
-        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc_get_vf_len() / BLOCK_SIZE);
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc::te::get_vf_len() / BLOCK_SIZE);
         AscendC::Reg::RegTensor<bfloat16_t> value0;
         AscendC::Reg::RegTensor<bfloat16_t> value1;
         AscendC::Reg::RegTensor<bfloat16_t> limit;
@@ -510,7 +510,7 @@ private:
     template <bool ZERO_SCALE_ON_ZERO_EXP, bool FULL_BLOCK>
     static __simd_callee__ inline void ScaleOcpCallee(MxScaleVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
         AscendC::Reg::RegTensor<uint16_t> expMask;
         AscendC::Reg::RegTensor<uint16_t> sharedExp;
         AscendC::Reg::RegTensor<uint16_t> scaleValue;
@@ -565,7 +565,7 @@ private:
     template <bool FULL_BLOCK>
     static __simd_vf__ inline void ScaleCublasVf(MxScaleVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
         AscendC::Reg::RegTensor<uint16_t> max16;
         AscendC::Reg::RegTensor<uint32_t> max32;
         AscendC::Reg::RegTensor<uint32_t> exp32;
@@ -659,7 +659,7 @@ private:
     template <bool FULL_BLOCK>
     static __simd_vf__ inline void ScaleDynVf(MxScaleVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
         AscendC::Reg::RegTensor<uint16_t> maxValue;
         AscendC::Reg::RegTensor<uint16_t> maxExpOnly;
         AscendC::Reg::RegTensor<uint16_t> roundedMaxExp;
@@ -717,8 +717,8 @@ private:
     template <bool FULL_BLOCK>
     static __simd_vf__ inline void QuantizeFp8Vf(MxQuantizeVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
-        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc_get_vf_len() / BLOCK_SIZE);
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc::te::get_vf_len() / BLOCK_SIZE);
         uint32_t remainingOdd = params.totalCount / INTERLEAVED_REG_FACTOR;
         uint32_t remainingEven = remainingOdd + params.totalCount % INTERLEAVED_REG_FACTOR;
         uint32_t remainingOutput = params.totalCount;
@@ -781,8 +781,8 @@ private:
     // clamped to [-limit, +limit] before the reciprocal multiply.
     static __simd_vf__ inline void QuantizeFp8ClampedVf(MxQuantizeClampedVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
-        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc_get_vf_len() / BLOCK_SIZE);
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc::te::get_vf_len() / BLOCK_SIZE);
         uint32_t remainingData = params.totalCount;
         AscendC::Reg::MaskReg mask0;
         AscendC::Reg::MaskReg mask1;
@@ -855,8 +855,8 @@ private:
     template <AscendC::RoundMode ROUND_MODE>
     static __simd_vf__ inline void QuantizeFp4Vf(MxQuantizeVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
-        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc_get_vf_len() / BLOCK_SIZE);
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc::te::get_vf_len() / BLOCK_SIZE);
         uint32_t remainingData = params.totalCount;
         AscendC::Reg::MaskReg mask0;
         AscendC::Reg::MaskReg mask1;
@@ -901,8 +901,8 @@ private:
     template <AscendC::RoundMode ROUND_MODE>
     static __simd_vf__ inline void QuantizeFp4ClampedVf(MxQuantizeClampedVfParams params)
     {
-        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
-        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc_get_vf_len() / BLOCK_SIZE);
+        constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
+        constexpr uint16_t ELEMENT_AFTER_REDUCE = static_cast<uint16_t>(asc::te::get_vf_len() / BLOCK_SIZE);
         uint32_t remainingData = params.totalCount;
         AscendC::Reg::MaskReg mask0;
         AscendC::Reg::MaskReg mask1;
@@ -1036,7 +1036,7 @@ __aicore__ inline void MxQuant<DataTypeOut_>::GroupMaxExp(const SrcTensor& srcTe
     if ASCEND_IS_AIC {
         return;
     }
-    constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
+    constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
     MxMaxExpVfParams params{reinterpret_cast<__ubuf__ bfloat16_t*>(srcTensor.data().get()),
                             reinterpret_cast<__ubuf__ uint16_t*>(maxExpTensor.data().get()), DataLoopCount(totalCount),
                             totalCount};
@@ -1137,7 +1137,7 @@ __aicore__ inline void MxQuant<DataTypeOut_>::GenScale(const MaxExpTensor& maxEx
     if ASCEND_IS_AIC {
         return;
     }
-    constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
+    constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
     MxScaleVfParams params{reinterpret_cast<__ubuf__ uint16_t*>(maxExpTensor.data().get()),
                            reinterpret_cast<__ubuf__ uint16_t*>(yScaleTensor.data().get()),
                            reinterpret_cast<__ubuf__ uint16_t*>(reciprocalTensor.data().get()),
@@ -1205,7 +1205,7 @@ __aicore__ inline void MxQuant<DataTypeOut_>::Quantize(const SrcTensor& srcTenso
     if ASCEND_IS_AIC {
         return;
     }
-    constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc_get_vf_len() / sizeof(bfloat16_t));
+    constexpr uint16_t VL_FOR_16F = static_cast<uint16_t>(asc::te::get_vf_len() / sizeof(bfloat16_t));
     MxQuantizeVfParams params{reinterpret_cast<__ubuf__ bfloat16_t*>(srcTensor.data().get()),
                               reinterpret_cast<__ubuf__ uint16_t*>(reciprocalTensor.data().get()),
                               reinterpret_cast<__ubuf__ int8_t*>(yTensor.data().get()), DataLoopCount(totalCount),
