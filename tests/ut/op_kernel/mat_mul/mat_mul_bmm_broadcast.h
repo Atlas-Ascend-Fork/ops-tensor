@@ -57,7 +57,8 @@ __aicore__ inline void MatMulBmmBroadCastWrapper(GM_ADDR aGM, GM_ADDR bGM, GM_AD
     using MatmulKernel = Blaze::Gemm::Kernel::GemmUniversal<ProblemShape, BlockMmad, BlockEpilogue, BlockScheduler>;
 
     uint64_t totalBatch = static_cast<uint64_t>(tilingData.cBatchDim0) * static_cast<uint64_t>(tilingData.cBatchDim1) *
-                          static_cast<uint64_t>(tilingData.cBatchDim2) * static_cast<uint64_t>(tilingData.cBatchDim3);
+                          static_cast<uint64_t>(tilingData.cBatchDim2) * static_cast<uint64_t>(tilingData.cBatchDim3) *
+                          static_cast<uint64_t>(tilingData.cBatchDim4) * static_cast<uint64_t>(tilingData.cBatchDim5);
 
     using BatchInfo = typename MatmulKernel::BatchInfo;
     using Params = typename MatmulKernel::Params;
@@ -81,7 +82,10 @@ __aicore__ inline void MatMulBmmBroadCastWrapper(GM_ADDR aGM, GM_ADDR bGM, GM_AD
                   static_cast<uint32_t>(tilingData.cBatchDim1), static_cast<uint32_t>(tilingData.aBatchDim2),
                   static_cast<uint32_t>(tilingData.bBatchDim2), static_cast<uint32_t>(tilingData.cBatchDim2),
                   static_cast<uint32_t>(tilingData.aBatchDim3), static_cast<uint32_t>(tilingData.bBatchDim3),
-                  static_cast<uint32_t>(tilingData.cBatchDim3), static_cast<uint32_t>(tilingData.biasBatchDimAll)}};
+                  static_cast<uint32_t>(tilingData.cBatchDim3), static_cast<uint32_t>(tilingData.biasBatchDimAll),
+                  static_cast<uint32_t>(tilingData.aBatchDim4), static_cast<uint32_t>(tilingData.bBatchDim4),
+                  static_cast<uint32_t>(tilingData.cBatchDim4), static_cast<uint32_t>(tilingData.aBatchDim5),
+                  static_cast<uint32_t>(tilingData.bBatchDim5), static_cast<uint32_t>(tilingData.cBatchDim5)}};
 
     MatmulKernel kernel;
     kernel(params);

@@ -21,6 +21,7 @@
 #include "kernel_ut_runner.h"
 #include "tikicpulib.h"
 #include "kernel_operator.h"
+#include "blaze/gemm/utils/common_utils.h"
 
 #include "mat_mul.cpp"
 
@@ -961,6 +962,12 @@ TEST_F(MatMulV3Test, Test_FP16_BmmBroadCast)
     tilingData->cBatchDim2 = 1;
     tilingData->cBatchDim3 = 1;
     tilingData->biasBatchDimAll = 1;
+    tilingData->aBatchDim4 = 1;
+    tilingData->bBatchDim4 = 1;
+    tilingData->cBatchDim4 = 1;
+    tilingData->aBatchDim5 = 1;
+    tilingData->bBatchDim5 = 1;
+    tilingData->cBatchDim5 = 1;
 
     AscendC::SetKernelMode(KernelMode::MIX_MODE);
 
@@ -1050,6 +1057,12 @@ TEST_F(MatMulV3Test, Test_FP16_IterateBatch)
     tilingData->cBatchDim1 = 1;
     tilingData->cBatchDim2 = 1;
     tilingData->cBatchDim3 = 1;
+    tilingData->aBatchDim4 = 1;
+    tilingData->bBatchDim4 = 1;
+    tilingData->cBatchDim4 = 1;
+    tilingData->aBatchDim5 = 1;
+    tilingData->bBatchDim5 = 1;
+    tilingData->cBatchDim5 = 1;
 
     AscendC::SetKernelMode(KernelMode::MIX_MODE);
 
@@ -1137,6 +1150,12 @@ TEST_F(MatMulV3Test, Test_FP16_IterBatch)
     tilingData->cBatchDim1 = 1;
     tilingData->cBatchDim2 = 1;
     tilingData->cBatchDim3 = batch;
+    tilingData->aBatchDim4 = 1;
+    tilingData->bBatchDim4 = 1;
+    tilingData->cBatchDim4 = 1;
+    tilingData->aBatchDim5 = 1;
+    tilingData->bBatchDim5 = 1;
+    tilingData->cBatchDim5 = 1;
 
     AscendC::SetKernelMode(KernelMode::MIX_MODE);
 
@@ -1216,3 +1235,302 @@ void RunIterBatchCopyModes(uint32_t aCopyMode, uint32_t bCopyMode, int64_t M, in
 TEST_F(MatMulV3Test, Test_FP16_IterBatchMergeCopy) { iterbatch_copy_ut::RunIterBatchCopyModes(1U, 1U, 1, 64, 1); }
 
 TEST_F(MatMulV3Test, Test_FP16_IterBatchAlignCopy) { iterbatch_copy_ut::RunIterBatchCopyModes(2U, 2U, 8, 16, 16); }
+
+// 5th/6th batch axes: A broadcast dim0, B broadcast dim5, C=(2,1,1,1,1,2).
+TEST_F(MatMulV3Test, Test_FP16_BmmBroadCast_6BatchAxis)
+{
+    const int64_t M = 16;
+    const int64_t N = 16;
+    const int64_t K = 16;
+    const uint32_t batchA = 2;
+    const uint32_t batchB = 2;
+    const uint32_t batchC = 4;
+    const uint32_t blockNum = 1;
+
+    size_t aSize = batchA * M * K * sizeof(half);
+    size_t bSize = batchB * K * N * sizeof(half);
+    size_t biasSize = N * sizeof(float);
+    size_t cSize = batchC * M * N * sizeof(half);
+    size_t workspaceSize = blockNum * WORKSPACE_TILE_SIZE + WORKSPACE_OVERHEAD;
+
+    aGM = (GM_ADDR)AscendC::GmAlloc(aSize);
+    bGM = (GM_ADDR)AscendC::GmAlloc(bSize);
+    biasGM = (GM_ADDR)AscendC::GmAlloc(biasSize);
+    cGM = (GM_ADDR)AscendC::GmAlloc(cSize);
+    workspaceGM = (GM_ADDR)AscendC::GmAlloc(workspaceSize);
+    tilingGM = (GM_ADDR)AscendC::GmAlloc(sizeof(MatMulV3BmmBroadcastTilingData));
+
+    ASSERT_NE(aGM, nullptr);
+    ASSERT_NE(bGM, nullptr);
+    ASSERT_NE(biasGM, nullptr);
+    ASSERT_NE(cGM, nullptr);
+    ASSERT_NE(workspaceGM, nullptr);
+    ASSERT_NE(tilingGM, nullptr);
+
+    std::string dataDir = std::string(UT_KERNEL_SRC_DIR) + "/mat_mul/matmul_data";
+    std::string genCmd = std::string("cd ") + dataDir + " && rm -rf *.bin";
+    std::string genDataCmd = std::string("cd ") + dataDir + " && python3 gen_data.py --m 16 --n 16 --k 16 --batch 2" +
+                             " --dtype float16";
+    int genRet = system(genCmd.c_str());
+    ASSERT_EQ(genRet, 0) << "Failed to clean old .bin files in matmul_data";
+    genRet = system(genDataCmd.c_str());
+    ASSERT_EQ(genRet, 0) << "gen_data.py failed with exit code " << genRet;
+
+    std::ifstream aFile(dataDir + "/input_a.bin", std::ios::binary);
+    ASSERT_TRUE(aFile.is_open()) << "Failed to open input_a.bin";
+    std::ifstream bFile(dataDir + "/input_b.bin", std::ios::binary);
+    ASSERT_TRUE(bFile.is_open()) << "Failed to open input_b.bin";
+    aFile.read(reinterpret_cast<char*>(aGM), aSize);
+    ASSERT_TRUE(aFile.good()) << "Failed to read input_a.bin (expected " << aSize << " bytes)";
+    bFile.read(reinterpret_cast<char*>(bGM), bSize);
+    ASSERT_TRUE(bFile.good()) << "Failed to read input_b.bin (expected " << bSize << " bytes)";
+
+    MatMulV3BmmBroadcastTilingData* tilingData = reinterpret_cast<MatMulV3BmmBroadcastTilingData*>(tilingGM);
+    tilingData->usedCoreNum = blockNum;
+    tilingData->m = M;
+    tilingData->n = N;
+    tilingData->k = K;
+    tilingData->mL1 = 16;
+    tilingData->nL1 = 16;
+    tilingData->kL1 = 16;
+    tilingData->baseM = 16;
+    tilingData->baseN = 16;
+    tilingData->baseK = 16;
+    tilingData->mTailCnt = 1;
+    tilingData->nTailCnt = 1;
+    tilingData->mBaseTailSplitCnt = 1;
+    tilingData->nBaseTailSplitCnt = 1;
+    tilingData->mTailMain = 0;
+    tilingData->nTailMain = 0;
+    tilingData->isHf32 = 0;
+    tilingData->l1BufferNum = 1;
+    tilingData->l0cDB = 1;
+    tilingData->ubDB = 1;
+    tilingData->l2CacheDisable = L2CacheMode::L2_CACHE_DEFAULT;
+    tilingData->sliceM = 16;
+    tilingData->srcNdStride = 1;
+    tilingData->innerBatch = 0;
+
+    // A: (2, 1, 1, 1, 1, 1), B: (1, 1, 1, 1, 1, 2), C: (2, 1, 1, 1, 1, 2)
+    tilingData->aBatchDim0 = 2;
+    tilingData->aBatchDim1 = 1;
+    tilingData->aBatchDim2 = 1;
+    tilingData->aBatchDim3 = 1;
+    tilingData->bBatchDim0 = 1;
+    tilingData->bBatchDim1 = 1;
+    tilingData->bBatchDim2 = 1;
+    tilingData->bBatchDim3 = 1;
+    tilingData->cBatchDim0 = 2;
+    tilingData->cBatchDim1 = 1;
+    tilingData->cBatchDim2 = 1;
+    tilingData->cBatchDim3 = 1;
+    tilingData->biasBatchDimAll = 1;
+    tilingData->aBatchDim4 = 1;
+    tilingData->bBatchDim4 = 1;
+    tilingData->cBatchDim4 = 1;
+    tilingData->aBatchDim5 = 1;
+    tilingData->bBatchDim5 = 2;
+    tilingData->cBatchDim5 = 2;
+
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+
+    auto
+        kernelFunc = mat_mul_kernel_entry<OP_TYPE_MATMUL_BMM_BROADCAST, half, half, half, half,
+                                          Blaze::Gemm::MatMulL0C2Out::ON_THE_FLY, 0, 0, MatMulV3BmmBroadcastTilingData>;
+    ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, aGM, bGM, biasGM, cGM, workspaceGM, tilingGM))
+        << "Kernel execution failed: one or more cores exited with non-zero status";
+}
+
+// Iter-batch broadcast A-side on dim5: A=(2,1,1,1,1,1), B/C=(2,1,1,1,1,2).
+TEST_F(MatMulV3Test, Test_FP16_IterBatchBroadcast_6BatchAxis)
+{
+    const int64_t M = 16;
+    const int64_t N = 16;
+    const int64_t K = 16;
+    const uint32_t batchA = 2;
+    const uint32_t batchB = 4;
+    const uint32_t batchC = 4;
+    const uint32_t blockNum = 1;
+
+    size_t aSize = batchA * M * K * sizeof(half);
+    size_t bSize = batchB * K * N * sizeof(half);
+    size_t biasSize = N * sizeof(float);
+    size_t cSize = batchC * M * N * sizeof(half);
+    size_t workspaceSize = blockNum * WORKSPACE_TILE_SIZE + WORKSPACE_OVERHEAD;
+
+    aGM = (GM_ADDR)AscendC::GmAlloc(aSize);
+    bGM = (GM_ADDR)AscendC::GmAlloc(bSize);
+    biasGM = (GM_ADDR)AscendC::GmAlloc(biasSize);
+    cGM = (GM_ADDR)AscendC::GmAlloc(cSize);
+    workspaceGM = (GM_ADDR)AscendC::GmAlloc(workspaceSize);
+    tilingGM = (GM_ADDR)AscendC::GmAlloc(sizeof(MatMulV3IterBatchTilingData));
+
+    ASSERT_NE(aGM, nullptr);
+    ASSERT_NE(bGM, nullptr);
+    ASSERT_NE(biasGM, nullptr);
+    ASSERT_NE(cGM, nullptr);
+    ASSERT_NE(workspaceGM, nullptr);
+    ASSERT_NE(tilingGM, nullptr);
+
+    std::string dataDir = std::string(UT_KERNEL_SRC_DIR) + "/mat_mul/matmul_data";
+    std::string genCmd = std::string("cd ") + dataDir + " && rm -rf *.bin";
+    std::string genDataCmd = std::string("cd ") + dataDir + " && python3 gen_data.py --m 16 --n 16 --k 16 --batch 4" +
+                             " --dtype float16";
+    int genRet = system(genCmd.c_str());
+    ASSERT_EQ(genRet, 0) << "Failed to clean old .bin files in matmul_data";
+    genRet = system(genDataCmd.c_str());
+    ASSERT_EQ(genRet, 0) << "gen_data.py failed with exit code " << genRet;
+
+    std::ifstream aFile(dataDir + "/input_a.bin", std::ios::binary);
+    ASSERT_TRUE(aFile.is_open()) << "Failed to open input_a.bin";
+    std::ifstream bFile(dataDir + "/input_b.bin", std::ios::binary);
+    ASSERT_TRUE(bFile.is_open()) << "Failed to open input_b.bin";
+    aFile.read(reinterpret_cast<char*>(aGM), aSize);
+    ASSERT_TRUE(aFile.good()) << "Failed to read input_a.bin (expected " << aSize << " bytes)";
+    bFile.read(reinterpret_cast<char*>(bGM), bSize);
+    ASSERT_TRUE(bFile.good()) << "Failed to read input_b.bin (expected " << bSize << " bytes)";
+    std::memset(biasGM, 0, biasSize);
+
+    MatMulV3IterBatchTilingData* tilingData = reinterpret_cast<MatMulV3IterBatchTilingData*>(tilingGM);
+    tilingData->m = M;
+    tilingData->n = N;
+    tilingData->k = K;
+    tilingData->mL1 = 16;
+    tilingData->nL1 = 16;
+    tilingData->kL1 = 16;
+    tilingData->baseM = 16;
+    tilingData->baseN = 16;
+    tilingData->baseK = 16;
+    tilingData->isHf32 = 0;
+    tilingData->l1BufferNum = 1;
+    tilingData->l0cDB = 1;
+    tilingData->ubDB = 1;
+    tilingData->l2CacheDisable = L2CacheMode::L2_CACHE_DEFAULT;
+    tilingData->iterBatchL1 = 1;
+    tilingData->iterBatchL0 = 1;
+    tilingData->broadcastAxisA = 5;
+    tilingData->broadcastAxisB = Blaze::Gemm::MAX_BATCH_DIM;
+
+    tilingData->aBatchDim0 = 2;
+    tilingData->aBatchDim1 = 1;
+    tilingData->aBatchDim2 = 1;
+    tilingData->aBatchDim3 = 1;
+    tilingData->aBatchDim4 = 1;
+    tilingData->aBatchDim5 = 1;
+    tilingData->bBatchDim0 = 2;
+    tilingData->bBatchDim1 = 1;
+    tilingData->bBatchDim2 = 1;
+    tilingData->bBatchDim3 = 1;
+    tilingData->bBatchDim4 = 1;
+    tilingData->bBatchDim5 = 2;
+    tilingData->cBatchDim0 = 2;
+    tilingData->cBatchDim1 = 1;
+    tilingData->cBatchDim2 = 1;
+    tilingData->cBatchDim3 = 1;
+    tilingData->cBatchDim4 = 1;
+    tilingData->cBatchDim5 = 2;
+
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+
+    auto kernelFunc = mat_mul_kernel_entry<OP_TYPE_MATMUL_BMM_ITERBATCH_BROADCAST_A, half, half, half, half,
+                                           Blaze::Gemm::MatMulL0C2Out::ON_THE_FLY, 0, 0, MatMulV3IterBatchTilingData>;
+    ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, aGM, bGM, biasGM, cGM, workspaceGM, tilingGM))
+        << "Kernel execution failed: one or more cores exited with non-zero status";
+}
+
+// Iter-batch broadcast B-side on dim5: B=(2,1,1,1,1,1), A/C=(2,1,1,1,1,2).
+TEST_F(MatMulV3Test, Test_FP16_IterBatchBroadcastB_6BatchAxis)
+{
+    const int64_t M = 16;
+    const int64_t N = 16;
+    const int64_t K = 16;
+    const uint32_t batchA = 4;
+    const uint32_t batchB = 2;
+    const uint32_t batchC = 4;
+    const uint32_t blockNum = 1;
+
+    size_t aSize = batchA * M * K * sizeof(half);
+    size_t bSize = batchB * K * N * sizeof(half);
+    size_t biasSize = N * sizeof(float);
+    size_t cSize = batchC * M * N * sizeof(half);
+    size_t workspaceSize = blockNum * WORKSPACE_TILE_SIZE + WORKSPACE_OVERHEAD;
+
+    aGM = (GM_ADDR)AscendC::GmAlloc(aSize);
+    bGM = (GM_ADDR)AscendC::GmAlloc(bSize);
+    biasGM = (GM_ADDR)AscendC::GmAlloc(biasSize);
+    cGM = (GM_ADDR)AscendC::GmAlloc(cSize);
+    workspaceGM = (GM_ADDR)AscendC::GmAlloc(workspaceSize);
+    tilingGM = (GM_ADDR)AscendC::GmAlloc(sizeof(MatMulV3IterBatchTilingData));
+
+    ASSERT_NE(aGM, nullptr);
+    ASSERT_NE(bGM, nullptr);
+    ASSERT_NE(biasGM, nullptr);
+    ASSERT_NE(cGM, nullptr);
+    ASSERT_NE(workspaceGM, nullptr);
+    ASSERT_NE(tilingGM, nullptr);
+
+    std::string dataDir = std::string(UT_KERNEL_SRC_DIR) + "/mat_mul/matmul_data";
+    std::string genCmd = std::string("cd ") + dataDir + " && rm -rf *.bin";
+    std::string genDataCmd = std::string("cd ") + dataDir + " && python3 gen_data.py --m 16 --n 16 --k 16 --batch 4" +
+                             " --dtype float16";
+    int genRet = system(genCmd.c_str());
+    ASSERT_EQ(genRet, 0) << "Failed to clean old .bin files in matmul_data";
+    genRet = system(genDataCmd.c_str());
+    ASSERT_EQ(genRet, 0) << "gen_data.py failed with exit code " << genRet;
+
+    std::ifstream aFile(dataDir + "/input_a.bin", std::ios::binary);
+    ASSERT_TRUE(aFile.is_open()) << "Failed to open input_a.bin";
+    std::ifstream bFile(dataDir + "/input_b.bin", std::ios::binary);
+    ASSERT_TRUE(bFile.is_open()) << "Failed to open input_b.bin";
+    aFile.read(reinterpret_cast<char*>(aGM), aSize);
+    ASSERT_TRUE(aFile.good()) << "Failed to read input_a.bin (expected " << aSize << " bytes)";
+    bFile.read(reinterpret_cast<char*>(bGM), bSize);
+    ASSERT_TRUE(bFile.good()) << "Failed to read input_b.bin (expected " << bSize << " bytes)";
+    std::memset(biasGM, 0, biasSize);
+
+    MatMulV3IterBatchTilingData* tilingData = reinterpret_cast<MatMulV3IterBatchTilingData*>(tilingGM);
+    tilingData->m = M;
+    tilingData->n = N;
+    tilingData->k = K;
+    tilingData->mL1 = 16;
+    tilingData->nL1 = 16;
+    tilingData->kL1 = 16;
+    tilingData->baseM = 16;
+    tilingData->baseN = 16;
+    tilingData->baseK = 16;
+    tilingData->isHf32 = 0;
+    tilingData->l1BufferNum = 1;
+    tilingData->l0cDB = 1;
+    tilingData->ubDB = 1;
+    tilingData->l2CacheDisable = L2CacheMode::L2_CACHE_DEFAULT;
+    tilingData->iterBatchL1 = 1;
+    tilingData->iterBatchL0 = 1;
+    tilingData->broadcastAxisA = Blaze::Gemm::MAX_BATCH_DIM;
+    tilingData->broadcastAxisB = 5;
+
+    tilingData->aBatchDim0 = 2;
+    tilingData->aBatchDim1 = 1;
+    tilingData->aBatchDim2 = 1;
+    tilingData->aBatchDim3 = 1;
+    tilingData->aBatchDim4 = 1;
+    tilingData->aBatchDim5 = 2;
+    tilingData->bBatchDim0 = 2;
+    tilingData->bBatchDim1 = 1;
+    tilingData->bBatchDim2 = 1;
+    tilingData->bBatchDim3 = 1;
+    tilingData->bBatchDim4 = 1;
+    tilingData->bBatchDim5 = 1;
+    tilingData->cBatchDim0 = 2;
+    tilingData->cBatchDim1 = 1;
+    tilingData->cBatchDim2 = 1;
+    tilingData->cBatchDim3 = 1;
+    tilingData->cBatchDim4 = 1;
+    tilingData->cBatchDim5 = 2;
+
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+
+    auto kernelFunc = mat_mul_kernel_entry<OP_TYPE_MATMUL_BMM_ITERBATCH_BROADCAST_B, half, half, half, half,
+                                           Blaze::Gemm::MatMulL0C2Out::ON_THE_FLY, 0, 0, MatMulV3IterBatchTilingData>;
+    ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, aGM, bGM, biasGM, cGM, workspaceGM, tilingGM))
+        << "Kernel execution failed: one or more cores exited with non-zero status";
+}

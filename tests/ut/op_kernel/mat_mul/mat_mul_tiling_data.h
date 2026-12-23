@@ -97,6 +97,12 @@ struct MatMulV3BmmBroadcastTilingData {
     uint32_t cBatchDim2 = 1;
     uint32_t cBatchDim3 = 1;
     uint32_t biasBatchDimAll = 1;
+    uint32_t aBatchDim4 = 1;
+    uint32_t bBatchDim4 = 1;
+    uint32_t cBatchDim4 = 1;
+    uint32_t aBatchDim5 = 1;
+    uint32_t bBatchDim5 = 1;
+    uint32_t cBatchDim5 = 1;
 };
 #pragma pack(pop)
 
@@ -134,5 +140,11 @@ struct MatMulV3IterBatchTilingData {
     uint32_t cBatchDim1 = 1;
     uint32_t cBatchDim2 = 1;
     uint32_t cBatchDim3 = 1;
+    uint32_t aBatchDim4 = 1;
+    uint32_t bBatchDim4 = 1;
+    uint32_t cBatchDim4 = 1;
+    uint32_t aBatchDim5 = 1;
+    uint32_t bBatchDim5 = 1;
+    uint32_t cBatchDim5 = 1;
 };
 #pragma pack(pop)

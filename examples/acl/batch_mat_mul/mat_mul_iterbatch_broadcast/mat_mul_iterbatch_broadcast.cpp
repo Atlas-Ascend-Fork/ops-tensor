@@ -185,12 +185,12 @@ __global__ __aicore__ void iterbatch_broadcast_kernel(GM_ADDR aGM, GM_ADDR bGM, 
     using MatmulKernel = Blaze::Gemm::Kernel::GemmUniversal<ProblemShape, BlockMmad, BlockEpilogue, BlockScheduler>;
 
     using Params = typename MatmulKernel::Params;
-    // broadcastAxisA and broadcastAxisB need init
+    // broadcastAxisA and broadcastAxisB need init; a value >= MAX_BATCH_DIM means no broadcast axis on that side
     uint32_t aDims[4] = {1, 1, 1, static_cast<uint32_t>(batchA)};
     uint32_t bDims[4] = {1, 1, 1, static_cast<uint32_t>(batchB)};
     uint32_t cDims[4] = {1, 1, 1, static_cast<uint32_t>(batch)};
-    uint32_t bcAxisA = 4;
-    uint32_t bcAxisB = 4;
+    uint32_t bcAxisA = static_cast<uint32_t>(Blaze::Gemm::MAX_BATCH_DIM);
+    uint32_t bcAxisB = static_cast<uint32_t>(Blaze::Gemm::MAX_BATCH_DIM);
     for (uint32_t i = 0; i < 4; ++i) {
         if (aDims[i] != cDims[i]) {
             bcAxisA = i;
