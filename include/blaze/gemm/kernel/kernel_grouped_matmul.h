@@ -70,16 +70,21 @@ public:
     static constexpr bool TRANS_B = BlockMmad::TRANS_B;
     static constexpr bool WEIGHT_NZ = BlockMmad::WEIGHT_NZ_FORMAT;
     static constexpr bool ENABLE_INPLACE_ADD = DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD;
+    static constexpr bool ENABLE_INPLACE_ADD_UB = DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD_UB;
     static constexpr bool ENABLE_GELU = DispatchPolicy::FUSED_OP_TYPE == Gemm::OP_TYPE_GELU;
     static constexpr bool ENABLE_QUANT = DispatchPolicy::FUSED_OP_TYPE == Gemm::OP_TYPE_QUANT;
+    static constexpr bool ENABLE_RELU = DispatchPolicy::FUSED_OP_TYPE == Gemm::OP_TYPE_RELU;
     using EpilogueInputType = AscendC::Std::conditional_t<ENABLE_GELU || ENABLE_SWIGLU, float, CType>;
-    static_assert(!(ENABLE_GELU && ENABLE_INPLACE_ADD),
-                  "GMM GELU epilogue does not support the inplace-add output mode.");
-    static_assert(!((ENABLE_QUANT || ENABLE_SWIGLU) && (ENABLE_GELU || ENABLE_INPLACE_ADD)),
-                  "Fixpipe-input epilogues cannot use the GELU or inplace-add protocol.");
+    static_assert(!((ENABLE_GELU || ENABLE_RELU) && (ENABLE_INPLACE_ADD || ENABLE_INPLACE_ADD_UB)),
+                  "GMM GELU/RELU epilogues do not support the inplace-add output mode.");
+    static_assert(!((ENABLE_QUANT || ENABLE_SWIGLU) &&
+                    (ENABLE_GELU || ENABLE_RELU || ENABLE_INPLACE_ADD || ENABLE_INPLACE_ADD_UB)),
+                  "Fixpipe-input epilogues cannot use the GELU, RELU or inplace-add protocol.");
     static_assert(!(ENABLE_QUANT || ENABLE_SWIGLU) ||
                       !AscendC::Std::is_same_v<BlockEpilogue, Blaze::Epilogue::Block::BlockEpilogueEmpty>,
                   "Fixpipe epilogue mode requires a non-empty block epilogue.");
+    static_assert(!ENABLE_INPLACE_ADD_UB || Blaze::Epilogue::Block::HasGetAccumulatorTensor<BlockEpilogue>::value,
+                  "INPLACE_ADD_UB requires a block epilogue providing GetAccumulatorTensor.");
 
     struct GMMTiling {
         uint32_t groupNum{0};
@@ -117,6 +122,13 @@ public:
                 }
             }
         }
+        if constexpr (ENABLE_INPLACE_ADD_UB) {
+            if ASCEND_IS_AIV {
+                ASCENDC_ASSERT(
+                    static_cast<int64_t>(AscendC::GetTaskRation()) == static_cast<int64_t>(Blaze::Gemm::MIX_CV_RATIO),
+                    { KERNEL_LOG(KERNEL_ERROR, "INPLACE_ADD_UB launch topology mismatches MIX_CV_RATIO"); });
+            }
+        }
 
         asc_override_strategy saturationStrategy = asc_override_strategy::USE_API;
         {
@@ -150,7 +162,9 @@ public:
                 }
             } else {
                 if ASCEND_IS_AIV {
-                    if constexpr (ENABLE_GELU) {
+                    if constexpr (ENABLE_INPLACE_ADD_UB) {
+                        ProcessUbAddGroups(params, bs, gmGroupList, epilogue);
+                    } else if constexpr (ENABLE_GELU) {
                         ProcessGeluGroups(params, bs, gmGroupList, epilogue);
                     } else {
                         ProcessEmptyGroups(params, bs, gmGroupList);
@@ -161,7 +175,6 @@ public:
 
             // Keep the group-list cursor in original M rows, independent of the scheduling view.
             int64_t rowEnd = 0;
-            EnableAtomicAdd();
             for (uint32_t loopIdx = 0; loopIdx < params.gmmParams.groupNum; ++loopIdx) {
                 uint32_t groupIdx = loopIdx;
                 if (params.gmmParams.groupListType == GROUP_LIST_TYPE_SPARSE &&
@@ -201,7 +214,14 @@ public:
                 if constexpr (ENABLE_QUANT) {
                     ProcessFixpipeSingleGroup(params, bs, problemShape_, groupCoord, epilogue);
                 } else {
-                    ProcessSingleGroup(params, bs, groupCoord, groupIdx, epilogue);
+                    bool useUbThisGroup = true;
+                    if constexpr (ENABLE_INPLACE_ADD_UB) {
+                        // UB-vs-GM admission: the K window here, the UB capacity
+                        // at tiling time (SetUbAddMSplitTiling falls back to the
+                        // atomic tiling when the layout does not fit).
+                        useUbThisGroup = IsUbAddGroupK(problemK);
+                    }
+                    ProcessSingleGroup(params, bs, groupCoord, groupIdx, epilogue, useUbThisGroup);
                 }
             }
         } // Finish all groups before epilogue destruction and Vector-mode restoration.
@@ -228,7 +248,6 @@ public:
                 }
             }
         }
-        DisableAtomicAdd();
     }
 
 private:
@@ -242,6 +261,10 @@ private:
     static constexpr int64_t SPARSE_GROUP_LIST_GROUP_IDX_OFFSET = 0;
     static constexpr int64_t SPARSE_GROUP_LIST_SPLIT_VALUE_OFFSET = 1;
     static constexpr uint64_t DIM_NUM = 2;
+    // for gmm_add k_g ∈ [MIN, MAX] support ub add
+    static constexpr int64_t UB_GROUP_MIN_K = 2048;
+    static constexpr int64_t UB_GROUP_MAX_K = 16384;
+
     static constexpr uint64_t NZ_DESC_DIM_NUM = 4;
     static constexpr uint64_t SHAPE_BUF_SIZE = 8;
     static constexpr uint64_t OUTER_BLOCK_SIZE = 16;
@@ -249,6 +272,7 @@ private:
     static constexpr uint64_t B_C0_SIZE = asc::te::c0_element<BType>;
     static constexpr uint64_t OUTPUT_BLOCK_ELEMENTS = BLOCK_BYTE_SIZE / sizeof(CType);
     static constexpr uint8_t FILL_ZERO_EVENT_ID = 0;
+
     using MakeLayoutA = asc::te::frame_layout_format<LayoutA, AscendC::Std::Int<A_C0_SIZE>>;
     using MakeLayoutB = asc::te::frame_layout_format<LayoutB, AscendC::Std::Int<B_C0_SIZE>>;
     using MakeLayoutC = asc::te::frame_layout_format<LayoutC, AscendC::Std::Int<asc::te::c0_element<CType>>>;
@@ -257,6 +281,12 @@ private:
     using MakeLayoutBias = asc::te::frame_layout_format<LayoutBias, AscendC::Std::Int<asc::te::c0_element<BiasType>>>;
     using MakeLinearLayout = asc::te::frame_layout_format<asc::te::nd_ext_layout_ptn,
                                                           asc::te::layout_trait_default<CType>>;
+
+    // AIC/AIV 两侧共用的逐组准入谓词：双侧同源，避免阈值修改只改一侧导致 READY/ACK 失配。
+    __aicore__ inline static bool IsUbAddGroupK(int64_t groupK)
+    {
+        return groupK >= UB_GROUP_MIN_K && groupK <= UB_GROUP_MAX_K;
+    }
 
     __aicore__ inline void ProcessFixpipeSingleGroup(const Params& params, BlockScheduler& scheduler,
                                                      const ProblemShape& groupShape, const GroupCoord& offsets,
@@ -350,6 +380,13 @@ private:
                 }
             }
         }
+        if constexpr (ENABLE_INPLACE_ADD_UB) {
+            // Mirror the epilogue's slot-count clamp so both sides derive the same
+            // modulus for the slot rotation and the READY/ACK flag ids.
+            ubSlotCnt_ = Blaze::Gemm::Min(Blaze::Gemm::Max<uint64_t>(params.epilogueParams.buffer, 1UL),
+                                          static_cast<uint64_t>(Gemm::Sync::FIXPIPE_MAX_SLOT_COUNT));
+            epilogue.Init(params.epilogueParams);
+        }
     }
 
     template <typename T>
@@ -362,7 +399,7 @@ private:
     template <typename T>
     __aicore__ inline __gm__ T* ResolveTensorAddr(uint64_t tensorIdx, GM_ADDR tensorAddr) const
     {
-        if constexpr (ENABLE_INPLACE_ADD || ENABLE_SWIGLU) {
+        if constexpr (ENABLE_INPLACE_ADD || ENABLE_SWIGLU || ENABLE_INPLACE_ADD_UB) {
             return reinterpret_cast<__gm__ T*>(tensorAddr);
         } else {
             return GetTensorAddr<T>(tensorIdx, tensorAddr);
@@ -433,7 +470,7 @@ private:
                    asc::te::get<MNK_B>(params.problemShape) > 0;
         }
         // inplace add only support split-k, split-k do not support groupList sparse
-        if constexpr (ENABLE_INPLACE_ADD) {
+        if constexpr (ENABLE_INPLACE_ADD || ENABLE_INPLACE_ADD_UB) {
             return params.gmmParams.groupType == GROUP_TYPE_SPLIT_K && validGroupListType &&
                    IsSingleTensor(params.gmmParams) && params.gmmParams.hasBias == 0 &&
                    params.mmParams.groupListGmAddr != nullptr;
@@ -458,7 +495,7 @@ private:
                                          asc::te::get<MNK_B>(params.problemShape)};
             return;
         }
-        if constexpr (ENABLE_INPLACE_ADD) {
+        if constexpr (ENABLE_INPLACE_ADD || ENABLE_INPLACE_ADD_UB) {
             auto problemM = asc::te::get<MNK_M>(params.problemShape);
             auto problemN = asc::te::get<MNK_N>(params.problemShape);
             problemShape_ = ProblemShape{problemM, problemN, splitValue, 1};
@@ -724,21 +761,6 @@ private:
         }
     }
 
-    __aicore__ inline void EnableAtomicAdd() const
-    {
-        if constexpr (ENABLE_INPLACE_ADD) {
-            static_assert(AscendC::Std::is_same_v<CType, float>, "GMM inplace add only supports FP32 output");
-            AscendC::SetAtomicAdd<float>();
-        }
-    }
-
-    __aicore__ inline void DisableAtomicAdd() const
-    {
-        if constexpr (ENABLE_INPLACE_ADD) {
-            AscendC::SetAtomicNone();
-        }
-    }
-
     template <typename TensorB>
     __aicore__ inline auto GetWeightBlock(const TensorB& gmB, int64_t k, int64_t blockN, int64_t col,
                                           int64_t outputN) const
@@ -767,7 +789,7 @@ private:
         } else {
             const auto layoutC = MakeLayoutC{}(asc::te::get<MNK_M>(problemShape_), asc::te::get<MNK_N>(problemShape_));
             auto gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cPtr), layoutC);
-            if constexpr (ENABLE_INPLACE_ADD) {
+            if constexpr (ENABLE_INPLACE_ADD || ENABLE_INPLACE_ADD_UB) {
                 gmC.set_l2_cache_hint(asc::te::cache_mode::disable);
             }
             return gmC.slice(asc::te::make_coord(asc::te::get<MNK_M>(coord), asc::te::get<MNK_N>(coord)),
@@ -776,7 +798,8 @@ private:
     }
 
     __aicore__ inline void ProcessSingleGroup(const Params& params, BlockScheduler& bs, const GroupCoord& groupCoord,
-                                              uint32_t groupIdx, BlockEpilogue& epilogue)
+                                              uint32_t groupIdx, BlockEpilogue& epilogue,
+                                              const bool useUbThisGroup = true)
     {
         const auto blockIdx = static_cast<int64_t>(GetCurrentBlockIdx());
         if (blockIdx >= bs.GetCoreNums()) {
@@ -845,13 +868,88 @@ private:
             auto gmBlockA = gmA.slice(asc::te::make_coord(blockMOffset, static_cast<int64_t>(0)),
                                       asc::te::make_shape(blockM, k));
             auto gmBlockB = GetWeightBlock(gmB, k, blockN, blockNOffset, outputN);
-            auto output = GetOutputBlock(epilogue, cPtr, blockShape, blockCoord);
+            auto gmBlockBias = gmBias.slice(asc::te::make_coord(0L, blockNOffset), asc::te::make_shape(1L, blockN));
             if constexpr (ENABLE_SWIGLU) {
+                auto output = GetOutputBlock(epilogue, cPtr, blockShape, blockCoord);
                 BlockShape cubeShape{blockM, N_BRANCHES * blockN, k, 1};
                 blockMmad_(gmBlockA, gmBlockB, gmBias, output, cubeShape);
+            } else if constexpr (ENABLE_INPLACE_ADD_UB) {
+                if (useUbThisGroup) {
+                    // UB Add：Cube split-M Fixpipe to UB，AIV Add return GM。
+                    const uint16_t slot = static_cast<uint16_t>(ubPanelCnt_ % ubSlotCnt_);
+                    Gemm::Sync::WaitForVector<Gemm::Sync::SYNC_MODE_INTRA, PIPE_FIX>(
+                        Gemm::Sync::FIXPIPE_AIV_ACK_FLAG_BASE + slot, Blaze::Gemm::MIX_CV_RATIO != 1U);
+                    auto ubBlockC = epilogue.GetAccumulatorTensor({blockM, blockN, slot});
+                    blockMmad_(gmBlockA, gmBlockB, gmBlockBias, ubBlockC, blockShape);
+                    Gemm::Sync::NotifyVector<Gemm::Sync::SYNC_MODE_INTRA, PIPE_FIX>(
+                        Gemm::Sync::FIXPIPE_AIC_READY_FLAG_BASE + slot, Blaze::Gemm::MIX_CV_RATIO != 1U);
+                    ++ubPanelCnt_;
+                } else {
+                    auto output = GetOutputBlock(epilogue, cPtr, blockShape, blockCoord);
+                    blockMmad_(gmBlockA, gmBlockB, gmBlockBias, output, blockShape);
+                }
             } else {
-                auto gmBlockBias = gmBias.slice(asc::te::make_coord(0L, blockNOffset), asc::te::make_shape(1L, blockN));
+                auto output = GetOutputBlock(epilogue, cPtr, blockShape, blockCoord);
                 blockMmad_(gmBlockA, gmBlockB, gmBlockBias, output, blockShape);
+            }
+        }
+    }
+
+    template <typename GroupListTensor>
+    __aicore__ inline void ProcessUbAddGroups(const Params& params, BlockScheduler& bs,
+                                              const GroupListTensor& gmGroupList, BlockEpilogue& epilogue)
+    {
+        const uint64_t taskRatio = static_cast<uint64_t>(AscendC::GetTaskRation());
+        if (taskRatio == 0) {
+            return;
+        }
+        const auto aicIdx = static_cast<int64_t>(AscendC::GetBlockIdx()) / static_cast<int64_t>(taskRatio);
+        for (uint32_t loopIdx = 0; loopIdx < params.gmmParams.groupNum; ++loopIdx) {
+            auto splitValue = GetSplitValueFromGroupList(params, gmGroupList, loopIdx);
+            auto groupCoord = PrepareGroup(params, bs, loopIdx, splitValue);
+            auto m = asc::te::get<MNK_M>(problemShape_);
+            auto n = asc::te::get<MNK_N>(problemShape_);
+            auto k = asc::te::get<MNK_K>(problemShape_);
+            if (m <= 0 || n <= 0 || k <= 0) {
+                continue;
+            }
+            if (aicIdx >= bs.GetCoreNums()) {
+                continue;
+            }
+            // 镜像 AIC 的逐组 K 门控：双侧同源谓词，同一决策（UB 容量已在 tiling 侧准入）。
+            if (!IsUbAddGroupK(k)) {
+                continue;
+            }
+            const int64_t firstTaskIdx = bs.GetFirstBlockIdx(aicIdx);
+            if (firstTaskIdx >= bs.GetBlockNums()) {
+                continue;
+            }
+
+            auto cPtr = ResolveTensorAddr<CType>(params.gmmParams.singleY == 0 ? loopIdx : 0, params.mmParams.cGmAddr) +
+                        asc::te::get<MNK_B>(groupCoord);
+            const auto layoutC = MakeLayoutC{}(m, n);
+            auto gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cPtr), layoutC);
+            if constexpr (ENABLE_INPLACE_ADD_UB) {
+                gmC.set_l2_cache_hint(asc::te::cache_mode::disable);
+            }
+            for (int64_t taskIdx = firstTaskIdx; taskIdx < bs.GetBlockNums(); taskIdx += AscendC::GetBlockNum()) {
+                auto blockShape = bs.template GetBlockShape<TRANS_B, BType>(taskIdx);
+                auto blockCoord = bs.GetBlockCoord(taskIdx);
+                auto blockM = asc::te::get<MNK_M>(blockShape);
+                auto blockN = asc::te::get<MNK_N>(blockShape);
+                auto blockMOffset = asc::te::get<MNK_M>(blockCoord);
+                auto blockNOffset = asc::te::get<MNK_N>(blockCoord);
+                if (blockM <= 0 || blockN <= 0) {
+                    continue;
+                }
+                auto gmBlockC = gmC.slice(asc::te::make_coord(blockMOffset, blockNOffset),
+                                          asc::te::make_shape(blockM, blockN));
+                // Mirror the AIC panel counter (same admission + same task
+                // sequence) so both sides derive the same slot for each panel.
+                const uint16_t slot = static_cast<uint16_t>(ubPanelCnt_ % ubSlotCnt_);
+                auto ubResult = epilogue.GetAccumulatorTensor({blockM, blockN, slot});
+                epilogue(ubResult, gmBlockC, blockM, blockN, ubPanelCnt_);
+                ++ubPanelCnt_;
             }
         }
     }
@@ -860,6 +958,12 @@ private:
     ProblemShape problemShape_{};
     // Cumulative offset used to resolve per-group sizes from cumulative groupList entries.
     int64_t preOffset_{0};
+    // Panel counter for the UB-add path; AIC and AIV mirror it through the same
+    // admission predicate and task sequence, so both derive the same result slot.
+    uint64_t ubPanelCnt_{0};
+    // Result-slot rotation count for the UB-add path (the passed-in epilogue
+    // buffer value, floored at one), resolved once at Init.
+    uint64_t ubSlotCnt_{1};
     uint64_t shapeBuf_[SHAPE_BUF_SIZE] = {0};
     int64_t baseN_{0};
 };

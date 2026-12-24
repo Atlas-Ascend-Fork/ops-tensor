@@ -1,0 +1,7 @@
+caseName,scenario,groupListType,singleWeight,singleY,dtype,outDtype,groupNum,m,n,k,groupList,baseM,baseN,baseK,coreNum
+kgroup_add_atomic_sss_offset_fp16,atomic,0,1,1,float16,float32,2,16,64,128,64;128,16,64,64,2
+kgroup_add_atomic_sss_large_fp16,atomic,0,1,1,float16,float32,1,512,512,2048,2048,16,64,64,20
+kgroup_add_atomic_sss_fp32,atomic,0,1,1,float32,float32,1,256,512,4096,4096,16,64,64,20
+kgroup_add_atomic_small_mn_fp16,atomic,1,1,1,float16,float32,4,256,256,8192,2048;2048;2048;2048,16,64,64,20
+kgroup_add_ub_sss_offset_fp16,ub,0,1,1,float16,float32,1,2048,2048,2048,2048,256,256,64,20
+kgroup_add_ub_sss_count_fp16,ub,1,1,1,float16,float32,2,1024,4096,4096,2048;2048,256,256,64,20

@@ -140,6 +140,8 @@ public:
     {
         const bool isFirstSplitK = splitKIdx == 0;
         const bool isLastSplitK = splitKIdx == splitKNum_ - 1;
+
+        // m0 == m1 && n0 == n1
         uint64_t curM = Blaze::Gemm::Min(asc::te::get<MNK_M>(blockShape), static_cast<int64_t>(mL1_));
         uint64_t curN = Blaze::Gemm::Min(asc::te::get<MNK_N>(blockShape), static_cast<int64_t>(nL1_));
         uint64_t oriK = asc::te::get<MNK_K>(blockShape);
@@ -156,8 +158,73 @@ public:
     }
 
 private:
-    // 单段快速路径（mL1 ≤ baseM && nL1 ≤ baseN）——pre-l0cdb 直线流程：
-    // 无段循环、tensorL0C 仅构造一次、fixpipe 在末尾
+    // M/N segment descriptor for the shared K-segment body: the segment's
+    // shape inside the tile plus its offset inside the gmC view.
+    struct SegmentTile {
+        uint64_t shapeM;
+        uint64_t shapeN;
+        uint64_t offM;
+        uint64_t offN;
+    };
+
+    // Split-K position of the current block within the whole split-K chain.
+    struct SplitKFlags {
+        bool first;
+        bool last;
+    };
+
+    // Shared K-segment body: CopyL0FromL1 + Compute + fixpipe (on final accumulation).
+    // Used by both MatmulSingleSegment and MatmulMultiSegment; the only path-specific
+    // inputs are the L0C tensor (lifetime managed by the caller) and the m/n segment
+    // descriptor (identity for single-segment, mIdx/nIdx-derived for multi-segment).
+    template <typename TensorAL1, typename TensorBL1, typename TensorBiasL1, typename TensorL0C, typename TensorC>
+    __aicore__ inline void ComputeSegmentK(const TensorAL1& tensorAL1, const TensorBL1& tensorBL1,
+                                           const TensorBiasL1& tensorBiasL1, TensorL0C& tensorL0C, TensorC& gmC,
+                                           uint64_t iter0, uint64_t curKL1, const SegmentTile& tile, uint64_t l1BufId,
+                                           uint64_t btBufId, const SplitKFlags& flags)
+    {
+        constexpr bool isUbOutput = AscendC::Std::is_same_v<asc::te::get_mem_location<TensorC>, asc::te::location::ub>;
+        for (uint64_t kIdx = 0; kIdx < curKL1; kIdx += baseK_) {
+            uint64_t curK0 = (kIdx + baseK_ < curKL1) ? baseK_ : (curKL1 - kIdx);
+            uint16_t l0BufferId = l0PingPong_ & 0x1;
+
+            TripleShape l0Shape{static_cast<int64_t>(tile.shapeM), static_cast<int64_t>(tile.shapeN),
+                                static_cast<int64_t>(curK0)};
+            bool needBias = NeedProcessBias(iter0, kIdx, flags.first);
+            auto l0TensorTuple = CopyL0FromL1(tensorAL1, tensorBL1, tensorBiasL1, l0Shape, l0BufferId, kIdx, tile.offM,
+                                              tile.offN, needBias, l1BufId, btBufId);
+            auto tensorAL0 = asc::te::get<0>(l0TensorTuple);
+            auto tensorBL0 = asc::te::get<1>(l0TensorTuple);
+            auto tensorBiasL0 = asc::te::get<2>(l0TensorTuple);
+
+            bool initCmatrix = iter0 == 0 && kIdx == 0 && flags.first && !needBias;
+            bool isFinalAccumulation = (iter0 + 1 == kL1Iter_ && kIdx + baseK_ >= curKL1) && flags.last;
+            asc::te::unit_flag_mode unitFlag = (isFinalAccumulation ? asc::te::unit_flag_mode::enable_update :
+                                                                      asc::te::unit_flag_mode::enable_keep);
+            {
+                Gemm::LockM(l0BufferId + L0_BUFFER_ID_BASE);
+                Compute(tensorAL0, tensorBL0, tensorBiasL0, tensorL0C, l0Shape, needBias, unitFlag, initCmatrix);
+                Gemm::UnLockM(l0BufferId + L0_BUFFER_ID_BASE);
+            }
+            l0PingPong_++;
+
+            if (isFinalAccumulation) {
+                if constexpr (isUbOutput) {
+                    const uint64_t fixpipeM = (tile.shapeM + 1UL) & ~1UL;
+                    auto gmTileC = gmC.slice(asc::te::make_coord(tile.offM, tile.offN),
+                                             asc::te::make_shape(fixpipeM, tile.shapeN));
+                    CopyL0CToUB(gmTileC, tensorL0C);
+                } else {
+                    auto gmTileC = gmC.slice(asc::te::make_coord(tile.offM, tile.offN),
+                                             asc::te::make_shape(tile.shapeM, tile.shapeN));
+                    CopyL0CToGM(gmTileC, tensorL0C);
+                }
+            }
+        }
+    }
+
+    // Single-segment fast path (mL1 <= baseM && nL1 <= baseN): pre-l0cdb straight-line
+    // flow with no segment loops; tensorL0C built once, fixpipe on final accumulation.
     template <typename TensorA, typename TensorB, typename TensorBias, typename TensorC>
     __aicore__ inline void MatmulSingleSegment(TensorA& gmA, TensorB& gmB, TensorBias& gmBias, TensorC& gmC,
                                                uint64_t curM, uint64_t curN, uint64_t oriK, bool isFirstSplitK,
@@ -165,7 +232,10 @@ private:
     {
         static constexpr uint64_t HALF_L0C_SIZE = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
         uint64_t l0cOffset = HALF_L0C_SIZE * (l0cPingPong_ & 0x1);
-        auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(curM, curN);
+        // Even-rounded M: the 1:2 split-M fixpipe halves m_size across the two
+        // AIV UBs and the hardware rejects an odd m_size with AIC err 169.
+        const uint64_t l0cM = (curM + 1UL) & ~1UL;
+        auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(l0cM, curN);
         auto tensorL0C = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(l0cOffset),
                                               layoutL0C);
 
@@ -180,40 +250,17 @@ private:
             auto tensorBL1 = asc::te::get<1>(l1TensorTuple);
             auto tensorBiasL1 = asc::te::get<2>(l1TensorTuple);
 
-            for (uint64_t kIdx = 0; kIdx < curKL1; kIdx += baseK_) {
-                uint64_t curK0 = (kIdx + baseK_ < curKL1) ? baseK_ : (curKL1 - kIdx);
-                uint16_t l0BufferId = l0PingPong_ & 0x1;
-
-                TripleShape l0Shape{curM, curN, static_cast<int64_t>(curK0)};
-                bool needBias = NeedProcessBias(iter0, kIdx, isFirstSplitK);
-                auto l0TensorTuple = CopyL0FromL1(tensorAL1, tensorBL1, tensorBiasL1, l0Shape, l0BufferId, kIdx, 0, 0,
-                                                  needBias, l1BufId, btBufId);
-                auto tensorAL0 = asc::te::get<0>(l0TensorTuple);
-                auto tensorBL0 = asc::te::get<1>(l0TensorTuple);
-                auto tensorBiasL0 = asc::te::get<2>(l0TensorTuple);
-
-                bool initCmatrix = iter0 == 0 && kIdx == 0 && isFirstSplitK && !needBias;
-                bool isFinalAccumulation = (iter0 + 1 == kL1Iter_ && kIdx + baseK_ >= curKL1) && isLastSplitK;
-                asc::te::unit_flag_mode unitFlag = (isFinalAccumulation ? asc::te::unit_flag_mode::enable_update :
-                                                                          asc::te::unit_flag_mode::enable_keep);
-                {
-                    Gemm::LockM(l0BufferId + L0_BUFFER_ID_BASE);
-                    Compute(tensorAL0, tensorBL0, tensorBiasL0, tensorL0C, l0Shape, needBias, unitFlag, initCmatrix);
-                    Gemm::UnLockM(l0BufferId + L0_BUFFER_ID_BASE);
-                }
-                l0PingPong_++;
-            }
+            ComputeSegmentK(tensorAL1, tensorBL1, tensorBiasL1, tensorL0C, gmC, iter0, curKL1,
+                            SegmentTile{curM, curN, 0, 0}, l1BufId, btBufId, SplitKFlags{isFirstSplitK, isLastSplitK});
             abL1LoopCnt_++;
         }
-        if (isLastSplitK) {
-            CopyL0CToGM(gmC, tensorL0C);
-            if (enableL0cPingPong_) {
-                l0cPingPong_++;
-            }
+        if (isLastSplitK && enableL0cPingPong_) {
+            l0cPingPong_++;
         }
     }
 
-    // 多段路径（l0cdb 步进版）——mIdx/nIdx 段循环 + 段级奇偶 + 每段 fixpipe
+    // Multi-segment path (l0cdb stepping): mIdx/nIdx segment loops + per-segment L0C
+    // parity + per-segment fixpipe on final accumulation.
     template <typename TensorA, typename TensorB, typename TensorBias, typename TensorC>
     __aicore__ inline void MatmulMultiSegment(TensorA& gmA, TensorB& gmB, TensorBias& gmBias, TensorC& gmC,
                                               uint64_t curM, uint64_t curN, uint64_t oriK, bool isFirstSplitK,
@@ -237,40 +284,13 @@ private:
                     uint64_t curM0 = Blaze::Gemm::Min(baseM_, curM - mIdx);
                     uint64_t curN0 = Blaze::Gemm::Min(baseN_, curN - nIdx);
                     uint64_t l0cOffset = HALF_L0C_SIZE * ((l0cPingPong_ + mIdx / baseM_ + nIdx / baseN_) & 0x1);
-                    auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(curM0, curN0);
+                    const uint64_t l0cM = (curM0 + 1UL) & ~1UL;
+                    auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(l0cM, curN0);
                     auto tensorL0C = asc::te::make_tensor(
                         asc::te::make_mem_ptr<asc::te::location::l0c, float>(l0cOffset), layoutL0C);
-                    for (uint64_t kIdx = 0; kIdx < curKL1; kIdx += baseK_) {
-                        uint64_t curK0 = (kIdx + baseK_ < curKL1) ? baseK_ : (curKL1 - kIdx);
-                        uint16_t l0BufferId = l0PingPong_ & 0x1;
-
-                        TripleShape l0Shape{curM0, curN0, static_cast<int64_t>(curK0)};
-                        bool needBias = NeedProcessBias(iter0, kIdx, isFirstSplitK);
-                        auto l0TensorTuple = CopyL0FromL1(tensorAL1, tensorBL1, tensorBiasL1, l0Shape, l0BufferId, kIdx,
-                                                          mIdx, nIdx, needBias, l1BufId, btBufId);
-                        auto tensorAL0 = asc::te::get<0>(l0TensorTuple);
-                        auto tensorBL0 = asc::te::get<1>(l0TensorTuple);
-                        auto tensorBiasL0 = asc::te::get<2>(l0TensorTuple);
-
-                        bool initCmatrix = iter0 == 0 && kIdx == 0 && isFirstSplitK && !needBias;
-                        bool isFinalAccumulation = (iter0 + 1 == kL1Iter_ && kIdx + baseK_ >= curKL1) && isLastSplitK;
-                        asc::te::unit_flag_mode unitFlag = (isFinalAccumulation ?
-                                                                asc::te::unit_flag_mode::enable_update :
-                                                                asc::te::unit_flag_mode::enable_keep);
-                        {
-                            Gemm::LockM(l0BufferId + L0_BUFFER_ID_BASE);
-                            Compute(tensorAL0, tensorBL0, tensorBiasL0, tensorL0C, l0Shape, needBias, unitFlag,
-                                    initCmatrix);
-                            Gemm::UnLockM(l0BufferId + L0_BUFFER_ID_BASE);
-                        }
-                        l0PingPong_++;
-
-                        if (iter0 + 1 == kL1Iter_ && kIdx + baseK_ >= curKL1 && isLastSplitK) {
-                            auto gmTileC = gmC.slice(asc::te::make_coord(mIdx, nIdx),
-                                                     asc::te::make_shape(curM0, curN0));
-                            CopyL0CToGM(gmTileC, tensorL0C);
-                        }
-                    }
+                    ComputeSegmentK(tensorAL1, tensorBL1, tensorBiasL1, tensorL0C, gmC, iter0, curKL1,
+                                    SegmentTile{curM0, curN0, mIdx, nIdx}, l1BufId, btBufId,
+                                    SplitKFlags{isFirstSplitK, isLastSplitK});
                 }
             }
             abL1LoopCnt_++;
@@ -459,11 +479,15 @@ private:
         return AscendC::Std::make_tuple(tensorAL0, tensorBL0, tensorBiasL0);
     }
 
-    // INPLACE_ADD（GemmV3 原地累加）场景：C 与 Y 同址，L0C 搬出需使能 atomic add，
-    // 使 GM 结果 = 原 C 值 + A@B。仅支持 FP32 输出。
+    // Inplace-accumulate path (C and Y share the same GM buffer): the L0C->GM
+    // fixpipe must run with atomic add so GM = old C + A@B. FP32 output only.
+    // Serves the plain INPLACE_ADD mode and the GM fallback groups of
+    // INPLACE_ADD_UB; the per-call enable/disable keeps the atomic window to a
+    // single fixpipe (the L0C->UB path never runs with atomic enabled).
     __aicore__ inline void EnableInplaceAdd() const
     {
-        if constexpr (DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD) {
+        if constexpr (DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD ||
+                      DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD_UB) {
             static_assert(AscendC::Std::is_same_v<CType, float>, "GemmV3 inplace add only supports FP32 output");
             // L0C→GM 搬出为异步 fixpipe，切换 atomic 模式前需与 FIX 流水同步
             AscendC::PipeBarrier<PIPE_FIX>();
@@ -473,14 +497,23 @@ private:
 
     __aicore__ inline void DisableInplaceAdd() const
     {
-        if constexpr (DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD) {
+        if constexpr (DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD ||
+                      DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD_UB) {
             AscendC::PipeBarrier<PIPE_FIX>();
             AscendC::DisableDmaAtomic();
         }
     }
 
     template <typename TensorC, typename TensorL0C>
-    __aicore__ inline void CopyL0CToGM(TensorC& gmC, TensorL0C& tensorL0C)
+    __aicore__ inline void CopyL0CToUB(TensorC& tensorC, TensorL0C& tensorL0C)
+    {
+        auto copyL0C2UB = asc::te::make_copy(asc::te::copy_l0c_to_ub{}, Blaze::Gemm::Tile::CopyL0C2UBTraitMix{});
+        asc::te::copy(copyL0C2UB.with(asc::te::l0c_to_ub_params(asc::te::unit_flag_mode::enable_update)), tensorC,
+                      tensorL0C);
+    }
+
+    template <typename TensorC, typename TensorL0C>
+    __aicore__ inline void CopyL0CToGM(TensorC& tensorC, TensorL0C& tensorL0C)
     {
         asc::te::l0c_to_gm_params fixpParams{asc::te::unit_flag_mode::enable_update};
         auto copyL0C2GM = asc::te::make_copy(asc::te::copy_l0c_to_gm{});
@@ -491,15 +524,15 @@ private:
                 asc::te::make_mem_ptr<asc::te::location::l1, uint64_t>(scaleL1Buffer_), layoutScaleL1);
 
             Gemm::LockFix(SCALEL1_BUFFER_ID_BASE);
-            asc::te::copy(copyL0C2GM.with(fixpParams), gmC, tensorL0C, tensorScaleL1);
+            asc::te::copy(copyL0C2GM.with(fixpParams), tensorC, tensorL0C, tensorScaleL1);
             Gemm::UnLockFix(SCALEL1_BUFFER_ID_BASE);
         } else {
             if constexpr (FUSED_OP_TYPE == Blaze::Gemm::OP_TYPE_RELU) {
                 auto copyL0C2GMRelu = asc::te::make_copy(asc::te::copy_l0c_to_gm{},
                                                          Blaze::Gemm::Tile::CopyL0C2GMTraitRelu{});
-                asc::te::copy(copyL0C2GMRelu.with(fixpParams), gmC, tensorL0C);
+                asc::te::copy(copyL0C2GMRelu.with(fixpParams), tensorC, tensorL0C);
             } else {
-                asc::te::copy(copyL0C2GM.with(fixpParams), gmC, tensorL0C);
+                asc::te::copy(copyL0C2GM.with(fixpParams), tensorC, tensorL0C);
             }
         }
         DisableInplaceAdd();

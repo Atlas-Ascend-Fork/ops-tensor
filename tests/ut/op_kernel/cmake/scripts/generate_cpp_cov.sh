@@ -63,8 +63,8 @@ generate_coverage() {
     local REMOVE_ARGS=""
     local EXTRA_ARGS=""
     if [ -n "$LCOV_MAJOR" ] && [ "$LCOV_MAJOR" -ge 2 ]; then
-        REMOVE_ARGS="--ignore-errors unused --ignore-errors mismatch --ignore-errors source"
-        EXTRA_ARGS="--ignore-errors mismatch --ignore-errors source"
+        REMOVE_ARGS="--ignore-errors unused --ignore-errors mismatch --ignore-errors source --ignore-errors inconsistent"
+        EXTRA_ARGS="--ignore-errors mismatch --ignore-errors source --ignore-errors inconsistent"
     fi
 
     logging "Collecting coverage data from ${_source_dir}..."

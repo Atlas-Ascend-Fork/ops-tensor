@@ -73,7 +73,7 @@ struct KernelWqgmmMixAntiquant {};        // Grouped vector antiquant
 struct KernelMmadAPrefetchBAntiquant {};  // AIV weight dequantization and AIC matrix multiplication
 struct KernelMmadRotateDualLevelQuant {}; // Rotation matmul with dual-level quantization
 
-enum class MatmulOutputMode : std::uint8_t { OVERWRITE = 0, INPLACE_ADD = 1 };
+enum class MatmulOutputMode : std::uint8_t { OVERWRITE = 0, INPLACE_ADD = 1, INPLACE_ADD_UB = 2 };
 enum class MatMulL0C2Out : std::uint8_t { ON_THE_FLY = 0, ND_FIXPIPE_1_1 = 1, ND_FIXPIPE_1_2 = 2 };
 
 /**

@@ -240,6 +240,8 @@ private:
         mainWindow_ = 0;
         mainRow_ = 0;
         tailWindow_ = 0;
+        // 跨组核轮换：每组起始核 = 上一组结束核的下一核，摊薄尾波多 tile 负担
+        // （y 为 [g,M,N] 逐组切片，无跨组同区累加，轮换安全；详见各 op adapter）。
         groupStartBlock_ = nextGroupStartBlock_;
         groupEndBlock_ = groupStartBlock_;
         lastBlockIdx_ = -1;

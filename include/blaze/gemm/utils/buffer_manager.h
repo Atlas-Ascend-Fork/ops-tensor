@@ -254,6 +254,10 @@ constexpr uint16_t SCALEL1_BUFFER_ID_BASE = 8;
  * ========================================================================= */
 __aicore__ inline void LockMte2(uint8_t bufferId) { asc_lock(pipe_t::PIPE_MTE2, bufferId); }
 __aicore__ inline void UnLockMte2(uint8_t bufferId) { asc_unlock(pipe_t::PIPE_MTE2, bufferId); }
+__aicore__ inline void LockMte3(uint8_t bufferId) { asc_lock(pipe_t::PIPE_MTE3, bufferId); }
+__aicore__ inline void UnLockMte3(uint8_t bufferId) { asc_unlock(pipe_t::PIPE_MTE3, bufferId); }
+__aicore__ inline void LockV(uint8_t bufferId) { asc_lock(pipe_t::PIPE_V, bufferId); }
+__aicore__ inline void UnLockV(uint8_t bufferId) { asc_unlock(pipe_t::PIPE_V, bufferId); }
 __aicore__ inline void LockMte1(uint8_t bufferId)
 {
     if ASCEND_IS_NOT_AIV {
