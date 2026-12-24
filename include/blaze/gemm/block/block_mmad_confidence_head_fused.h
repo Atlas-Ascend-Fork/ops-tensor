@@ -199,7 +199,7 @@ private:
         auto layoutAL1 = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1L, alignedK_);
         auto tensorAL1 = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l1, AType>(0), layoutAL1);
 
-        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{});
+        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         if (kEmbed_ != 0) {
             auto hiddenSrc = gmA.slice(asc::te::make_coord(0L, 0L),
                                        asc::te::make_shape(1L, static_cast<int64_t>(kEmbed_)));
@@ -305,7 +305,7 @@ private:
 
         auto gmSlice = gmB.slice(asc::te::make_coord(kOffset, 0L), asc::te::make_shape(curK, curN));
         auto l1Slice = tensorBL1.slice(asc::te::make_coord(0L, 0L), asc::te::make_shape(curK, curN));
-        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{});
+        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         asc::te::copy(copyGM2L1, l1Slice, gmSlice);
         auto tensorBiasL1 = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::l1, BiasType>(biasL1Buffer_[l1BufId]),

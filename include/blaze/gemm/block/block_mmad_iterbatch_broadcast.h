@@ -26,6 +26,7 @@
 #include "blaze/gemm/utils/common_utils.h"
 #include "blaze/gemm/utils/layout_utils.h"
 #include "blaze/gemm/policy/dispatch_policy.h"
+#include "blaze/gemm/tile/tile_trait.h"
 #include "blaze/gemm/block/block_mmad_decl.h"
 #include "tensor_api/tensor.h"
 
@@ -208,7 +209,7 @@ private:
     template <typename TensorA>
     __aicore__ inline auto CopyGM2L1A(const TensorA& gmA, uint64_t offsetAl1, uint64_t al1Count)
     {
-        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{});
+        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         using LayoutAl1Ptn = AscendC::Std::conditional_t<TRANS_A, asc::te::zn_layout_ptn, asc::te::nz_layout_ptn>;
         auto al1Layout = asc::te::make_frame_layout<LayoutAl1Ptn, asc::te::layout_trait_default<AType>>(al1Count, m_,
                                                                                                         k_);
@@ -221,7 +222,7 @@ private:
     template <typename TensorB>
     __aicore__ inline auto CopyGM2L1B(const TensorB& gmB, uint64_t offsetBl1, uint64_t bl1Count)
     {
-        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{});
+        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         using LayoutBl1Ptn = AscendC::Std::conditional_t<TRANS_B, asc::te::zn_layout_ptn, asc::te::nz_layout_ptn>;
         auto bl1Layout = asc::te::make_frame_layout<LayoutBl1Ptn, asc::te::layout_trait_default<BType>>(bl1Count, k_,
                                                                                                         n_);
@@ -234,7 +235,7 @@ private:
     template <typename TensorBias>
     __aicore__ inline auto CopyGM2L1Bias(const TensorBias& gmBias, uint64_t offsetAl1)
     {
-        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{});
+        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         uint64_t nAlign = CeilAlign(n_, static_cast<uint64_t>(BLOCK_CUBE));
         auto biasL1Layout = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, nAlign);
         auto biasL1Tensor = asc::te::make_tensor(

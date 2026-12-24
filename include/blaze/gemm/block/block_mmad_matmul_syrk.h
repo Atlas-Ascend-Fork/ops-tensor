@@ -206,7 +206,7 @@ private:
                                         uint64_t rowOffN, uint64_t rowsN, uint64_t curKL1, uint16_t l1BufferId,
                                         uint64_t kIdx, bool isDiagonal)
     {
-        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{});
+        auto copyGM2L1 = asc::te::make_copy(asc::te::copy_gm_to_l1{}, Blaze::Gemm::Tile::CopyGM2L1TraitPreAllocation{});
         Gemm::LockMte2(l1BufferId + L1_BUFFER_ID_BASE);
 
         auto layoutAL1 = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::layout_trait_default<AType>>{}(
