@@ -143,7 +143,8 @@ public:
     __aicore__ inline void operator()(TensorA& gmA, TensorB& gmB, TensorBias& gmBias, TensorC& tensorC,
                                       TupleShape& tileShape, bool enableReuseWeight = false)
     {
-        reuseWeight_ = enableReuseWeight;
+        // Paired panels can share the same GM base address but select different columns.
+        reuseWeight_ = !IsPairedNWeight<AscendC::Std::remove_cv_t<TensorB>>::value && enableReuseWeight;
         uint64_t curM = asc::te::get<MNK_M>(tileShape);
         uint64_t curN = asc::te::get<MNK_N>(tileShape);
         uint64_t curK = asc::te::get<MNK_K>(tileShape);
@@ -243,6 +244,14 @@ public:
     }
 
 private:
+    template <typename T>
+    struct IsPairedNWeight : AscendC::Std::false_type {};
+
+    // Paired B panels are described by the full weight, the first column and the column stride between panels.
+    template <typename Weight>
+    struct IsPairedNWeight<AscendC::Std::tuple<Weight, int64_t, int64_t>> : AscendC::Std::true_type {};
+
+    static constexpr uint64_t N_PAIR_SIZE = 2;
     static constexpr uint16_t WEIGHT_L1_BUFFER_ID_BASE = L1_BUFFER_ID_BASE + DOUBLE_BUFFER_COUNT;
 
     template <typename TensorB>
@@ -254,6 +263,46 @@ private:
     __aicore__ inline bool NeedProcessBias(uint64_t kIter0, uint64_t kIter1)
     {
         return isBias_ && kIter0 == 0 && kIter1 == 0;
+    }
+
+    template <typename TensorB, typename TensorBL1>
+    __aicore__ inline void CopyPairedNWeightToL1(const TensorB& tensorB, TensorBL1& tensorBL1, const TileShape& l1Shape,
+                                                 uint64_t kOffset)
+    {
+        static_assert((L0COutModel_ == ND_ALIG_1V1_FIXPIPE || L0COutModel_ == ND_ALIG_1V2_FIXPIPE) &&
+                          NON_CONTIGUOUS_TYPE == static_cast<uint64_t>(NoContiguousType::NON_CONTIGUOUS_TYPE_NONE),
+                      "Paired N panels require contiguous tensors and single- or dual-AIV Fixpipe output.");
+        static_assert(AscendC::Std::is_same_v<AType, BType> && AscendC::Std::is_same_v<CType, AType> &&
+                          (AscendC::Std::is_same_v<AType, bfloat16_t> || AscendC::Std::is_same_v<AType, half>),
+                      "Paired N panels require matching FP16 or BF16 inputs and output.");
+        static_assert(AscendC::Std::is_same_v<LayoutA, asc::te::nd_ext_layout_ptn> &&
+                          AscendC::Std::is_same_v<LayoutC, asc::te::nd_ext_layout_ptn> &&
+                          (AscendC::Std::is_same_v<LayoutB, asc::te::nd_ext_layout_ptn> ||
+                           AscendC::Std::is_same_v<LayoutB, asc::te::dn_ext_layout_ptn>),
+                      "Paired N panels require ND for A and C, and ND or DN for B.");
+
+        const auto& weight = asc::te::get<0>(tensorB);
+        const auto col = static_cast<uint64_t>(asc::te::get<1>(tensorB));
+        const auto branchStrideN = static_cast<uint64_t>(asc::te::get<2>(tensorB));
+        const uint64_t curN = asc::te::get<MNK_N>(l1Shape);
+        const uint64_t curKL1 = asc::te::get<MNK_K>(l1Shape);
+        auto copyB = asc::te::make_copy(asc::te::copy_gm_to_l1{});
+
+        // A full-width tile covers both adjacent panels in one transfer.
+        if (col == 0 && curN == N_PAIR_SIZE * branchStrideN) {
+            auto panel = weight.slice(asc::te::make_coord(kOffset, 0), asc::te::make_shape(curKL1, curN));
+            asc::te::copy(copyB, tensorBL1, panel);
+            return;
+        }
+
+        const auto halfN = curN / N_PAIR_SIZE;
+        const auto halfShape = asc::te::make_shape(curKL1, halfN);
+        auto left = weight.slice(asc::te::make_coord(kOffset, col), halfShape);
+        auto right = weight.slice(asc::te::make_coord(kOffset, branchStrideN + col), halfShape);
+        auto leftL1 = tensorBL1.slice(asc::te::make_coord(0, 0), halfShape);
+        auto rightL1 = tensorBL1.slice(asc::te::make_coord(0, halfN), halfShape);
+        asc::te::copy(copyB, leftL1, left);
+        asc::te::copy(copyB, rightL1, right);
     }
 
     template <typename TensorA, typename TensorB, typename TensorBias>
@@ -293,15 +342,19 @@ private:
         auto layoutBL1 = MakeLayoutBL1{}(curKL1, curN);
         auto tensorBL1 = asc::te::make_tensor(
             asc::te::make_mem_ptr<asc::te::location::l1, BType>(bL1Buffer_[bL1BufferId]), layoutBL1);
-        auto gmTileB = tensorB.slice(asc::te::make_coord(kOffset, 0), asc::te::make_shape(curKL1, curN));
-        if (NeedReloadWeight(gmTileB)) {
-            if (reuseWeight_) {
-                Gemm::LockMte2(bL1BufferId + WEIGHT_L1_BUFFER_ID_BASE);
-            }
-            asc::te::copy(copyGM2L1, tensorBL1, gmTileB);
-            if (reuseWeight_) {
-                Gemm::UnLockMte2(bL1BufferId + WEIGHT_L1_BUFFER_ID_BASE);
-                cachedWeightAddr_ = gmTileB.data().get();
+        if constexpr (IsPairedNWeight<TensorB>::value) {
+            CopyPairedNWeightToL1(tensorB, tensorBL1, l1Shape, kOffset);
+        } else {
+            auto gmTileB = tensorB.slice(asc::te::make_coord(kOffset, 0), asc::te::make_shape(curKL1, curN));
+            if (NeedReloadWeight(gmTileB)) {
+                if (reuseWeight_) {
+                    Gemm::LockMte2(bL1BufferId + WEIGHT_L1_BUFFER_ID_BASE);
+                }
+                asc::te::copy(copyGM2L1, tensorBL1, gmTileB);
+                if (reuseWeight_) {
+                    Gemm::UnLockMte2(bL1BufferId + WEIGHT_L1_BUFFER_ID_BASE);
+                    cachedWeightAddr_ = gmTileB.data().get();
+                }
             }
         }
 

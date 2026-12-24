@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "kernel_basic_intf.h"
 #include "c_api/spr/spr.h"
 #include "kernel_operator_list_tensor_intf.h"
@@ -38,6 +40,12 @@ template <class ProblemShape_, class BlockMmad_, class BlockEpilogue_, class Blo
 class GemmUniversal<ProblemShape_, BlockMmad_, BlockEpilogue_, BlockScheduler_,
                     AscendC::Std::enable_if_t<AscendC::Std::is_same_v<
                         KernelGroupedMmadNoQuant, typename BlockMmad_::DispatchPolicy::ScheduleType>>> {
+private:
+    static constexpr bool ENABLE_SWIGLU = BlockMmad_::DispatchPolicy::FUSED_OP_TYPE == Gemm::OP_TYPE_SWIGLU;
+    static constexpr int64_t N_BRANCHES = ENABLE_SWIGLU ? SWIGLU_BRANCH_COUNT : 1;
+    // The vector pipe consumes the FP32 input. MTE3 reads a separate 16-bit output buffer.
+    static constexpr pipe_t FIXPIPE_ACK_PIPE = ENABLE_SWIGLU ? PIPE_V : PIPE_MTE3;
+
 public:
     using ProblemShape = ProblemShape_;
     using BlockMmad = BlockMmad_;
@@ -64,12 +72,13 @@ public:
     static constexpr bool ENABLE_INPLACE_ADD = DispatchPolicy::OUTPUT_MODE == MatmulOutputMode::INPLACE_ADD;
     static constexpr bool ENABLE_GELU = DispatchPolicy::FUSED_OP_TYPE == Gemm::OP_TYPE_GELU;
     static constexpr bool ENABLE_QUANT = DispatchPolicy::FUSED_OP_TYPE == Gemm::OP_TYPE_QUANT;
-    using EpilogueInputType = AscendC::Std::conditional_t<ENABLE_GELU, float, CType>;
+    using EpilogueInputType = AscendC::Std::conditional_t<ENABLE_GELU || ENABLE_SWIGLU, float, CType>;
     static_assert(!(ENABLE_GELU && ENABLE_INPLACE_ADD),
                   "GMM GELU epilogue does not support the inplace-add output mode.");
-    static_assert(!(ENABLE_QUANT && (ENABLE_GELU || ENABLE_INPLACE_ADD)),
+    static_assert(!((ENABLE_QUANT || ENABLE_SWIGLU) && (ENABLE_GELU || ENABLE_INPLACE_ADD)),
                   "Fixpipe-input epilogues cannot use the GELU or inplace-add protocol.");
-    static_assert(!ENABLE_QUANT || !AscendC::Std::is_same_v<BlockEpilogue, Blaze::Epilogue::Block::BlockEpilogueEmpty>,
+    static_assert(!(ENABLE_QUANT || ENABLE_SWIGLU) ||
+                      !AscendC::Std::is_same_v<BlockEpilogue, Blaze::Epilogue::Block::BlockEpilogueEmpty>,
                   "Fixpipe epilogue mode requires a non-empty block epilogue.");
 
     struct GMMTiling {
@@ -126,14 +135,17 @@ public:
                 groupListLayout);
             BlockScheduler bs(params.schedulerParams);
 
-            if constexpr (ENABLE_QUANT) {
+            if constexpr (ENABLE_QUANT || ENABLE_SWIGLU) {
                 if ASCEND_IS_AIV {
-                    saturationStrategy = asc_get_saturation_strategy();
-                    asc_set_saturation_strategy(asc_override_strategy::USE_API);
+                    if constexpr (ENABLE_QUANT) {
+                        saturationStrategy = asc_get_saturation_strategy();
+                        asc_set_saturation_strategy(asc_override_strategy::USE_API);
+                    }
                     epilogue.Init(params.epilogueParams);
                     // Every participating AIV supplies one initial credit per UB slot.
                     for (uint16_t slot = 0; slot < params.mmParams.ubDB; ++slot) {
-                        Sync::NotifyCube<Sync::SYNC_MODE_INTRA, PIPE_MTE3>(Sync::FIXPIPE_AIV_ACK_FLAG_BASE + slot);
+                        Sync::NotifyCube<Sync::SYNC_MODE_INTRA, FIXPIPE_ACK_PIPE>(Sync::FIXPIPE_AIV_ACK_FLAG_BASE +
+                                                                                  slot);
                     }
                 }
             } else {
@@ -160,7 +172,7 @@ public:
                     bs.SetGroupIdx(groupIdx);
                 }
                 int64_t splitValue;
-                if constexpr (ENABLE_QUANT) {
+                if constexpr (ENABLE_QUANT || ENABLE_SWIGLU) {
                     const int64_t totalM = asc::te::get<MNK_M>(params.problemShape);
                     const bool cumulative = params.gmmParams.groupListType == GROUP_LIST_TYPE_OFFSET;
                     const int64_t value = gmGroupList[loopIdx];
@@ -193,9 +205,11 @@ public:
                 }
             }
         } // Finish all groups before epilogue destruction and Vector-mode restoration.
-        if constexpr (ENABLE_QUANT) {
-            if ASCEND_IS_AIV {
-                asc_set_saturation_strategy(saturationStrategy);
+        if constexpr (ENABLE_QUANT || ENABLE_SWIGLU) {
+            if constexpr (ENABLE_QUANT) {
+                if ASCEND_IS_AIV {
+                    asc_set_saturation_strategy(saturationStrategy);
+                }
             }
             if ASCEND_IS_AIC {
                 // Consume the final returned credit, or the initial credit of an unused slot.
@@ -307,6 +321,14 @@ private:
             static_assert(AscendC::Std::is_same_v<typename BlockEpilogue::DataTypeIn, CType>,
                           "Fixpipe output type must match the epilogue input type.");
         }
+        if constexpr (ENABLE_SWIGLU) {
+            static_assert(AscendC::Std::is_same_v<typename BlockEpilogue::DataTypeScale, void>,
+                          "Non-quantized grouped SwiGLU requires DataTypeScale = void.");
+            static_assert(BlockEpilogue::DIRECT_OUTPUT &&
+                              AscendC::Std::is_same_v<typename BlockEpilogue::DataTypeIn, EpilogueInputType> &&
+                              AscendC::Std::is_same_v<typename BlockEpilogue::DataTypeOut, CType>,
+                          "Grouped SwiGLU requires FP32 Fixpipe input and matching direct output without scales.");
+        }
         if constexpr (ENABLE_GELU) {
             static_assert(AscendC::Std::is_same_v<typename BlockEpilogue::DataTypeIn, EpilogueInputType>,
                           "GMM GELU Fixpipe output type must match the epilogue input type.");
@@ -340,7 +362,7 @@ private:
     template <typename T>
     __aicore__ inline __gm__ T* ResolveTensorAddr(uint64_t tensorIdx, GM_ADDR tensorAddr) const
     {
-        if constexpr (ENABLE_INPLACE_ADD) {
+        if constexpr (ENABLE_INPLACE_ADD || ENABLE_SWIGLU) {
             return reinterpret_cast<__gm__ T*>(tensorAddr);
         } else {
             return GetTensorAddr<T>(tensorIdx, tensorAddr);
@@ -381,7 +403,31 @@ private:
     {
         auto validGroupListType = params.gmmParams.groupListType == GROUP_LIST_TYPE_OFFSET ||
                                   params.gmmParams.groupListType == GROUP_LIST_TYPE_COUNT;
-        if constexpr (ENABLE_QUANT) {
+        if constexpr (ENABLE_SWIGLU) {
+            // Check the shared configuration before either side starts the UB handshake.
+            constexpr bool SPLIT_M = DispatchPolicy::L0C2OUT_MODEL == ND_ALIG_1V2_FIXPIPE;
+            const auto& mm = params.mmParams;
+            // Each AIV waits once per scheduled tile. Both branches must fit in one Fixpipe iteration.
+            const auto outputTileN = params.schedulerParams.baseN;
+            if (outputTileN <= 0 || mm.nL0 != mm.nL1 ||
+                mm.nL1 != static_cast<uint64_t>(outputTileN) * SWIGLU_BRANCH_COUNT) {
+                return false;
+            }
+            // The single-AIV epilogue reserves UB for the full Fixpipe input, including both branches.
+            const auto& ep = params.epilogueParams;
+            const auto tileM = params.schedulerParams.baseM;
+            if (tileM <= 0 || static_cast<uint64_t>(tileM) != mm.mL1 || ep.baseM != mm.mL1 || ep.baseN != mm.nL1) {
+                return false;
+            }
+            const int64_t n = asc::te::get<MNK_N>(params.problemShape);
+            const int64_t k = asc::te::get<MNK_K>(params.problemShape);
+            if (mm.splitM != static_cast<uint64_t>(SPLIT_M) || mm.ubDB != 1 || !IsSingleTensor(params.gmmParams) ||
+                params.gmmParams.hasBias != 0 || mm.biasGmAddr != nullptr || n <= 0 || n % SWIGLU_BRANCH_COUNT != 0 ||
+                k <= 0 || params.gmmParams.groupNum > INT64_MAX / k / n) {
+                return false;
+            }
+        }
+        if constexpr (ENABLE_QUANT || ENABLE_SWIGLU) {
             return params.gmmParams.groupType == GROUP_TYPE_SPLIT_M && validGroupListType &&
                    params.mmParams.groupListGmAddr != nullptr && asc::te::get<MNK_K>(params.problemShape) > 0 &&
                    asc::te::get<MNK_B>(params.problemShape) > 0;
@@ -405,7 +451,7 @@ private:
 
     __aicore__ inline void SetProblemShape(const Params& params, uint32_t groupIdx, int64_t splitValue)
     {
-        if constexpr (ENABLE_QUANT) {
+        if constexpr (ENABLE_QUANT || ENABLE_SWIGLU) {
             // Preserve the original group shape; folding and offsets belong to the scheduler.
             problemShape_ = ProblemShape{splitValue, asc::te::get<MNK_N>(params.problemShape),
                                          asc::te::get<MNK_K>(params.problemShape),
@@ -473,6 +519,10 @@ private:
                                               int64_t splitValue)
     {
         SetProblemShape(params, groupIdx, splitValue);
+        if constexpr (ENABLE_SWIGLU) {
+            return bs.UpdateNextGroup(ProblemShape{splitValue, asc::te::get<MNK_N>(problemShape_) / N_BRANCHES,
+                                                   asc::te::get<MNK_K>(problemShape_), 1});
+        }
         return bs.UpdateNextGroup(problemShape_);
     }
 
@@ -689,14 +739,56 @@ private:
         }
     }
 
+    template <typename TensorB>
+    __aicore__ inline auto GetWeightBlock(const TensorB& gmB, int64_t k, int64_t blockN, int64_t col,
+                                          int64_t outputN) const
+    {
+        if constexpr (ENABLE_SWIGLU) {
+            // Keep the full group view so adjacent gate and up columns can be loaded together.
+            return AscendC::Std::make_tuple(gmB, col, outputN);
+        } else {
+            return gmB.slice(asc::te::make_coord(0L, col), asc::te::make_shape(k, blockN));
+        }
+    }
+
+    template <typename Coord>
+    __aicore__ inline auto GetOutputBlock(BlockEpilogue& epilogue, __gm__ CType* cPtr, const BlockShape& shape,
+                                          const Coord& coord) const
+    {
+        const auto rows = asc::te::get<MNK_M>(shape);
+        const auto cols = asc::te::get<MNK_N>(shape);
+        if constexpr (ENABLE_SWIGLU ||
+                      (ENABLE_GELU && Blaze::Epilogue::Block::HasGetAccumulatorTensor<BlockEpilogue>::value)) {
+            // The epilogue expands the logical output width for concatenated inputs.
+            return epilogue.GetAccumulatorTensor({rows, cols, 0});
+        } else if constexpr (ENABLE_GELU) {
+            return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, EpilogueInputType>(0),
+                                        MakeLayoutEpilogueInput{}(rows, cols));
+        } else {
+            const auto layoutC = MakeLayoutC{}(asc::te::get<MNK_M>(problemShape_), asc::te::get<MNK_N>(problemShape_));
+            auto gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cPtr), layoutC);
+            if constexpr (ENABLE_INPLACE_ADD) {
+                gmC.set_l2_cache_hint(asc::te::cache_mode::disable);
+            }
+            return gmC.slice(asc::te::make_coord(asc::te::get<MNK_M>(coord), asc::te::get<MNK_N>(coord)),
+                             asc::te::make_shape(rows, cols));
+        }
+    }
+
     __aicore__ inline void ProcessSingleGroup(const Params& params, BlockScheduler& bs, const GroupCoord& groupCoord,
                                               uint32_t groupIdx, BlockEpilogue& epilogue)
     {
-        auto m = asc::te::get<MNK_M>(problemShape_);
-        auto n = asc::te::get<MNK_N>(problemShape_);
-        auto k = asc::te::get<MNK_K>(problemShape_);
+        const auto blockIdx = static_cast<int64_t>(GetCurrentBlockIdx());
+        if (blockIdx >= bs.GetCoreNums()) {
+            return;
+        }
+        const auto m = asc::te::get<MNK_M>(problemShape_);
+        const auto n = asc::te::get<MNK_N>(problemShape_);
+        const auto k = asc::te::get<MNK_K>(problemShape_);
+        const auto outputN = n / N_BRANCHES;
         auto aOffset = asc::te::get<MNK_M>(groupCoord);
-        auto bOffset = asc::te::get<MNK_N>(groupCoord);
+        // SwiGLU schedules N/2 output columns, but each expert still occupies K*N weight elements.
+        auto bOffset = ENABLE_SWIGLU ? static_cast<int64_t>(groupIdx) * k * n : asc::te::get<MNK_N>(groupCoord);
         auto biasOffset = asc::te::get<MNK_K>(groupCoord);
         auto cOffset = asc::te::get<MNK_B>(groupCoord);
         auto aPtr = ResolveTensorAddr<AType>(params.gmmParams.singleX == 0 ? groupIdx : 0, params.mmParams.aGmAddr) +
@@ -704,8 +796,16 @@ private:
         auto bPtr = ResolveTensorAddr<BType>(params.gmmParams.singleWeight == 0 ? groupIdx : 0,
                                              params.mmParams.bGmAddr) +
                     bOffset;
-        auto cPtr = ResolveTensorAddr<CType>(params.gmmParams.singleY == 0 ? groupIdx : 0, params.mmParams.cGmAddr) +
-                    cOffset;
+        __gm__ CType* cPtr = nullptr;
+        if constexpr (ENABLE_SWIGLU) {
+            if ASCEND_IS_AIV {
+                epilogue.UpdateNextProblem(typename BlockEpilogue::ProblemShape{m, outputN, k});
+                epilogue.UpdateGlobalAddr({cOffset, 0});
+            }
+        } else if constexpr (!ENABLE_GELU) {
+            cPtr = ResolveTensorAddr<CType>(params.gmmParams.singleY == 0 ? groupIdx : 0, params.mmParams.cGmAddr) +
+                   cOffset;
+        }
 
         __gm__ BiasType* biasPtr = nullptr;
         if (params.gmmParams.hasBias != 0) {
@@ -716,19 +816,12 @@ private:
 
         auto layoutA = MakeLayoutA{}(m, k);
         auto layoutB = MakeLayoutB{}(k, n);
-        auto layoutC = MakeLayoutC{}(m, n);
         auto layoutBias = MakeLayoutBias{}(static_cast<int64_t>(1), n);
         auto gmA = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(aPtr), layoutA);
         auto gmB = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(bPtr), layoutB);
-        auto gmC = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(cPtr), layoutC);
         auto gmBias = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(biasPtr), layoutBias);
-        SetWeightL2CacheHint(gmB, params, m);
-        if constexpr (ENABLE_INPLACE_ADD) {
-            gmC.set_l2_cache_hint(asc::te::cache_mode::disable);
-        }
-        auto blockIdx = static_cast<int64_t>(AscendC::GetBlockIdx());
-        if (blockIdx >= bs.GetCoreNums()) {
-            return;
+        if constexpr (!ENABLE_SWIGLU) {
+            SetWeightL2CacheHint(gmB, params, m);
         }
         for (int64_t taskIdx = bs.GetFirstBlockIdx(blockIdx); taskIdx < bs.GetBlockNums();
              taskIdx += AscendC::GetBlockNum()) {
@@ -741,26 +834,24 @@ private:
             if (blockM <= 0 || blockN <= 0) {
                 continue;
             }
+            if constexpr (ENABLE_SWIGLU) {
+                if ASCEND_IS_AIV {
+                    Sync::WaitForCube<Sync::SYNC_MODE_INTRA, PIPE_V>(Sync::FIXPIPE_AIC_READY_FLAG_BASE);
+                    epilogue(blockShape, {blockMOffset * outputN + blockNOffset, 0});
+                    Sync::NotifyCube<Sync::SYNC_MODE_INTRA, FIXPIPE_ACK_PIPE>(Sync::FIXPIPE_AIV_ACK_FLAG_BASE);
+                    continue;
+                }
+            }
             auto gmBlockA = gmA.slice(asc::te::make_coord(blockMOffset, static_cast<int64_t>(0)),
                                       asc::te::make_shape(blockM, k));
-            auto gmBlockB = gmB.slice(asc::te::make_coord(static_cast<int64_t>(0), blockNOffset),
-                                      asc::te::make_shape(k, blockN));
-            auto gmBlockC = gmC.slice(asc::te::make_coord(blockMOffset, blockNOffset),
-                                      asc::te::make_shape(blockM, blockN));
-            auto gmBlockBias = gmBias.slice(asc::te::make_coord(static_cast<int64_t>(0), blockNOffset),
-                                            asc::te::make_shape(static_cast<int64_t>(1), blockN));
-            if constexpr (ENABLE_GELU) {
-                if constexpr (Blaze::Epilogue::Block::HasGetAccumulatorTensor<BlockEpilogue>::value) {
-                    auto ubBlockC = epilogue.GetAccumulatorTensor({blockM, blockN, 0});
-                    blockMmad_(gmBlockA, gmBlockB, gmBlockBias, ubBlockC, blockShape);
-                } else {
-                    auto ubBlockC = asc::te::make_tensor(
-                        asc::te::make_mem_ptr<asc::te::location::ub, EpilogueInputType>(0),
-                        MakeLayoutEpilogueInput{}(blockM, blockN));
-                    blockMmad_(gmBlockA, gmBlockB, gmBlockBias, ubBlockC, blockShape);
-                }
+            auto gmBlockB = GetWeightBlock(gmB, k, blockN, blockNOffset, outputN);
+            auto output = GetOutputBlock(epilogue, cPtr, blockShape, blockCoord);
+            if constexpr (ENABLE_SWIGLU) {
+                BlockShape cubeShape{blockM, N_BRANCHES * blockN, k, 1};
+                blockMmad_(gmBlockA, gmBlockB, gmBias, output, cubeShape);
             } else {
-                blockMmad_(gmBlockA, gmBlockB, gmBlockBias, gmBlockC, blockShape);
+                auto gmBlockBias = gmBias.slice(asc::te::make_coord(0L, blockNOffset), asc::te::make_shape(1L, blockN));
+                blockMmad_(gmBlockA, gmBlockB, gmBlockBias, output, blockShape);
             }
         }
     }

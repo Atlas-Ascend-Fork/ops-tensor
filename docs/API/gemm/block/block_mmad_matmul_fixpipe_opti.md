@@ -122,6 +122,8 @@ __aicore__ inline void operator()(TensorA& gmA, TensorB& gmB, TensorBias& gmBias
 
 tensorC 应为 UB tensor，AIC 写入后由 AIV epilogue 搬出。
 
+当 `KernelGroupedMmadNoQuant` 使用 `OP_TYPE_SWIGLU` 时，每个调度块的左右分支必须在一次 N 迭代内交付。`schedulerParams.baseN` 必须为正，`nL0` 和 `nL1` 均须为其两倍。该约束由 [Grouped Matmul Kernel](../kernel/kernel_grouped_matmul.md#非量化-swiglu-的-n-方向配对分块) 在首次同步前检查。
+
 ## 跨核同步标志
 
 与 [BlockMmadMatmulBL1FullLoad](./block_mmad_matmul_bl1_full_load.md) 使用相同的同步协议：

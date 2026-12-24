@@ -63,9 +63,11 @@ constexpr int8_t FLOAT_OVERFLOW_MODE_CTRL = 60;
 } // namespace Constant
 
 #ifdef __NPU_ARCH__
-constexpr AscendC::Reg::CastTrait CT_FP32_TO_BF16 = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
-                                                     AscendC::Reg::MaskMergeMode::ZEROING,
-                                                     AscendC::RoundMode::CAST_RINT};
+constexpr AscendC::Reg::CastTrait CT_SWIGLU_FP32_TO_16 = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
+                                                          AscendC::Reg::MaskMergeMode::ZEROING,
+                                                          AscendC::RoundMode::CAST_RINT};
+// Keep the original name for callers that use this trait as a BF16 Cast template argument.
+constexpr AscendC::Reg::CastTrait CT_FP32_TO_BF16 = CT_SWIGLU_FP32_TO_16;
 
 constexpr AscendC::Reg::DivSpecificMode DIV_MODE = {
     AscendC::Reg::MaskMergeMode::ZEROING,
@@ -78,42 +80,41 @@ constexpr AscendC::Reg::DivSpecificMode A8W4_MODE2_DIV_1ULP = {
 #endif // __NPU_ARCH__
 
 /*!
- * \brief Consumes concatenated left/right MMAD results, applies SwiGLU, and writes quantized Y/YScale.
+ * \brief Consumes concatenated left/right MMAD results, applies SwiGLU, and writes direct Y or quantized Y/YScale.
  *
  * This shared component retains mode 0 for the legacy V2 path. The V3 integration uses mode 2 only and validates
  * scaleAlg (0/1) plus dstTypeMax (0) in the upper layer. Required output pointers must be checked before launch;
  * this low-level device component has no ACLNN error return.
  *
- * \tparam DataTypeOut_ Quantized output type.
+ * \tparam DataTypeOut_ Direct or quantized output type.
  * \tparam DataTypeIn_ MMAD result type, currently float for the fused QGMM kernel.
- * \tparam DataTypeScale_ Output scale type, normally fp8_e8m0_t.
- * \tparam DirectBf16Output_ Enables V3 A4W4 direct
- * BF16 output. It is opt-in
- *         so existing BF16 instantiations preserve their MX quant behavior.
+ * \tparam DataTypeScale_ Scale type for MX kernels. Non-quantized ND kernels use void.
+ * \tparam DirectOutput_ Skip MX quantization and round FP32 directly to the BF16 or FP16 output type.
  * \tparam EnableSmoothScale_ Enables expert smoothing and weight-prologue scale restoration for MX A8W4.
  * \tparam A8W4V3Fast_ Selects the opt-in V3 A8W4 UB/pipeline specialization; default false preserves legacy behavior.
  */
 template <typename DataTypeOut_, typename DataTypeIn_ = float, typename DataTypeScale_ = fp8_e8m0_t,
-          bool DirectBf16Output_ = false, bool EnableSmoothScale_ = false, bool A8W4V3Fast_ = false>
+          bool DirectOutput_ = false, bool EnableSmoothScale_ = false, bool A8W4V3Fast_ = false>
 class BlockEpilogueSwigluMxQuant {
 public:
     using DataTypeOut = DataTypeOut_;
     using DataTypeIn = DataTypeIn_;
     using DataTypeScale = DataTypeScale_;
     // Legacy APT also instantiates inactive FP4 combinations. Validate execution dtypes in the upper-layer route.
-    static constexpr bool DIRECT_BF16_OUTPUT = DirectBf16Output_;
+    static constexpr bool DIRECT_OUTPUT = DirectOutput_;
+    static constexpr bool DIRECT_BF16_OUTPUT = DIRECT_OUTPUT && AscendC::IsSameType<DataTypeOut, bfloat16_t>::value;
     static constexpr bool ENABLE_SMOOTH_SCALE = EnableSmoothScale_;
     // Opt-in compile-time selection of the V3 A8W4 epilogue: dedicated UB layout,
     // double-buffered output, smooth-scale prefetch, and fused SwiGLU/MX quant stages.
     // "FAST" is the historical specialization name, not a per-shape speed guarantee.
     // The default false keeps legacy instantiations on their existing implementation.
     static constexpr bool A8W4_V3_FAST = A8W4V3Fast_;
-    static_assert(!A8W4_V3_FAST || (ENABLE_SMOOTH_SCALE && !DIRECT_BF16_OUTPUT),
+    static_assert(!A8W4_V3_FAST || (ENABLE_SMOOTH_SCALE && !DIRECT_OUTPUT),
                   "The V3 A8W4 fast path requires the MX expert-smoothing specialization.");
-    static_assert(!ENABLE_SMOOTH_SCALE || !DIRECT_BF16_OUTPUT,
+    static_assert(!ENABLE_SMOOTH_SCALE || !DIRECT_OUTPUT,
                   "Expert smoothing is supported by the MX-quantized output path.");
-    static_assert(!DIRECT_BF16_OUTPUT || AscendC::IsSameType<DataTypeOut, bfloat16_t>::value,
-                  "Direct BF16 output requires bfloat16_t DataTypeOut.");
+    static_assert(!DIRECT_OUTPUT || DIRECT_BF16_OUTPUT || AscendC::IsSameType<DataTypeOut, half>::value,
+                  "Direct output requires BF16 or FP16.");
     static constexpr uint64_t INPUT_UB_TILE_ELEMENTS = Constant::MAX_SINGLE_MN;
     static constexpr uint64_t INPUT_UB_BUFFER_BYTES = INPUT_UB_TILE_ELEMENTS * sizeof(DataTypeIn);
     static constexpr uint64_t OUTPUT_C0_SIZE = asc::te::c0_element<DataTypeIn>;
@@ -138,9 +139,9 @@ public:
     /*! \brief Runtime output addresses, tile sizes, and fused-operation attributes. */
     struct Params {
         GM_ADDR yGmAddr{nullptr};      //!< Required Y address; validated by the upper layer.
-        GM_ADDR yScaleGmAddr{nullptr}; //!< Required for MX-quantized Y; unused for direct BF16 Y.
-        uint32_t baseM{0};             //!< Reserved compatibility field; not read by the current implementation.
-        uint32_t baseN{0};             //!< Reserved compatibility field; not read by the current implementation.
+        GM_ADDR yScaleGmAddr{nullptr}; //!< Required for MX-quantized Y; unused for direct Y.
+        uint32_t baseM{0};             //!< Maximum rows of the single-AIV direct input tile.
+        uint32_t baseN{0};             //!< Full concatenated input width for that tile, including both branches.
         // Keep scaleAlg fifth for legacy five-field aggregate initialization.
         uint32_t scaleAlg{0}; //!< Quantization algorithm: 0 (OCP) or 1 (cuBLAS).
         // The shared epilogue serves legacy V2 mode 0 and V3 mode 2.
@@ -256,7 +257,7 @@ private:
                     R::LoadAlign(factor, p.smooth + block * LANES);
                     R::Mul(result, result, factor, mask);
                 }
-                R::Cast<bfloat16_t, float, CT_FP32_TO_BF16>(rounded, result, mask);
+                R::Cast<bfloat16_t, float, CT_SWIGLU_FP32_TO_16>(rounded, result, mask);
                 R::StoreAlign<bfloat16_t, R::StoreDist::DIST_PACK_B32>(p.output + row * p.outputPitch + block * LANES,
                                                                        rounded, mask);
             }
@@ -264,6 +265,8 @@ private:
     }
 
     __aicore__ inline void ComputeSwiglu(uint16_t mSize);
+    template <bool FlattenRows>
+    __aicore__ inline void ComputeSwigluTile(uint16_t mSize);
     __aicore__ inline void RunA8w4V3Output(uint32_t rows, int64_t yOffset, int64_t yScaleOffset);
     __aicore__ inline void CopySmoothScaleToUb();
     __aicore__ inline void ComputeMxQuant(uint16_t mSize);
@@ -305,9 +308,9 @@ private:
     float invDstTypeMax_{Constant::RECIPROCAL_NUMERATOR / Constant::FP8_E4M3_MAX_VALUE};
 };
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
-__aicore__ inline BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_,
+__aicore__ inline BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
                                              EnableSmoothScale_, A8W4V3Fast_>::BlockEpilogueSwigluMxQuant()
 {
     if ASCEND_IS_AIC {
@@ -319,9 +322,9 @@ __aicore__ inline BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataType
     }
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
-__aicore__ inline BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_,
+__aicore__ inline BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
                                              EnableSmoothScale_, A8W4V3Fast_>::~BlockEpilogueSwigluMxQuant()
 {
     if ASCEND_IS_AIC {
@@ -333,37 +336,37 @@ __aicore__ inline BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataType
     }
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline auto
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::GetAccumulatorTensor(const AccumulatorTensorParams& params) const
 {
     return MakeUbTensor(params, UbTensorKind::CONCATENATED_INPUT);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline auto
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::GetL0c2UbTensor(int64_t rows, int64_t cols, L0c2UbTensorType tensorType)
 {
     return MakeUbTensor({rows, cols}, tensorType);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
-__aicore__ inline auto BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_,
+__aicore__ inline auto BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
                                                   EnableSmoothScale_, A8W4V3Fast_>::GetConcatL0c2UbTensor(int64_t rows,
                                                                                                           int64_t cols)
 {
     return MakeUbTensor({rows, cols}, UbTensorKind::CONCATENATED_INPUT);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline auto
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::MakeUbTensor(const AccumulatorTensorParams& params, UbTensorKind kind) const
 {
     const uint64_t copyRows = Blaze::Gemm::CeilAlign(static_cast<uint64_t>(params.rows), SPLIT_M_ALIGN);
@@ -377,19 +380,19 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16
     return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(ubOffset), layoutOutUb);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 template <class T>
 __aicore__ inline __ubuf__ T*
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::GetUbAddr(uint64_t byteOffset)
 {
     return reinterpret_cast<__ubuf__ T*>(asc_get_phy_buf_addr(0) + byteOffset);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
-__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_,
+__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
                                                   EnableSmoothScale_, A8W4V3Fast_>::Init(Params const& params)
 {
     if ASCEND_IS_AIC {
@@ -416,14 +419,21 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
     }
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
-__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_,
+__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
                                                   EnableSmoothScale_, A8W4V3Fast_>::SetupUbLayout()
 {
     constexpr uint32_t afterIn = Constant::SWIGLU_HALF_COUNT * Constant::MAX_SINGLE_MN * sizeof(DataTypeIn);
-    if constexpr (DIRECT_BF16_OUTPUT) {
+    if constexpr (DIRECT_OUTPUT) {
         gluResUbOffset_ = afterIn;
+        if constexpr (AscendC::IsSameType<DataTypeScale, void>::value) {
+            // A single AIV receives the full ND tile. Reserve it so Fixpipe can overlap the previous MTE3 store.
+            if (AscendC::GetTaskRation() == 1) {
+                const uint64_t inputBytes = static_cast<uint64_t>(params_->baseM) * params_->baseN * sizeof(DataTypeIn);
+                gluResUbOffset_ = Blaze::Gemm::Max(gluResUbOffset_, inputBytes);
+            }
+        }
         return;
     }
 
@@ -459,24 +469,24 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
                                quantScaleBlockOutputUbOffset_ + Constant::MAX_SINGLE_MN * sizeof(int8_t);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline void
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::UpdateGlobalAddr(const OutputOffsets& baseOffsets)
 {
     if ASCEND_IS_AIV {
         outputGmAddr_ = reinterpret_cast<__gm__ DataTypeOut*>(params_->yGmAddr) + baseOffsets.yOffset;
-        if constexpr (!DIRECT_BF16_OUTPUT) {
+        if constexpr (!DIRECT_OUTPUT) {
             quantScaleGmAddr_ = reinterpret_cast<__gm__ int8_t*>(params_->yScaleGmAddr) + baseOffsets.yScaleOffset;
         }
     }
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline void
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::UpdateNextProblem(const ProblemShape& problemShape)
 {
     n_ = asc::te::get<Blaze::Gemm::MNK_N>(problemShape);
@@ -484,10 +494,10 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16
               Blaze::Gemm::MXFP_MULTI_BASE_SIZE;
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline void
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::operator()(const BlockShape& blockShape, const OutputOffsets& outputOffsets)
 {
     if ASCEND_IS_AIC {
@@ -527,7 +537,7 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16
 
     int64_t yOffset = outputOffsets.yOffset + static_cast<int64_t>(mOffset) * n_;
     int64_t yScaleOffset{0};
-    if constexpr (!DIRECT_BF16_OUTPUT) {
+    if constexpr (!DIRECT_OUTPUT) {
         ComputeMxQuant(static_cast<uint16_t>(singleMInVec));
         yScaleOffset = outputOffsets.yScaleOffset + static_cast<int64_t>(mOffset) * scaleN_;
         TransMxScaleLayout(static_cast<uint16_t>(singleMInVec), static_cast<uint16_t>(scaleBlockN_));
@@ -536,17 +546,17 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
     CopyOutputFromUb2Gm(static_cast<uint64_t>(singleMInVec), yOffset);
-    if constexpr (!DIRECT_BF16_OUTPUT) {
+    if constexpr (!DIRECT_OUTPUT) {
         CopyScaleFromUb2Gm(static_cast<uint64_t>(singleMInVec), yScaleOffset);
     }
 
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline void
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::CopyOutputFromUb2Gm(uint64_t blockCount, int64_t gmOffset)
 {
     int64_t nValid;
@@ -560,7 +570,7 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16
     auto ubLayout = Gemm::MakeNDExtLayout(static_cast<int64_t>(blockCount), nValid, nUbAligned);
     auto gmLayout = Gemm::MakeNDExtLayout(static_cast<int64_t>(blockCount), nValid, gmRowPitch);
     auto copyUB2GM = asc::te::make_copy(asc::te::copy_ub_to_gm{});
-    if constexpr (DIRECT_BF16_OUTPUT) {
+    if constexpr (DIRECT_OUTPUT) {
         auto outUb = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, DataTypeOut>(gluResUbOffset_),
                                           ubLayout);
         auto outGm = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(outputGmAddr_ + gmOffset),
@@ -577,10 +587,10 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16
     }
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline void
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::CopyScaleFromUb2Gm(uint64_t blockCount, int64_t gmOffset)
 {
     int64_t blockScaleN = static_cast<int64_t>(
@@ -604,10 +614,10 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16
     asc::te::copy(copyUB2GM, outGm, outUb);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline void
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::TransMxScaleLayout(uint16_t mSize, uint16_t scaleBlockN)
 {
     auto srcLayout = Gemm::MakeNDExtLayout<int8_t>(static_cast<int64_t>(mSize), static_cast<int64_t>(scaleBlockN),
@@ -630,9 +640,9 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16
     }
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
-__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_,
+__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
                                                   EnableSmoothScale_, A8W4V3Fast_>::CopySmoothScaleToUb()
 {
     auto layout = Gemm::MakeNDExtLayout(1L, static_cast<int64_t>(singleN_),
@@ -648,9 +658,9 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
-__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_,
+__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
                                                   EnableSmoothScale_, A8W4V3Fast_>::ComputeSwiglu(uint16_t mSize)
 {
     if constexpr (A8W4_V3_FAST) {
@@ -675,8 +685,28 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
         return;
     }
 
+    if constexpr (DIRECT_OUTPUT && AscendC::IsSameType<DataTypeScale, void>::value) {
+        // One or two full FP32 vectors per branch. Keep partial vectors and legacy modes on the masked loop.
+        constexpr uint32_t FP32_LANES = asc_get_vf_len() / sizeof(DataTypeIn);
+        constexpr uint32_t SPLIT_SWIGLU_MODE = 2;
+        if (params_->swigluMode == SPLIT_SWIGLU_MODE && (singleN_ == FP32_LANES || singleN_ == 2U * FP32_LANES)) {
+            ComputeSwigluTile<true>(mSize);
+            return;
+        }
+    }
+    ComputeSwigluTile<false>(mSize);
+}
+
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
+          bool EnableSmoothScale_, bool A8W4V3Fast_>
+template <bool FlattenRows>
+__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
+                                                  EnableSmoothScale_, A8W4V3Fast_>::ComputeSwigluTile(uint16_t mSize)
+{
     __ubuf__ DataTypeIn* swishInputUbAddr = GetUbAddr<DataTypeIn>(0);
-    __ubuf__ bfloat16_t* gluResAddr = GetUbAddr<bfloat16_t>(gluResUbOffset_);
+    // MX quantization always consumes a BF16 intermediate. Direct output rounds only once.
+    using GluType = AscendC::Std::conditional_t<DIRECT_OUTPUT, DataTypeOut, bfloat16_t>;
+    __ubuf__ GluType* gluResAddr = GetUbAddr<GluType>(gluResUbOffset_);
 
     constexpr uint16_t sizePerRepeat = asc_get_vf_len() / sizeof(DataTypeIn);
     const uint16_t oneRowRepeatTimes = Blaze::Gemm::CeilDiv(static_cast<uint64_t>(singleN_),
@@ -689,38 +719,49 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
     const float scalarOne = Constant::SIGMOID_DENOMINATOR_OFFSET;
 
     // Zero-initialize gluRes when N tail (non-64-aligned)
-    if (__builtin_expect((singleN_ % Constant::MX_QUANT_COMPUTE_ALIGN) != 0, 0)) {
+    if (!FlattenRows && __builtin_expect((singleN_ % Constant::MX_QUANT_COMPUTE_ALIGN) != 0, 0)) {
         __VEC_SCOPE__
         {
-            AscendC::Reg::RegTensor<bfloat16_t> zeroReg;
-            AscendC::Reg::Duplicate(zeroReg, static_cast<bfloat16_t>(0));
-            constexpr uint32_t bf16Vl = asc_get_vf_len() / sizeof(bfloat16_t);
+            AscendC::Reg::RegTensor<GluType> zeroReg;
+            AscendC::Reg::Duplicate(zeroReg, static_cast<GluType>(0));
+            constexpr uint32_t GLU_LANES = asc_get_vf_len() / sizeof(GluType);
             uint32_t remainingElements = static_cast<uint32_t>(mSize) * nDstUbAligned64;
             uint32_t zeroOffset = 0;
             while (remainingElements > 0) {
-                AscendC::Reg::MaskReg zeroMask = AscendC::Reg::UpdateMask<bfloat16_t>(remainingElements);
-                AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_NORM_B16>(gluResAddr + zeroOffset,
-                                                                                           zeroReg, zeroMask);
-                zeroOffset += bf16Vl;
+                AscendC::Reg::MaskReg zeroMask = AscendC::Reg::UpdateMask<GluType>(remainingElements);
+                AscendC::Reg::DataCopy<GluType, AscendC::Reg::StoreDist::DIST_NORM_B16>(gluResAddr + zeroOffset,
+                                                                                        zeroReg, zeroMask);
+                zeroOffset += GLU_LANES;
             }
         }
     }
 
+    const uint16_t rows = FlattenRows ? 1 : mSize;
+    const uint16_t repeats = FlattenRows ? mSize * oneRowRepeatTimes : oneRowRepeatTimes;
     __VEC_SCOPE__
     {
-        for (uint16_t mIdx = 0; mIdx < mSize; mIdx++) {
+        for (uint16_t mIdx = 0; mIdx < rows; mIdx++) {
             uint32_t elementNum = singleN_;
             AscendC::Reg::MaskReg mask;
-            for (uint16_t vfBlockIdx = 0; vfBlockIdx < oneRowRepeatTimes; vfBlockIdx++) {
-                mask = AscendC::Reg::UpdateMask<DataTypeIn>(elementNum);
+            if constexpr (FlattenRows) {
+                mask = AscendC::Reg::CreateMask<DataTypeIn>();
+            }
+            for (uint16_t vfBlockIdx = 0; vfBlockIdx < repeats; vfBlockIdx++) {
+                if constexpr (!FlattenRows) {
+                    mask = AscendC::Reg::UpdateMask<DataTypeIn>(elementNum);
+                }
 
-                AscendC::Reg::RegTensor<bfloat16_t> verg7;
+                AscendC::Reg::RegTensor<GluType> verg7;
                 AscendC::Reg::RegTensor<float> swishInput, gateInput;
                 AscendC::Reg::RegTensor<float> verg1, verg2, verg3, verg4, verg6, swishOutput;
 
-                const uint32_t l0cOutOffset = mIdx * concatNSrcUbAligned + vfBlockIdx * sizePerRepeat;
-                const uint32_t firstOffset = l0cOutOffset;
-                const uint32_t secondOffset = l0cOutOffset + nSrcUbAligned;
+                uint32_t firstOffset = mIdx * concatNSrcUbAligned + vfBlockIdx * sizePerRepeat;
+                if constexpr (FlattenRows) {
+                    // Each input row stores [act, gate]. Skip the gate vectors of all preceding rows.
+                    const uint32_t rowStart = vfBlockIdx & ~(oneRowRepeatTimes - 1U);
+                    firstOffset = (vfBlockIdx + rowStart) * sizePerRepeat;
+                }
+                const uint32_t secondOffset = firstOffset + nSrcUbAligned;
                 // Mode 2 fixes the first N half as activation and the second N half as gate.
                 AscendC::Reg::DataCopy(swishInput, swishInputUbAddr + firstOffset);
                 AscendC::Reg::DataCopy(gateInput, swishInputUbAddr + secondOffset);
@@ -729,7 +770,7 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
                     AscendC::Reg::Muls(gateInput, gateInput, params_->inputScale, mask);
                 }
 
-                if (params_->swigluMode == 0) {
+                if (!FlattenRows && params_->swigluMode == 0) {
                     // Legacy V2: act / (1 + exp(-act)) * gate.
                     AscendC::Reg::Muls(verg2, swishInput, -scalarOne, mask);
                     AscendC::Reg::Exp(verg3, verg2, mask);
@@ -759,19 +800,19 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
                     }
                 }
 
-                AscendC::Reg::Cast<bfloat16_t, float, CT_FP32_TO_BF16>(verg7, verg6, mask);
+                AscendC::Reg::Cast<GluType, float, CT_SWIGLU_FP32_TO_16>(verg7, verg6, mask);
 
                 uint32_t dstUbOffset = mIdx * nDstUbAligned64 + vfBlockIdx * sizePerRepeat;
-                AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::StoreDist::DIST_PACK_B32>(gluResAddr + dstUbOffset,
-                                                                                           verg7, mask);
+                AscendC::Reg::DataCopy<GluType, AscendC::Reg::StoreDist::DIST_PACK_B32>(gluResAddr + dstUbOffset, verg7,
+                                                                                        mask);
             }
         }
     }
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
-__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_,
+__aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_,
                                                   EnableSmoothScale_, A8W4V3Fast_>::ComputeMxQuant(uint16_t mSize)
 {
     const uint32_t nDstUbAligned64 = Blaze::Gemm::Align64(static_cast<uint64_t>(singleN_));
@@ -811,10 +852,10 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
     mx.Quantize(gluResTensor, reciprocalTensor, yTensor, totalDataInUb);
 }
 
-template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectBf16Output_,
+template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
           bool EnableSmoothScale_, bool A8W4V3Fast_>
 __aicore__ inline void
-BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectBf16Output_, EnableSmoothScale_,
+BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::RunA8w4V3Output(uint32_t rows, int64_t yOffset, int64_t yScaleOffset)
 {
     const uint32_t rowPitch = static_cast<uint32_t>(Blaze::Gemm::Align64(static_cast<uint64_t>(singleN_)));

@@ -4,9 +4,10 @@
 
 ## 功能说明
 
-`BlockEpilogueSwigluMxQuant` 在 AIV 上读取 AIC 通过 DualDst Fixpipe 写入 UB 的两路 FP32 矩阵乘
-结果，执行 SwiGLU、转换为 bf16、按 N 轴每 32 个元素生成一个 E8M0 scale，并
-输出 MXFP8 `y` 与 `yScale`。一个 AIC 对应两个 AIV，两个 AIV 沿 M 轴分工。
+`BlockEpilogueSwigluMxQuant` 在 AIV 上读取 AIC 通过 Fixpipe 写入 UB 的两路 FP32 矩阵乘结果，执行 SwiGLU。
+
+- 非量化 GMM 支持单 AIV 处理完整块或双 AIV 沿 M 分工。结果直接转为 FP16 或 BF16 写入 `y`，不生成 scale。
+- MX 量化输出路径将激活值转为 BF16，按 N 轴每 32 个元素生成一个 E8M0 scale，输出 MXFP8 `y` 与 `yScale`。
 
 输入 UB 的逻辑布局为 `[M, 2*N]`，前 `N` 列为激活分支 left，后 `N` 列为右分支 right；
 输出布局为 `[M, N]`。可选的 expert smooth 在 FP32 SwiGLU 后、BF16RNE 前相乘。
@@ -21,26 +22,30 @@
   `min(left, clampLimit) / (1 + exp(-gluAlpha * min(left, clampLimit)))`
   再乘 `clamp(right, -clampLimit, clampLimit) + gluBias`。
 
-V3 接口仅支持 mode 2；mode 0 仅供 V2 内部兼容使用。
+非量化 GroupedMatmulActivation 和 V3 接口均使用 mode 2。mode 0 供 V2 内部兼容使用。
 
 ## 模板参数
 
 ```cpp
 template <typename DataTypeOut_, typename DataTypeIn_ = float,
           typename DataTypeScale_ = fp8_e8m0_t,
-          bool DirectBf16Output_ = false, bool EnableSmoothScale_ = false,
+          bool DirectOutput_ = false, bool EnableSmoothScale_ = false,
           bool A8W4V3Fast_ = false>
 class BlockEpilogueSwigluMxQuant;
 ```
 
-`DataTypeOut_` 为量化输出类型（`fp8_e4m3fn_t` 或 `fp8_e5m2_t`）；
-`DataTypeIn_` 为矩阵乘中间结果类型，当前为 `float`；
-`DataTypeScale_` 为输出 scale 类型，当前为 `fp8_e8m0_t`。
+`DataTypeIn_` 为 FP32 矩阵乘中间结果类型 `float`。第四参数 `DirectOutput_=true` 时跳过 MX 量化和 `yScale` 写回。第三参数还决定非量化直出的 UB 布局，组装时需区分以下场景。
 
-第四参数 `DirectBf16Output_` 保留默认 false；为 true 时要求 BF16 输出，跳过 MX
-量化和 yScale 写回。第五参数 `EnableSmoothScale_` 默认为 false，旧实例行为不变。
-为 true 时启用激活前的 inputScale 恢复及可选 expert smooth；不能与
-`DirectBf16Output_=true` 组合。MX A8W4 融合路径使用
+| 场景 | `DataTypeOut_` | `DataTypeScale_` | `DirectOutput_` |
+|---|---|---|---|
+| 非量化 GMM + SwiGLU | `half` 或 `bfloat16_t`，与 X 和 Weight 一致 | **`void`** | `true` |
+| 既有 QGMM BF16 直出 | `bfloat16_t` | `fp8_e8m0_t` | `true` |
+| MXFP8 输出 | `fp8_e4m3fn_t` 或 `fp8_e5m2_t` | `fp8_e8m0_t` | `false` |
+
+非量化组合需显式实例化 `BlockEpilogueSwigluMxQuant<T, float, void, true>`。沿用量化直出类型会遗漏单 AIV 大块的 UB 预留。`KernelGroupedMmadNoQuant` 的 SwiGLU 组合会在编译期拒绝该用法。
+
+第五参数 `EnableSmoothScale_` 默认为 false。为 true 时启用激活前的 inputScale 恢复及可选 expert smooth，不能与
+`DirectOutput_=true` 组合。MX A8W4 融合路径使用
 `<fp8_e4m3fn_t,float,fp8_e8m0_t,false,true,true>`。
 第六参数`A8W4V3Fast_`仅由新V3 A8W4路径显式开启，启用独立UB布局、输出双缓冲、smooth缓存及合并量化步骤；默认false的全量化调用保持原路径。
 
@@ -66,14 +71,14 @@ struct Params {
 
 | 参数 | 说明 |
 | --- | --- |
-| `yGmAddr` | MXFP8 输出 GM 地址，必须非空 |
-| `yScaleGmAddr` | E8M0 输出 scale GM 地址，必须非空 |
-| `baseM/baseN` | 与 Kernel tiling 保持一致的兼容字段 |
-| `swigluMode` | 共享组件内部支持 V2 mode 0 与 V3 mode 2；V3 必须为 2 |
+| `yGmAddr` | Y 的 GM 地址，必须非空 |
+| `yScaleGmAddr` | MX 量化输出必须提供 E8M0 地址。非量化直出填 `nullptr` |
+| `baseM/baseN` | 非量化直出必须传完整的 `mmParams.mL1/nL1`，两者均为正。禁止使用默认零值、半宽、分给单个 AIV 的行数或尾块实际尺寸。量化组合保持原约定 |
+| `swigluMode` | 非量化 GroupedMatmulActivation 和 V3 填 2。V2 兼容 mode 0 |
 | `clampLimit` | mode 2 裁剪上限；V3 要求有限且大于 0 |
 | `gluAlpha` | mode 2 sigmoid 输入缩放系数；V3 要求为有限 float |
 | `gluBias` | mode 2 gate 偏置；V3 要求为有限 float |
-| `scaleAlg` | V3 公开 0（OCP）或 1（cuBLAS） |
+| `scaleAlg` | 非量化直出填 0 占位。V3 公开 0（OCP）或 1（cuBLAS） |
 | `dstTypeMax` | V3 MXFP8 固定为 0；当前 V3 计算不使用其他值 |
 | `smoothScaleGmAddr` | 尾部新增，可选 FP32 `[E,NOut]` 地址；启用 smooth 模板后读取，空地址等价全 1 |
 | `inputScale` | 尾部新增，默认 1；启用 smooth 模板时在激活前乘左右两分支，MX A8W4 新 Kernel 内部自动设置局部值为 64 |
@@ -90,7 +95,7 @@ FP32 SwiGLU 结果乘 expert/channel smooth 后才转为 BF16RNE，不可先舍�
 `OutputOffsets` 的 `yOffset` 和 `yScaleOffset` 分别是对应输出中的元素偏移，
 用于定位当前 group 和 tile 的写回位置。
 
-本 Block 复用 [Tile::MxQuant](../tile/arch35/mx_quant.md) 的 `GroupMaxExp`、
+MX 量化输出路径复用 [Tile::MxQuant](../tile/arch35/mx_quant.md) 的 `GroupMaxExp`、
 `GenScale`、`Quantize` 和 `TransScaleLayout`，只选择 OCP 或 cuBLAS 算法，
 没有动态 dtype range 分支。调用方必须校验 `scaleAlg=0/1` 和 `dstTypeMax=0`，
 不能把共享 Tile 的 `DYN_DTYPE_RANGE` 能力作为 V3 WeightNZ 的公开能力。
@@ -103,9 +108,9 @@ FP32 SwiGLU 结果乘 expert/channel smooth 后才转为 BF16RNE，不可先舍�
 | --- | --- |
 | L0C→UB 输入 | 逻辑 `[blockM, 2*blockN]`，两个 N 半区连续 |
 | y | `[M, NOut]`，当前 tile 仅写有效 `blockM*blockN` |
-| yScale | `[M, ceil(NOut/64), 2]` |
-| 激活中间值 | bf16，单行按 `Align64(blockN)` 存放 |
-| 每行有效 scale | `ceil(blockN/32)`，按 32B 行块写回 |
+| yScale（仅 MX 量化输出） | `[M, ceil(NOut/64), 2]` |
+| 激活结果 | 直出使用输出类型，MX 量化前使用 BF16。UB 单行按 `Align64(blockN)` 存放 |
+| 每行有效 scale（仅 MX 量化输出） | `ceil(blockN/32)`，按 32B 行块写回 |
 
 Split-M Fixpipe 要求复制行数为偶数。组件会为奇数 M tile 创建偶数行的 UB
 视图，AIV 仍按原始逻辑行数计算并忽略 padding 行。
@@ -163,7 +168,7 @@ void SetSmoothScaleOffset(int64_t offset);
 void operator()(const BlockShape& blockShape, const OutputOffsets& outputOffsets);
 ```
 
-执行当前 tile 的 SwiGLU、MX 量化、scale 布局转换和 GM 写回。
+执行当前 tile 的 SwiGLU 并写回 GM。仅 MX 量化输出执行量化与 scale 布局转换。
 
 `operator()` 返回后，由所属 Kernel 完成输入 UB 复用通知，零行 AIV 也遵循此流程。
 既有 QBMM 路径执行 `NotifyCube()`，详见 [QBMM Kernel 同步约定](../../gemm/kernel/kernel_qbmm_mx_activation_quant.md#输入-ub-复用通知的所有权)。
@@ -171,6 +176,21 @@ void operator()(const BlockShape& blockShape, const OutputOffsets& outputOffsets
 输出与 scale 的搬出由本组件的流水事件保护。
 
 ## 资源与校验边界
+
+### 非量化直出的 UB 容量
+
+外层组装示例见 [非量化 SwiGLU 的后处理组装](../../gemm/kernel/kernel_grouped_matmul.md#非量化-swiglu-的后处理组装)。使用单 UB 槽时，上一块的输出搬运可能与下一块的 Fixpipe 输入重叠执行，两个区域必须分开。以下容量均为每个 AIV 的字节数，按最大分块预留。
+
+| 项目 | 单 AIV | 双 AIV |
+|---|---|---|
+| 最大处理行数 `R` | `baseM` | `ceil(baseM/2)` |
+| FP32 输入区 | `R * baseN * 4` | `R * baseN * 4`，须不超过 128 KiB |
+| 输出起始偏移 | `max(128 KiB, baseM * baseN * 4)` | 128 KiB |
+| FP16/BF16 输出预留 | `R * Align64(baseN/2) * 2` | `R * Align64(baseN/2) * 2` |
+
+例如 `baseM=256, baseN=256` 时，单 AIV 输入占 256 KiB，输出占 64 KiB，共需 320 KiB。双 AIV 每个输入占 128 KiB，输出占 32 KiB，共需 160 KiB。Host 需确认输入对齐、输出起始偏移加输出预留不超过可用 UB。Kernel 的尺寸一致性检查无法代替硬件容量校验。独立调用本组件时也应在 `Init` 前完成上述检查，并保证 `Params` 在调用期间有效。
+
+### MX 量化输出
 
 每个输入半区最多预留 `64*256` 个 float 元素；tiling 必须保证每个 AIV
 负责的 `M*Align64(N)` 不超过该容量。smooth 行缓冲从 `246 * 1024` 字节处开始，
