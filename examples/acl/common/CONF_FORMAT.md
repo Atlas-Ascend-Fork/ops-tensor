@@ -13,21 +13,25 @@
 
 ```ini
 [scripts]
-# 以下两行为可选配置，默认值即 gen_data.py / verify_result.py
+# 可选，默认 gen_data.py
 gen_data=gen_data.py
+# 可选，默认 verify_result.py
 verify=verify_result.py
 
 [gen_data]
 params=...
-# bool_flags=... （可选）
+# 可选
+bool_flags=...
 
 [kernel]
 params=...
-# bool_flags=... （可选）
+# 可选
+bool_flags=...
 
 [verify]
 params=...
-# bool_flags=... （可选）
+# 可选
+bool_flags=...
 ```
 
 | Section | 用途 |
@@ -97,9 +101,9 @@ params=$OUTPUT_DIR/golden_c.bin,$OUTPUT_DIR/npu_out.bin
 
 对于 `$OUTPUT_DIR/golden_c.bin`，结果为 `examples/{op}/{example}/output/golden_c.bin`。
 
-### 5. 字面量字符串 (`="value"`)
+### 5. 字面量字符串 (`=value`)
 
-传递硬编码的字面量字符串，不来自 CSV 或运行时。
+传递 `=` 后的原始字符串，不来自 CSV 或运行时。无需添加引号；引号会作为字面量本身传递给子进程。
 
 ```ini
 params==golden.bin
@@ -121,7 +125,7 @@ bool_flags=++trans-a:transA,++hf32:hf32
 
 ## 约束
 
-1. **列存在性**：`params` 和 `bool_flags` 中引用的所有列名必须存在于 CSV 表头中，运行时令牌（`$OUTPUT_DIR`、`$INPUT_DIR` 等）和字面量字符串（`="value"`）除外。
+1. **列存在性**：`params` 和 `bool_flags` 中引用的所有列名必须存在于 CSV 表头中，运行时令牌（`$OUTPUT_DIR`、`$INPUT_DIR` 等）和字面量字符串（`=value`）除外。
 2. **顺序敏感**：`params` 中的位置参数按出现顺序传递。
 3. **必填字段**：每个 section 必须有 `params` 字段。`bool_flags` 为可选。
 4. **可用运行时令牌**：`$OUTPUT_DIR`（{example}/output/）、`$INPUT_DIR`（{example}/input/）。

@@ -33,6 +33,8 @@ Param entry syntax (comma-separated within each field):
     "--flag:column_name"    flag arg: appends "--flag {csv_value}"
     "++flag:column_name"    boolean flag: appends "--flag" only if CSV value is true
     "$OUTPUT_DIR"           runtime token: injected by run_case.py
+    "$TOKEN/path"           runtime token plus a path suffix (e.g. $OUTPUT_DIR/file.bin)
+    `=literal`              literal string: quotes are preserved verbatim
 
 Usage:
     python3 run_case.py <executable> <csv_file> <result_file> <conf_file> [options]
@@ -89,7 +91,7 @@ def resolve_value(spec, row, runtime_vars):
         column_name           → CSV value as-is
         $TOKEN                → runtime value (e.g. $OUTPUT_DIR)
         $TOKEN/path           → runtime value with path suffix (e.g. $OUTPUT_DIR/file.bin)
-        ="literal"            → literal string
+        =literal              → literal string
     """
     if spec.startswith("="):
         return spec[1:]
@@ -123,7 +125,7 @@ def build_args(entries, row, runtime_vars):
         column_name           → positional arg: CSV value
         $TOKEN                → positional arg: runtime value
         $TOKEN/path           → positional arg: runtime value + path
-        ="literal"            → positional arg: literal string
+        =literal              → positional arg: literal string
         --flag:spec           → flag arg: --flag {resolved_value}
         ++flag:column         → boolean flag: --flag only if CSV value is "true"
     """

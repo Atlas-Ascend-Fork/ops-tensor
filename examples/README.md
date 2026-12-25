@@ -262,20 +262,26 @@ mat_mul_basic_weightNz,128,512,128,0,float16,false,false,false,ND,NZ
 
 ```ini
 [scripts]
-gen_data=gen_data.py           # 可选，默认 gen_data.py
-verify=verify_result.py        # 可选，默认 verify_result.py
+# 可选，默认 gen_data.py
+gen_data=gen_data.py
+# 可选，默认 verify_result.py
+verify=verify_result.py
 
 [gen_data]
-params=...                     # 逗号分隔的参数条目
-bool_flags=...                 # 可选，布尔 flag
+# 逗号分隔的参数条目
+params=...
+# 可选，布尔 flag
+bool_flags=...
 
 [kernel]
 params=...
-bool_flags=...                 # 可选
+# 可选
+bool_flags=...
 
 [verify]
 params=...
-bool_flags=...                 # 可选
+# 可选
+bool_flags=...
 ```
 
 | Section        | 用途                                                                                   |
