@@ -26,7 +26,7 @@ Scheduler 不依赖 `GetBlockIdx()`，便于独立验证其调度策略。
 - Kernel 根据运行时 `validN` 计算 `baseT/totalWorkUnits`，Scheduler 不再修改切分参数；
 - Scheduler 按连续区间把 block 近似均分给各逻辑核；
 - Scheduler 根据 `baseT/baseS/sTileNum` 生成每个 `BlockInfo`；
-- Scheduler 根据 `GetTaskRation()` 把一个 block 的 S 行近似均分给同组 AIV。
+- Scheduler 根据 `asc_get_sub_block_num()` 与 `asc_get_sub_block_id()` 把一个 block 的 S 行近似均分给同组 AIV。
 
 `GetNextBlock()` 返回：
 
