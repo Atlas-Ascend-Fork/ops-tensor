@@ -128,26 +128,40 @@ EOF
 
 # ── Argument Parsing ─────────────────────────────────────────────────────────
 # Strict: only --key=value forms. No positional args, no --case path (space).
+require_nonempty_eq_arg() {
+    local opt="$1"
+    local val="$2"
+    if [[ -z "$val" ]]; then
+        log_error "${opt}= requires a non-empty value"
+        exit 1
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ops=*)
             OPS_NAME="${1#*=}"
+            require_nonempty_eq_arg "--ops" "$OPS_NAME"
             shift
             ;;
         --target=*)
             TARGET="${1#*=}"
+            require_nonempty_eq_arg "--target" "$TARGET"
             shift
             ;;
         --case=*)
             CASE_FILE="${1#*=}"
+            require_nonempty_eq_arg "--case" "$CASE_FILE"
             shift
             ;;
         --ti=*)
             TI_ARG="${1#*=}"
+            require_nonempty_eq_arg "--ti" "$TI_ARG"
             shift
             ;;
         --soc=*)
             SOC="${1#*=}"
+            require_nonempty_eq_arg "--soc" "$SOC"
             shift
             ;;
         --skip-build)
@@ -176,6 +190,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --jobs=*)
             JOBS="${1#*=}"
+            require_nonempty_eq_arg "--jobs" "$JOBS"
             shift
             ;;
         -h|--help)
@@ -198,13 +213,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ── Job Count Validation ─────────────────────────────────────────────────────
-if [[ -n "$JOBS" && ! "$JOBS" =~ ^[0-9]+$ ]]; then
-    log_error "Invalid parallel job count: '${JOBS}' (expected a positive integer, e.g. -j8)"
-    exit 1
-fi
-if [[ "$JOBS" == "0" ]]; then
-    log_error "Parallel job count must be >= 1 (got -j0)"
-    exit 1
+if [[ -n "$JOBS" ]]; then
+    if [[ ! "$JOBS" =~ ^0*[1-9][0-9]*$ ]]; then
+        log_error "Invalid parallel job count: '${JOBS}' (expected a positive integer, e.g. -j8)"
+        exit 1
+    fi
+    JOBS="${JOBS#"${JOBS%%[!0]*}"}"
 fi
 
 # ── Multi-value Validation ──────────────────────────────────────────────────
