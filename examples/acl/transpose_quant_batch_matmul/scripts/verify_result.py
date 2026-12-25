@@ -6,7 +6,7 @@
 
 """Verify transpose quantized batch matmul MX results.
 
-Reads the NPU output .bin file and checks it is non-zero and finite
+Reads the NPU output .bin file and checks its size and that all values are finite
 (since the example uses random input data, we verify structural correctness
 rather than exact numerical matching).
 """
@@ -51,6 +51,12 @@ def main():
         exit(1)
 
     result = np.fromfile(out_path, dtype=np_dtype)
+    if args.dtype == "bfloat16":
+        # BF16 is stored as raw uint16 bits, not integer-valued output.
+        result = (result.astype(np.uint32) << 16).view(np.float32)
+    if not np.all(np.isfinite(result)):
+        print("FAIL: output contains non-finite values")
+        exit(1)
     print(f"PASS: output size={actual_size} bytes, elements={len(result)}")
 
 
