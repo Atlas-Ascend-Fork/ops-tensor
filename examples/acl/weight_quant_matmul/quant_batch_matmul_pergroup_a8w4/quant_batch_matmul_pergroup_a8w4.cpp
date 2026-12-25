@@ -33,16 +33,16 @@
 #include "blaze/gemm/kernel/kernel_wqmm_mix_pergroup.h"
 #include "blaze/gemm/utils/layout_utils.h"
 
-#define ACL_CHECK(expr)                                                                                               \
-    do {                                                                                                              \
-        const aclError aclCheckResult = (expr);                                                                       \
-        if (aclCheckResult != ACL_SUCCESS) {                                                                          \
-            std::cerr << "ACL call failed: " << #expr << ", error " << static_cast<int>(aclCheckResult) << std::endl; \
-            std::exit(1);                                                                                             \
-        }                                                                                                             \
-    } while (0)
-
 namespace {
+
+bool CheckAcl(aclError result, const char* operation)
+{
+    if (result != ACL_SUCCESS) {
+        std::cerr << "ACL call failed: " << operation << ", error " << static_cast<int>(result) << std::endl;
+        return false;
+    }
+    return true;
+}
 
 constexpr int64_t SINGLE_CORE_TILE_M = 32;
 constexpr int64_t SINGLE_CORE_TILE_N = 64;
@@ -181,13 +181,15 @@ class DeviceBuffer {
 public:
     explicit DeviceBuffer(size_t size) : size_(size)
     {
-        ACL_CHECK(aclrtMalloc(reinterpret_cast<void**>(&data_), size_, ACL_MEM_MALLOC_HUGE_FIRST));
+        if (!CheckAcl(aclrtMalloc(reinterpret_cast<void**>(&data_), size_, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc")) {
+            data_ = nullptr;
+        }
     }
 
     ~DeviceBuffer()
     {
         if (data_ != nullptr) {
-            static_cast<void>(aclrtFree(data_));
+            CheckAcl(aclrtFree(data_), "aclrtFree");
         }
     }
 
@@ -196,26 +198,42 @@ public:
 
     uint8_t* Get() const { return data_; }
 
-    void CopyFromFile(const std::string& path, size_t expectedSize) const
-    {
-        std::vector<uint8_t> host(expectedSize);
-        FILE* file = std::fopen(path.c_str(), "rb");
-        if (file == nullptr || std::fread(host.data(), 1U, expectedSize, file) != expectedSize) {
-            std::cerr << "unexpected input file size: " << path << std::endl;
-            std::exit(1);
-        }
-        std::fclose(file);
-        ACL_CHECK(aclrtMemcpy(data_, size_, host.data(), expectedSize, ACL_MEMCPY_HOST_TO_DEVICE));
-    }
-
-    std::vector<uint8_t> CopyToHost() const
+    bool CopyFromFile(const std::string& path) const
     {
         std::vector<uint8_t> host(size_);
-        ACL_CHECK(aclrtMemcpy(host.data(), size_, data_, size_, ACL_MEMCPY_DEVICE_TO_HOST));
-        return host;
+        FILE* file = std::fopen(path.c_str(), "rb");
+        if (file == nullptr) {
+            std::cerr << "failed to open input file: " << path << std::endl;
+            return false;
+        }
+        const size_t bytesRead = std::fread(host.data(), 1U, size_, file);
+        if (std::fclose(file) != 0 || bytesRead != size_) {
+            std::cerr << "failed to read input: " << path << std::endl;
+            return false;
+        }
+        return CheckAcl(aclrtMemcpy(data_, size_, host.data(), size_, ACL_MEMCPY_HOST_TO_DEVICE), "aclrtMemcpy H2D");
     }
 
-    void Clear() const { ACL_CHECK(aclrtMemset(data_, size_, 0, size_)); }
+    bool CopyToFile(const std::string& path) const
+    {
+        std::vector<uint8_t> host(size_);
+        if (!CheckAcl(aclrtMemcpy(host.data(), size_, data_, size_, ACL_MEMCPY_DEVICE_TO_HOST), "aclrtMemcpy D2H")) {
+            return false;
+        }
+        FILE* file = std::fopen(path.c_str(), "wb");
+        if (file == nullptr) {
+            std::cerr << "failed to open output: " << path << std::endl;
+            return false;
+        }
+        const size_t bytesWritten = std::fwrite(host.data(), 1U, size_, file);
+        if (std::fclose(file) != 0 || bytesWritten != size_) {
+            std::cerr << "failed to write output: " << path << std::endl;
+            return false;
+        }
+        return true;
+    }
+
+    bool Clear() const { return CheckAcl(aclrtMemset(data_, size_, 0, size_), "aclrtMemset"); }
 
 private:
     uint8_t* data_{nullptr};
@@ -224,7 +242,7 @@ private:
 
 int64_t AlignUp(int64_t value, int64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
 
-int Run(const CliArgs& args)
+bool RunKernel(const CliArgs& args, aclrtStream stream)
 {
     const int64_t kGroupNum = (args.k + static_cast<int64_t>(GROUP_SIZE) - 1) / static_cast<int64_t>(GROUP_SIZE);
     size_t x1Bytes = static_cast<size_t>(args.m * args.k);
@@ -245,21 +263,19 @@ int Run(const CliArgs& args)
 
     const PergroupA8W4Tiling tiling = BuildTiling(args);
 
-    ACL_CHECK(aclInit(nullptr));
-    ACL_CHECK(aclrtSetDevice(0));
-    aclrtStream stream{nullptr};
-    ACL_CHECK(aclrtCreateStream(&stream));
-
     DeviceBuffer x1(x1Bytes);
     DeviceBuffer x2(x2Bytes);
     DeviceBuffer x2Scale(x2ScaleBytes);
     DeviceBuffer yScale(yScaleBytes);
     DeviceBuffer y(yBytes);
-    x1.CopyFromFile(args.dataDir + "/input_a.bin", x1Bytes);
-    x2.CopyFromFile(args.dataDir + "/input_b.bin", x2Bytes);
-    x2Scale.CopyFromFile(args.dataDir + "/scale_b.bin", x2ScaleBytes);
-    yScale.CopyFromFile(args.dataDir + "/y_scale.bin", yScaleBytes);
-    y.Clear();
+    if (!x1.Get() || !x2.Get() || !x2Scale.Get() || !yScale.Get() || !y.Get()) {
+        return false;
+    }
+    if (!x1.CopyFromFile(args.dataDir + "/input_a.bin") || !x2.CopyFromFile(args.dataDir + "/input_b.bin") ||
+        !x2Scale.CopyFromFile(args.dataDir + "/scale_b.bin") || !yScale.CopyFromFile(args.dataDir + "/y_scale.bin") ||
+        !y.Clear()) {
+        return false;
+    }
 
     if (args.weightNz) {
         QuantBatchMatmulPergroupA8W4Kernel<true>
@@ -268,18 +284,26 @@ int Run(const CliArgs& args)
         QuantBatchMatmulPergroupA8W4Kernel<false>
             <<<1U, 0, stream>>>(x1.Get(), x2.Get(), x2Scale.Get(), yScale.Get(), y.Get(), tiling);
     }
-    ACL_CHECK(aclrtSynchronizeStream(stream));
-    ACL_CHECK(aclrtDestroyStream(stream));
+    return CheckAcl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream") && y.CopyToFile(args.outputPath);
+}
 
-    const std::vector<uint8_t> hostY = y.CopyToHost();
-    FILE* out = std::fopen(args.outputPath.c_str(), "wb");
-    if (out == nullptr || std::fwrite(hostY.data(), 1U, hostY.size(), out) != hostY.size()) {
-        std::cerr << "failed to write output: " << args.outputPath << std::endl;
+int Run(const CliArgs& args)
+{
+    if (!CheckAcl(aclInit(nullptr), "aclInit")) {
         return 1;
     }
-    std::fclose(out);
-    ACL_CHECK(aclrtResetDevice(0));
-    ACL_CHECK(aclFinalize());
+    bool success = false;
+    if (CheckAcl(aclrtSetDevice(0), "aclrtSetDevice")) {
+        aclrtStream stream{nullptr};
+        if (CheckAcl(aclrtCreateStream(&stream), "aclrtCreateStream")) {
+            success = RunKernel(args, stream);
+            success = CheckAcl(aclrtDestroyStream(stream), "aclrtDestroyStream") && success;
+        }
+        success = CheckAcl(aclrtResetDevice(0), "aclrtResetDevice") && success;
+    }
+    if (!CheckAcl(aclFinalize(), "aclFinalize") || !success) {
+        return 1;
+    }
     std::cout << "PASS: launched per-group A8W4 " << (args.weightNz ? "nz" : "nd") << " with shape [" << args.m << ", "
               << args.k << ", " << args.n << "]" << std::endl;
     return 0;
