@@ -118,6 +118,11 @@ static bool ParseCliArgs(int argc, const char** argv, CliArgs& args)
         std::fprintf(stderr, "Error: B dtype must be fp8_e4m3 or fp4_e2m1.\n");
         return false;
     }
+    if (args.aDtype != args.bDtype) {
+        std::fprintf(stderr, "Error: A dtype and B dtype must match (mixed %s and %s is not supported).\n",
+                     args.aDtype.c_str(), args.bDtype.c_str());
+        return false;
+    }
     if (args.cDtype != "float16" && args.cDtype != "bfloat16") {
         std::fprintf(stderr, "Error: C dtype must be float16 or bfloat16.\n");
         return false;
@@ -245,14 +250,16 @@ void LaunchByFullLoad(const CliArgs& args, const LaunchParams& launchParams)
     }
 }
 
-static void Run(const CliArgs& args)
+static bool Run(const CliArgs& args)
 {
     aclrtStream stream{nullptr};
     ACLDeviceGuard guard(stream);
 
     int64_t blockNum = GetAicCoreNum();
-    if (blockNum <= 0)
-        return;
+    if (blockNum <= 0) {
+        std::fprintf(stderr, "Error: failed to get valid AIC core count.\n");
+        return false;
+    }
 
     const uint64_t scaleK = static_cast<uint64_t>(CeilDiv(args.k, static_cast<int64_t>(MXFP_DIVISOR_SIZE))) *
                             (MXFP_DIVISOR_SIZE / GROUP_SIZE);
@@ -312,6 +319,14 @@ static void Run(const CliArgs& args)
         LaunchByFullLoad<fp8_e4m3fn_t, fp8_e4m3fn_t>(args, launchParams);
     } else if (args.aDtype == "fp4_e2m1" && args.bDtype == "fp4_e2m1") {
         LaunchByFullLoad<fp4x2_e2m1_t, fp4x2_e2m1_t>(args, launchParams);
+    } else {
+        std::fprintf(stderr, "Error: unsupported A/B dtype %s/%s.\n", args.aDtype.c_str(), args.bDtype.c_str());
+        ACL_CHECK(aclrtFree(deviceA));
+        ACL_CHECK(aclrtFree(deviceB));
+        ACL_CHECK(aclrtFree(deviceC));
+        ACL_CHECK(aclrtFree(deviceScaleA));
+        ACL_CHECK(aclrtFree(deviceScaleB));
+        return false;
     }
 
     ACL_CHECK(aclrtSynchronizeStream(stream));
@@ -323,6 +338,7 @@ static void Run(const CliArgs& args)
     ACL_CHECK(aclrtFree(deviceC));
     ACL_CHECK(aclrtFree(deviceScaleA));
     ACL_CHECK(aclrtFree(deviceScaleB));
+    return true;
 }
 
 int main(int argc, const char** argv)
@@ -330,6 +346,8 @@ int main(int argc, const char** argv)
     CliArgs args;
     if (!ParseCliArgs(argc, argv, args))
         return 1;
-    Run(args);
+    if (!Run(args)) {
+        return 1;
+    }
     return 0;
 }
