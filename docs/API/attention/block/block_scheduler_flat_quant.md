@@ -3,7 +3,7 @@
 
 ## 功能说明
 
-FlatQuant 调度器，按 Batch 维度切分任务。每个 Block 处理 `iterBatch` 个 Batch，支持尾块处理（当 Batch 总数不能被 `blockNum * iterBatch` 整除时）。与 Gemm 模块的调度器不同，FlatQuant 调度器不使用 Z 型扫描，而是按 Batch 维度线性切分。
+FlatQuant 调度器，按 ProblemShape 的第 4 维 Batch 迭代总数切分任务。每个 Block 处理 `iterBatch` 个迭代，支持尾块处理（当总迭代数不能被 `blockNum * iterBatch` 整除时）。与 Gemm 模块的调度器不同，FlatQuant 调度器不使用 Z 型扫描，而是按 Batch 维度线性切分。
 
 **继承自**：无（独立类）
 
@@ -11,7 +11,7 @@ FlatQuant 调度器，按 Batch 维度切分任务。每个 Block 处理 `iterBa
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| ProblemShape_ | `Shape<int64_t, int64_t, int64_t, int64_t>` | 问题规模 `(m, n, k, b)`，FlatQuant 中 k == n；b 存储在 B 位置表示 Batch 数量 |
+| ProblemShape_ | `Shape<int64_t, int64_t, int64_t, int64_t>` | 问题规模 `(m, n, k, batch)`；第 4 维 `batch`（索引 `MNK_B=3`）表示迭代总数，调度器不读取第 3 维 `k` |
 
 ## 类型别名
 
@@ -23,16 +23,17 @@ FlatQuant 调度器，按 Batch 维度切分任务。每个 Block 处理 `iterBa
 
 ## ProblemShape 语义
 
-FlatQuant 中 ProblemShape `(m, n, k, b)`（k == n）的语义与 Gemm 不同：
-- **m**：M 轴尺寸（A 矩阵行数；P1 变换矩阵为 `(m, m)`）
-- **n**：N 轴尺寸（P2 变换矩阵为 `(n, n)`），同时作为 kL1（L1 K 轴，`kL1_ = n_`）
-- **k**（K 位置，`MNK_K`）：矩阵乘 K 维，FlatQuant 中 k == n（P2 为 n×n 矩阵）；调度器不读取该维度
-- **b**（B 位置，通过 `MNK_B` 获取）：Batch 数量，调度器按此维度切分
+FlatQuant 中 ProblemShape `(m, n, k, b)` 的语义与 Gemm 不同：
+
+- **m**：M 轴尺寸（A 矩阵行数，P1 变换矩阵为 `(m, m)`）。
+- **n**：N 轴尺寸（P2 变换矩阵为 `(n, n)`）
+- **k**（第 3 维，索引 `MNK_K=2`）：调度器不读取该值；`kL1_` 直接取 `n`。
+- **b / batch**（第 4 维，索引 `MNK_B=3`）：迭代总数，保存到内部成员 `k_`，调度器按此维度切分。
 
 ```cpp
-m_ = Get<MNK_M>(shape);  // M 轴
-n_ = Get<MNK_N>(shape);  // N 轴
-k_ = Get<MNK_B>(shape);  // Batch 数量（调度维度）
+m_ = asc::te::get<Gemm::MNK_M>(shape);  // M 轴
+n_ = asc::te::get<Gemm::MNK_N>(shape);  // N 轴
+k_ = asc::te::get<Gemm::MNK_B>(shape);  // 迭代总数（调度维度）
 kL1_ = n_;               // L1 K 轴 = N 轴尺寸
 ```
 
@@ -59,7 +60,7 @@ struct Params {
 
 ```cpp
 __aicore__ inline BlockSchedulerFlatQuant(
-    const ProblemShape& shape,  // 问题规模 (m, n, k, b)，FlatQuant 中 k == n
+    const ProblemShape& shape,  // 问题规模 (m, n, k, b)，调度器不读取第 3 维 k
     int64_t blockNum,           // 核数量
     const Params& params)       // 调度参数
 ```
@@ -67,7 +68,7 @@ __aicore__ inline BlockSchedulerFlatQuant(
 ### 参数说明
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| shape | ProblemShape | 问题规模 `(m, n, k, b)`，FlatQuant 中 k == n |
+| shape | ProblemShape | 问题规模 `(m, n, k, b)`，调度器不读取第 3 维 `k` |
 | blockNum | int64_t | 核数量（`AscendC::GetBlockNum()`） |
 | params | Params | 调度参数 |
 
@@ -79,7 +80,7 @@ __aicore__ inline BlockSchedulerFlatQuant(
 4. 计算尾块参数：
    - remainderBatch = k_ - mainBatchLoop_ * blockNum_ * iterBatch_
    - mainTailBatch_ = CeilDiv(remainderBatch, blockNum_)  —— 尾块每核迭代数
-   - mainTailBlock_ = remainderBatch % blockNum_           —— 需要少处理 1 个迭代的核数
+   - mainTailBlock_ = remainderBatch % blockNum_           —— 余数非零时，前 mainTailBlock_ 个核比其余核多处理 1 个迭代；余数为零时各核等量处理
 ```
 
 ## 公共成员方法（Public API）
@@ -109,11 +110,13 @@ __aicore__ inline BlockL1L0Shape GetBlockShape(int64_t tileIdx)
 |------|------|------|
 | tileIdx | int64_t | tile 索引 |
 
+尾块阶段使用 `mainTailIdx = tileIdx % blockNum_` 确定当前 tile 的核索引。按核编号起步、以 `blockNum_` 为步长遍历 tile 时，该索引等于传给 `GetBlockCoord` 的 `curBlockIdx`。
+
 返回值说明：
 - 主循环阶段：`{mL1, nL1, kL1, iterBatch}`
 - 尾块阶段（`mainTailBatch_ > 0`）：
-  - `mainTailIdx < mainTailBlock_`：`{mL1 / iterBatch * mainTailBatch_, nL1, kL1, mainTailBatch_}`
-  - `mainTailIdx >= mainTailBlock_`：`{mL1 / iterBatch * (mainTailBatch_ - 1), nL1, kL1, mainTailBatch_ - 1}`
+  - `mainTailBlock_ == 0` 或 `mainTailIdx < mainTailBlock_`：`{mL1 / iterBatch * mainTailBatch_, nL1, kL1, mainTailBatch_}`
+  - `mainTailBlock_ > 0` 且 `mainTailIdx >= mainTailBlock_`：`{mL1 / iterBatch * (mainTailBatch_ - 1), nL1, kL1, mainTailBatch_ - 1}`
 
 ### GetBlockCoord
 ```cpp
@@ -130,8 +133,8 @@ __aicore__ inline int64_t GetBlockCoord(int64_t tileIdx, int64_t curBlockIdx)
 返回值说明：
 - 主循环阶段：`tileIdx * iterBatch`
 - 尾块阶段：
-  - `curBlockIdx < mainTailBlock_`：`mainBatchTotal + curBlockIdx * mainTailBatch_`
-  - `curBlockIdx >= mainTailBlock_`：`mainBatchTotal + mainTailBlock_ * mainTailBatch_ + (curBlockIdx - mainTailBlock_) * (mainTailBatch_ - 1)`
+  - `mainTailBlock_ == 0` 或 `curBlockIdx < mainTailBlock_`：`mainBatchTotal + curBlockIdx * mainTailBatch_`
+  - `mainTailBlock_ > 0` 且 `curBlockIdx >= mainTailBlock_`：`mainBatchTotal + mainTailBlock_ * mainTailBatch_ + (curBlockIdx - mainTailBlock_) * (mainTailBatch_ - 1)`
 
 ## 尾块处理
 
@@ -173,7 +176,7 @@ BlockScheduler::Params params = {
 
 ### 组件初始化
 ```cpp
-ProblemShape shape{m, n, k, b};   // FlatQuant 中 k == n
+ProblemShape shape{m, n, k, b};   // 调度器不读取第 3 维 k
 int64_t blockNum = AscendC::GetBlockNum();
 BlockScheduler scheduler(shape, blockNum, params);
 ```
@@ -196,7 +199,7 @@ for (int64_t tileIdx = curBlockIdx; tileIdx < blockNums; tileIdx += blockNum) {
 
 ### 调度流程
 ```
-问题规模 (m, n, k, b)（k == n）
+问题规模 (m, n, k, b)（调度器读取 m、n、b）
     ↓
 iterBatch 切分：mL1 = m * iterBatch
     ↓
