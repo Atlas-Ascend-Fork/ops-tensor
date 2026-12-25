@@ -95,10 +95,24 @@ __global__ __aicore__ void my_operator_kernel_entry(
 **关键点**：
 
 - 使用 `namespace` 避免符号冲突
-- 移除 `#pragma once`（测试文件直接 include）
+- 入口文件由测试文件直接 include，可保留 `#pragma once` 避免同一编译单元重复包含；各测试源文件仍单独编译
 - 统一入口通过 `OP_TYPE` 参数区分不同实现
 
 ### 3. 编写 Wrapper 实现
+
+```cpp
+// my_operator_tiling_data.h
+#pragma once
+#include <cstdint>
+
+namespace MyOpUT {
+struct MyOperatorTilingData {
+    int64_t m;
+    int64_t n;
+    int64_t k;
+};
+} // namespace MyOpUT
+```
 
 ```cpp
 // my_operator_impl.h
@@ -106,14 +120,9 @@ __global__ __aicore__ void my_operator_kernel_entry(
 #include "blaze_kernel_stub.h"
 #include "kernel_operator.h"
 #include "tensor_api/tensor.h"
+#include "my_operator_tiling_data.h"
 
 namespace MyOpUT {
-
-struct MyOperatorTilingData {
-    int64_t m;
-    int64_t n;
-    int64_t k;
-};
 
 template <typename XType, typename YType>
 __aicore__ inline void MyOperatorBasicWrapper(
@@ -170,6 +179,7 @@ TEST_F(MyOperatorTest, TestBasicFP16) {
     auto* tiling = reinterpret_cast<MyOpUT::MyOperatorTilingData*>(tilingGM);
     tiling->m = M;
     tiling->n = N;
+    tiling->k = N;  // 示例使用方阵；实际算子按输入形状设置 K
 
     AscendC::SetKernelMode(KernelMode::MIX_MODE);
 
@@ -313,9 +323,9 @@ enum OpType : int { ... };
 
 ### Q2: 符号重复定义
 
-**原因**：入口文件使用 `#pragma once`。
+**原因**：同一编译单元重复包含入口文件，或多个测试文件中定义了非内联的同名普通函数。
 
-**解决**：移除 `#pragma once`，让每个测试文件独立编译。
+**解决**：入口文件保留 `#pragma once` 防止重复包含；跨测试文件共享的普通函数放到独立源文件，或按 C++ 规则声明为 `inline`。
 
 ### Q3: 测试超时
 
