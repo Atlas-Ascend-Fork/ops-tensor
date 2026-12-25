@@ -70,6 +70,7 @@ BUILD_DIR="build"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 THREAD_NUM=8  # 默认编译线程数
 THREAD_EXPLICIT=false  # 用户是否显式指定 -j（examples 模式仅显式时透传，否则 run.sh 自适应）
+PARSED_POSITIVE_INT=""  # validate_positive_int 校验后的归一化正整数输出
 CORE_NUMS=$(cat /proc/cpuinfo | grep "processor" | wc -l 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 TEST_TIMEOUT=300  # 默认测试超时时间（秒）
 VERBOSE=""
@@ -589,6 +590,37 @@ build_examples() {
     bash "$common_run" "${run_args[@]}"
 }
 
+# 校验正整数参数（1..2147483647）并归一化前导零
+validate_positive_int() {
+    local opt="$1"
+    local val="$2"
+    case "${val}" in
+        '' | *[!0-9]*)
+            log_error "Invalid value '${val}' for ${opt} (expected positive integer)"
+            exit 1
+            ;;
+    esac
+    local stripped="${val}"
+    while [ "${#stripped}" -gt 1 ] && [ "${stripped#0}" != "${stripped}" ]; do
+        stripped="${stripped#0}"
+    done
+    local overflow=0
+    if [ "${#stripped}" -gt 10 ]; then
+        overflow=1
+    elif [ "${#stripped}" -eq 10 ]; then
+        local head="${stripped%?}"
+        local tail="${stripped#${head}}"
+        if [ "${head}" -gt 214748364 ] || { [ "${head}" -eq 214748364 ] && [ "${tail}" -gt 7 ]; }; then
+            overflow=1
+        fi
+    fi
+    if [ "${stripped}" = "0" ] || [ "${overflow}" -ne 0 ]; then
+        log_error "Invalid value '${val}' for ${opt} (expected integer in 1..2147483647)"
+        exit 1
+    fi
+    PARSED_POSITIVE_INT="${stripped}"
+}
+
 # 解析命令行参数
 parse_arguments() {
     while [[ $# -gt 0 ]]; do
@@ -608,12 +640,12 @@ parse_arguments() {
                 # 提取线程数
                 if [[ "$1" == "-j" ]]; then
                     # -j N 的形式
-                    if [[ -z "$2" ]]; then
+                    if [[ $# -lt 2 ]] || [[ -z "$2" ]]; then
                         log_error "Missing thread number after -j"
                         exit 1
                     fi
                     if [[ "$2" == -* ]]; then
-                        log_error "Invalid thread number: $2 (did you mean -j$N?)"
+                        log_error "Invalid thread number: $2 (did you mean -j<N>?)"
                         exit 1
                     fi
                     THREAD_NUM="$2"
@@ -623,15 +655,14 @@ parse_arguments() {
                     THREAD_NUM="${1#-j}"
                     shift
                 fi
-                if [[ ! "$THREAD_NUM" =~ ^[0-9]+$ ]]; then
-                    log_error "non-integer argument:$THREAD_NUM"
-                    exit 1
-                fi
+                validate_positive_int "-j" "${THREAD_NUM}"
+                THREAD_NUM="${PARSED_POSITIVE_INT}"
                 THREAD_EXPLICIT=true
                 ;;
             --test-timeout=*)
                 # 提取测试超时时间
-                TEST_TIMEOUT="${1#*=}"
+                validate_positive_int "--test-timeout" "${1#*=}"
+                TEST_TIMEOUT="${PARSED_POSITIVE_INT}"
                 shift
                 ;;
             -h|--help)
