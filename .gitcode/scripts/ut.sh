@@ -83,7 +83,7 @@ source /home/jenkins/Ascend/cann/bin/setenv.bash
 
 main(){
     LOG_HEAD "Start run c++ testcase"
-    LOG_DO sh build.sh --opkernel -u
+    LOG_DO bash build.sh --opkernel -u
     DP_ASSERT_EQUAL "$?" "0" "exec cmd: [sh build.sh -u --opkernel -u]"
 }
 main_param=$@
