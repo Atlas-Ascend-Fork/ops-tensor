@@ -345,7 +345,7 @@ static bool Run(const CliArgs& args)
     int64_t singleCoreK = 0;
     if (streamk) {
         usedCoreNum = GetAicCoreNum();
-        singleCoreK = std::max(tilingCfg.kL1, CeilDiv(args.k, usedCoreNum / 2));
+        singleCoreK = std::max(tilingCfg.kL1, CeilDiv(args.k, std::max<int64_t>(1, usedCoreNum / 2)));
         blockNum = usedCoreNum;
     } else {
         const int64_t tileNum = CeilDiv(args.m, tilingCfg.baseM) * CeilDiv(args.n, tilingCfg.baseN);
