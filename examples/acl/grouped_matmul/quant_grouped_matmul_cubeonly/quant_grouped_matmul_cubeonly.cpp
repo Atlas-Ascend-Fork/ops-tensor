@@ -26,10 +26,13 @@
 #define K_MAX_SHAPE_DIM 0
 #endif
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -424,25 +427,76 @@ void PrintUsage()
               << std::endl;
 }
 
-CubeConfig ParseConfig(char** argv)
+// 安全解析：整串消费校验 + 目标类型范围校验。
+// 原实现 std::stoul/stoll/stoi 只在无数字前缀或超出 unsigned long/long long/int 范围时才抛异常，
+// 尾随垃圾字符（"123abc"→123）、负号对无符号的回绕（"-1"→ULONG_MAX）都会被静默接受；
+// 且返回值窄化到 uint32_t/uint8_t/int8_t 的截断（"4294967297"→1）可绕过 IsValidConfig 的零值/枚举校验。
+// 改用 strtoull/strtoll + endptr 保证整串消费，并按目标类型 numeric_limits 拒绝越界输入。
+template <typename T, typename std::enable_if<std::is_integral<T>::value && std::is_unsigned<T>::value, int>::type = 0>
+bool SafeParseInteger(const char* s, const char* name, T* out)
+{
+    if (s == nullptr) {
+        std::cerr << "[ERROR] null pointer for " << name << std::endl;
+        return false;
+    }
+    // strtoull 会跳过前导空白并把负号解析为无符号回绕（" -1" → ULONG_MAX，且不置 errno），
+    // 仅靠后面的范围检查拦截是偶然的（uint64_t 目标类型会被绕过），这里显式拒绝负号。
+    const char* p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' || *p == '\f' || *p == '\r') {
+        ++p;
+    }
+    if (*p == '-') {
+        std::cerr << "[ERROR] invalid unsigned integer for " << name << ": \"" << s << "\"" << std::endl;
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE ||
+        value > static_cast<unsigned long long>(std::numeric_limits<T>::max())) {
+        std::cerr << "[ERROR] invalid unsigned integer for " << name << ": \"" << s << "\"" << std::endl;
+        return false;
+    }
+    *out = static_cast<T>(value);
+    return true;
+}
+
+template <typename T, typename std::enable_if<std::is_integral<T>::value && std::is_signed<T>::value, int>::type = 0>
+bool SafeParseInteger(const char* s, const char* name, T* out)
+{
+    if (s == nullptr) {
+        std::cerr << "[ERROR] null pointer for " << name << std::endl;
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const long long value = std::strtoll(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE || value < static_cast<long long>(std::numeric_limits<T>::min()) ||
+        value > static_cast<long long>(std::numeric_limits<T>::max())) {
+        std::cerr << "[ERROR] invalid signed integer for " << name << ": \"" << s << "\"" << std::endl;
+        return false;
+    }
+    *out = static_cast<T>(value);
+    return true;
+}
+
+// 解析命令行参数到 CubeConfig：任一整数参数解析失败返回 false（错误信息已由 SafeParseInteger 打印），
+// 由 main 统一 PrintUsage + return 2，保证错误处理风格一致。
+bool ParseConfig(char** argv, CubeConfig* out)
 {
     CubeConfig cfg{};
-    cfg.groupNum = static_cast<uint32_t>(std::stoul(argv[1]));
-    cfg.m = std::stoll(argv[2]);
-    cfg.n = std::stoll(argv[3]);
-    cfg.k = std::stoll(argv[4]);
-    cfg.baseM = static_cast<uint32_t>(std::stoul(argv[5]));
-    cfg.baseN = static_cast<uint32_t>(std::stoul(argv[6]));
-    cfg.baseK = static_cast<uint32_t>(std::stoul(argv[7]));
-    cfg.kAL1 = static_cast<uint32_t>(std::stoul(argv[8]));
-    cfg.kBL1 = static_cast<uint32_t>(std::stoul(argv[9]));
-    cfg.x1QuantMode = static_cast<uint32_t>(std::stoul(argv[10]));
-    cfg.x2QuantMode = static_cast<uint32_t>(std::stoul(argv[11]));
-    cfg.isBias = static_cast<uint8_t>(std::stoul(argv[12]));
-    cfg.dbL0C = static_cast<uint8_t>(std::stoul(argv[13]));
-    cfg.groupType = static_cast<int8_t>(std::stoi(argv[14]));
-    cfg.groupListType = static_cast<uint8_t>(std::stoul(argv[15]));
-    cfg.singleW = static_cast<uint8_t>(std::stoul(argv[16]));
+    if (!SafeParseInteger(argv[1], "groupNum", &cfg.groupNum) || !SafeParseInteger(argv[2], "m", &cfg.m) ||
+        !SafeParseInteger(argv[3], "n", &cfg.n) || !SafeParseInteger(argv[4], "k", &cfg.k) ||
+        !SafeParseInteger(argv[5], "baseM", &cfg.baseM) || !SafeParseInteger(argv[6], "baseN", &cfg.baseN) ||
+        !SafeParseInteger(argv[7], "baseK", &cfg.baseK) || !SafeParseInteger(argv[8], "kAL1", &cfg.kAL1) ||
+        !SafeParseInteger(argv[9], "kBL1", &cfg.kBL1) || !SafeParseInteger(argv[10], "x1QuantMode", &cfg.x1QuantMode) ||
+        !SafeParseInteger(argv[11], "x2QuantMode", &cfg.x2QuantMode) ||
+        !SafeParseInteger(argv[12], "isBias", &cfg.isBias) || !SafeParseInteger(argv[13], "dbL0C", &cfg.dbL0C) ||
+        !SafeParseInteger(argv[14], "groupType", &cfg.groupType) ||
+        !SafeParseInteger(argv[15], "groupListType", &cfg.groupListType) ||
+        !SafeParseInteger(argv[16], "singleW", &cfg.singleW)) {
+        return false;
+    }
     cfg.aType = argv[17];
     cfg.bType = argv[18];
     cfg.cType = argv[19];
@@ -452,7 +506,8 @@ CubeConfig ParseConfig(char** argv)
     cfg.layoutB = argv[23];
     cfg.dataDir = argv[24];
     cfg.outputPath = argv[25];
-    return cfg;
+    *out = cfg;
+    return true;
 }
 
 bool IsValidConfig(const CubeConfig& cfg)
@@ -483,7 +538,11 @@ int main(int argc, char** argv)
         PrintUsage();
         return 2;
     }
-    const CubeConfig cfg = ParseConfig(argv);
+    CubeConfig cfg{};
+    if (!ParseConfig(argv, &cfg)) {
+        PrintUsage();
+        return 2;
+    }
     if (!IsValidConfig(cfg)) {
         std::cerr << "invalid QGMM Cube case configuration" << std::endl;
         return 2;
