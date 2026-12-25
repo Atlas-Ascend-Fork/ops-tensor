@@ -32,6 +32,7 @@ namespace Blaze {
 namespace Gemm {
 namespace Kernel {
 
+#ifdef __NPU_ARCH__
 using AscendC::Reg::RegTensor;
 
 namespace RegNS = AscendC::Reg;
@@ -94,9 +95,8 @@ private:
     // The outer axis contains 64 elements in the padded NZ/ZN output layout.
     static constexpr uint64_t VF_N = TransB_ ? 64 : 256;
     static constexpr uint64_t VF_K = TransB_ ? 256 : 64;
-
     template <typename T>
-    static constexpr uint32_t VECTOR_REG_SIZE = AscendC::VECTOR_REG_WIDTH /
+    static constexpr uint32_t VECTOR_REG_SIZE = asc::te::get_vf_len() /
                                                 sizeof(typename AscendC::Std::remove_cvref_t<T>);
 
     static __aicore__ inline uint64_t CalcRealLen(uint64_t fullLen, uint64_t offset, uint64_t tileLen)
@@ -878,6 +878,7 @@ private:
         }
     }
 };
+#endif // __NPU_ARCH__
 
 } // namespace Kernel
 } // namespace Gemm

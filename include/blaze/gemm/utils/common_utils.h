@@ -284,7 +284,7 @@ __aicore__ inline constexpr T CeilDiv(T a, T b)
 template <typename T>
 __aicore__ inline constexpr uint64_t ElementsToBytes(uint64_t elementCount)
 {
-    if constexpr (IsFp4<T>() || AscendC::IsSameType<T, int4x2_t>::value) {
+    if constexpr (IsFp4<T>()) {
         constexpr uint64_t elementsPerByte = 2;
         return elementCount / elementsPerByte + elementCount % elementsPerByte;
     }

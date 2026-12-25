@@ -74,7 +74,7 @@ public:
         using BiasType = typename asc::te::get_attribute_element_type<typename BiasInTensor::element_type*>;
         typename ScaleMxBias<BiasType>::ScaleMxBiasParams biasParams{};
         if (processBias) {
-            constexpr uint64_t VECTOR_ELEMENTS = static_cast<uint64_t>(asc_get_vf_len()) / sizeof(BiasType);
+            constexpr uint64_t VECTOR_ELEMENTS = static_cast<uint64_t>(asc::te::get_vf_len()) / sizeof(BiasType);
             uint64_t biasElementCount = static_cast<uint64_t>(asc::te::get_total_column_shape(biasInTensor.layout()));
             biasParams.loopNum = static_cast<uint16_t>(CeilDiv(biasElementCount, VECTOR_ELEMENTS));
             biasParams.biasInAddr = (__ubuf__ BiasType*)biasInTensor.data().get();
@@ -125,7 +125,7 @@ private:
         params.nRealSizeAlign = AscendC::Std::get<1>(AscendC::Std::get<1>(weight4BitTensor.layout().shape())) *
                                 BLOCK_CUBE;
         params.innerDstStride = AscendC::Std::get<1>(AscendC::Std::get<1>(weight8BitTensor.layout().stride()));
-        params.innerLoopNum = (params.nRealSizeAlign * C0_SIZE_B8) / static_cast<uint64_t>(asc_get_vf_len());
+        params.innerLoopNum = (params.nRealSizeAlign * C0_SIZE_B8) / static_cast<uint64_t>(asc::te::get_vf_len());
         params.loopKDstStride = params.innerLoopNum * params.innerDstStride;
         return params;
     }
@@ -163,7 +163,7 @@ private:
         uint64_t nAlign = Align16(nSize);
         uint64_t kAlign32 = Align32(kSize);
         uint64_t kAlign64 = Align64(kSize);
-        constexpr uint64_t VECTOR_REG_WIDTH_BYTES = static_cast<uint64_t>(asc_get_vf_len());
+        constexpr uint64_t VECTOR_REG_WIDTH_BYTES = static_cast<uint64_t>(asc::te::get_vf_len());
         constexpr uint16_t FP4_PACK_SHIFT = 1U;
         constexpr uint64_t VECTOR_REG_WIDTH_FOR_4BITS = VECTOR_REG_WIDTH_BYTES << FP4_PACK_SHIFT;
 
@@ -230,7 +230,7 @@ private:
                 // DIST_US_B8 load mode expands each packed B4 byte into lane-aligned B8 slots.
                 // Packed B4 address offset (bytes) = logical element index >> 1.
                 AscendC::Reg::AddrReg aregWeightB8In = AscendC::Reg::CreateAddrReg<uint8_t>(
-                    loopKIdx, (C0_SIZE_B8 * params.nRealSizeAlign) >> 1, innerLoopIdx, asc_get_vf_len() >> 1);
+                    loopKIdx, (C0_SIZE_B8 * params.nRealSizeAlign) >> 1, innerLoopIdx, asc::te::get_vf_len() >> 1);
                 AscendC::Reg::LoadAlign<uint8_t, AscendC::Reg::LoadDist::DIST_US_B8>(
                     (AscendC::Reg::RegTensor<uint8_t>&)wLoad, (__ubuf__ uint8_t*&)params.weight4BitPhyAddr,
                     aregWeightB8In);
@@ -257,7 +257,7 @@ private:
         constexpr uint32_t E2M1_SIGN_SHIFT_LEFT_SIZE = 0x4;
         constexpr uint32_t FP4_SIGN_MASK = 0x80;
         constexpr uint32_t E2M1_EM_MASK = 0x1C;
-        constexpr uint64_t VECTOR_REG_WIDTH_BYTES = static_cast<uint64_t>(asc_get_vf_len());
+        constexpr uint64_t VECTOR_REG_WIDTH_BYTES = static_cast<uint64_t>(asc::te::get_vf_len());
         __ubuf__ OutType* weightOutUbAddr = params.weight8BitPhyAddr;
         __ubuf__ OutType* weightOutUbAddr1 = params.weight8BitPhyAddr1;
         MicroAPI::RegTensor<uint8_t> wDIntlv0, wDIntlv1, wLoad0, sign0, sign1, emShr, emShl, signShl, out0, out1;

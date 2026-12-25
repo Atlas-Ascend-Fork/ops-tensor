@@ -245,7 +245,7 @@ __aicore__ inline void BlockEpiloguePerTokenScale<OutType, FixpipeType>::VectorC
 
     const uint32_t inputPitch = static_cast<uint32_t>(AlignElements<FixpipeType>(n));
     const uint32_t outputPitch = static_cast<uint32_t>(AlignElements<OutType>(n));
-    const uint32_t elementsPerVf = asc_get_vf_len() / sizeof(float);
+    const uint32_t elementsPerVf = asc::te::get_vf_len() / sizeof(float);
     const uint16_t nLoops = static_cast<uint16_t>(Blaze::Gemm::CeilDiv(n, static_cast<int64_t>(elementsPerVf)));
 
     __VEC_SCOPE__

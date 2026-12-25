@@ -179,10 +179,8 @@ public:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
             storeWaited = true;
         }
-#ifdef __NPU_ARCH__
         asc_vf_call<ZeroVf>(reinterpret_cast<__ubuf__ float*>(ubF.data().get()),
                             static_cast<uint32_t>(elems / FP32_LANES));
-#endif
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         CopyGmToUb(srcBase, shape, coord, ubF);
@@ -202,18 +200,15 @@ public:
         __ubuf__ float* inF = reinterpret_cast<__ubuf__ float*>(ubF.data().get());
         __ubuf__ SplitType* outB = reinterpret_cast<__ubuf__ SplitType*>(ubOut.data().get());
         for (uint32_t comp = 0U; comp < MATMUL_FP32_EMU_BF16_COMPONENT_COUNT; ++comp) {
-#ifdef __NPU_ARCH__
             // One repeat of the cast/residual steps = the 2*FP32_LANES elements of a DINTLV_B32 pair load.
             const uint32_t castRepeats = static_cast<uint32_t>(elems / (2U * FP32_LANES));
             asc_vf_call<CastToBf16Vf>(outB, inF, castRepeats);
-#endif
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID2);
             CopyUbToWks(shape, coord, ubOut, comp);
             if (comp + 1U < MATMUL_FP32_EMU_BF16_COMPONENT_COUNT) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
-#ifdef __NPU_ARCH__
                 asc_vf_call<SubtractVf>(inF, outB, castRepeats);
                 // Only the first residual is normalized: a1 and a2 then both
                 // live in the 2^8 domain.
@@ -221,7 +216,6 @@ public:
                     asc_vf_call<ScaleVf>(inF, static_cast<uint32_t>(elems / FP32_LANES),
                                          Blaze::Gemm::MATMUL_FP32_EMU_BF16_SPLIT_SCALE);
                 }
-#endif
             }
         }
         // The last store's flag is consumed by the next unit's zero pad or
@@ -252,8 +246,8 @@ private:
             AscendC::RoundMode::UNKNOWN};
     };
 
-    // fp32 lanes of one vector register (asc_get_vf_len bytes per register).
-    static constexpr uint32_t FP32_LANES = static_cast<uint32_t>(asc_get_vf_len()) / sizeof(float);
+    // fp32 lanes of one vector register (get_vf_len bytes per register).
+    static constexpr uint32_t FP32_LANES = static_cast<uint32_t>(asc::te::get_vf_len()) / sizeof(float);
 #endif
 
     // Whole-tile strided GM -> UB load of the valid area (both sides NDExt);
@@ -295,7 +289,6 @@ private:
         asc::te::copy(gmDst, ubOut);
     }
 
-#ifdef __NPU_ARCH__
     // Flat fp32 -> bf16 cast over 2*FP32_LANES sequential elements: the
     // DINTLV_B32 de-interleave load splits them into even/odd fp32 registers,
     // the half-register casts fill the even/odd 16-bit slots and the Or merge
@@ -367,7 +360,6 @@ private:
             AscendC::Reg::DataCopy<float, AscendC::Reg::StoreDist::DIST_NORM_B32>(dst + i * FP32_LANES, zero, fullMask);
         }
     }
-#endif
 
     __gm__ float* aGmAddr_{nullptr};
     __gm__ float* bGmAddr_{nullptr};

@@ -230,7 +230,7 @@ private:
     static __simd_vf__ inline void A8w4SwigluVf(A8w4SwigluVfParams p)
     {
         namespace R = AscendC::Reg;
-        constexpr uint32_t LANES = asc_get_vf_len() / sizeof(float);
+        constexpr uint32_t LANES = asc::te::get_vf_len() / sizeof(float);
         const uint16_t repeats = (p.columns + LANES - 1) / LANES;
         for (uint16_t row = 0; row < p.rows; ++row) {
             uint32_t remaining = p.columns;
@@ -708,7 +708,7 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
     using GluType = AscendC::Std::conditional_t<DIRECT_OUTPUT, DataTypeOut, bfloat16_t>;
     __ubuf__ GluType* gluResAddr = GetUbAddr<GluType>(gluResUbOffset_);
 
-    constexpr uint16_t sizePerRepeat = asc_get_vf_len() / sizeof(DataTypeIn);
+    constexpr uint16_t sizePerRepeat = asc::te::get_vf_len() / sizeof(DataTypeIn);
     const uint16_t oneRowRepeatTimes = Blaze::Gemm::CeilDiv(static_cast<uint64_t>(singleN_),
                                                             static_cast<uint64_t>(sizePerRepeat));
     const uint32_t nSrcUbAligned = Blaze::Gemm::CeilAlign(static_cast<uint64_t>(singleN_),
@@ -724,7 +724,7 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
         {
             AscendC::Reg::RegTensor<GluType> zeroReg;
             AscendC::Reg::Duplicate(zeroReg, static_cast<GluType>(0));
-            constexpr uint32_t GLU_LANES = asc_get_vf_len() / sizeof(GluType);
+            constexpr uint32_t GLU_LANES = asc::te::get_vf_len() / sizeof(GluType);
             uint32_t remainingElements = static_cast<uint32_t>(mSize) * nDstUbAligned64;
             uint32_t zeroOffset = 0;
             while (remainingElements > 0) {

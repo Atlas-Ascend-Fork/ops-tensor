@@ -107,7 +107,7 @@ __aicore__ inline void Sigmoid::Run(const SrcTensor& srcTensor, const DstTensor&
     }
     const uint32_t mSize = static_cast<uint32_t>(asc::te::get<0, 1>(srcTensor.layout().shape()));
     const uint32_t nSize = static_cast<uint32_t>(asc::te::get<1, 1>(srcTensor.layout().shape()));
-    constexpr uint32_t sizePerRepeat = static_cast<uint32_t>(asc_get_vf_len() / sizeof(float));
+    constexpr uint32_t sizePerRepeat = static_cast<uint32_t>(asc::te::get_vf_len() / sizeof(float));
     const uint32_t oneRowRepeatTimes = (nSize + sizePerRepeat - 1U) / sizePerRepeat;
     const uint32_t srcRowStride = static_cast<uint32_t>(asc::te::get<0, 1>(srcTensor.layout().stride()));
     const uint32_t dstRowStride = static_cast<uint32_t>(asc::te::get<0, 1>(dstTensor.layout().stride()));
