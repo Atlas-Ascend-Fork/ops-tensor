@@ -54,7 +54,9 @@ NZ 权重的组间偏移按 B 的位宽与 C0 计算，FP4/HiF4 按每字节两�
 
 `BlockEpilogueEmpty` 搭配默认的 `AtomicAdd_=false` 选择覆盖输出，搭配 `AtomicAdd_=true` 选择 Fixpipe 原子累加。
 `Blaze::Epilogue::Block::BlockEpilogueInplaceAdd` 用于 FP8 × FP4/HiFloat4，并按组 K 长度选择累加路径。
-`GroupedMatmulWithScaleMx` 保留原有三个模板参数，不增加输出模式参数。
+`GroupedMatmulWithScaleMx` 的第五个模板参数 `SplitOutput_` 默认为 `false`，用于选择普通 MX GMM 的 N 拆分输出优化。
+启用时仅在非原子覆盖输出且满足 [BlockMmad 的 N 拆分输出约束](../block/block_mmad_qgmm_mx.md#n-拆分输出) 的情况下，
+将当前 256 列 N tile 拆为两个 128 列面板。其他情况沿用原有计算和输出路径。
 BlockMmad 根据输出 Tensor 的 GM/UB 位置和单输出/双 UB 输出接口选择搬运路径。
 
 #### FP8 × FP4/HiFloat4

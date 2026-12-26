@@ -58,7 +58,15 @@ __global__ __aicore__ void qgmm_mx_kernel(GM_ADDR a, GM_ADDR b, GM_ADDR scaleA, 
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     AscendC::InitSocState();
     using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
-    using Policy = Blaze::Gemm::GroupedMatmulWithScaleMx<FullLoadMode>;
+    constexpr bool splitOutput = FullLoadMode == 0 && std::is_same_v<CType, bfloat16_t> &&
+                                 std::is_same_v<LayoutA, NdLayout> &&
+                                 ((std::is_same_v<AType, fp8_e4m3fn_t> && std::is_same_v<BType, fp8_e4m3fn_t> &&
+                                   (std::is_same_v<LayoutB, asc::te::dn_ext_layout_ptn> ||
+                                    std::is_same_v<LayoutB, asc::te::zn_layout_ptn>)) ||
+                                  (std::is_same_v<AType, fp4x2_e2m1_t> && std::is_same_v<BType, fp4x2_e2m1_t> &&
+                                   std::is_same_v<LayoutB, asc::te::dn_ext_layout_ptn>));
+    using Policy = Blaze::Gemm::GroupedMatmulWithScaleMx<FullLoadMode, false, Blaze::Gemm::KernelGroupedMmadWithScaleMx,
+                                                         false, splitOutput>;
     using Mmad = Blaze::Gemm::Block::BlockMmad<Policy, AType, LayoutA, BType, LayoutB, CType, NdLayout, float,
                                                NdLayout>;
     using Kernel = Blaze::Gemm::Kernel::GemmUniversal<ProblemShape, Mmad, Blaze::Gemm::Block::BlockEpilogueEmpty,

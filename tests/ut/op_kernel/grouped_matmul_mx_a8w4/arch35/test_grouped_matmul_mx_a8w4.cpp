@@ -201,7 +201,7 @@ GroupedMatmulMxA8W4TilingData BuildTiling(const CaseConfig& config)
         config.hasBias};
 }
 
-template <typename WeightType_, typename OutputType_, bool IsSingleMultiSingle_>
+template <typename WeightType_, typename OutputType_, bool IsSingleMultiSingle_, bool Aligned = false>
 void RunCase(const CaseConfig& config)
 {
     ASSERT_EQ(IsSingleMultiSingle_, config.singleW == 0U);
@@ -217,7 +217,7 @@ void RunCase(const CaseConfig& config)
     AscendC::SetKernelMode(KernelMode::MIX_MODE);
     // tikicpulib does not model this kernel's FP8 x FP4 MMAD/Fixpipe values. These tests only exercise the public
     // template instantiations, tiling mapping, continuous/TensorList addressing, and mixed-kernel control flow.
-    auto kernel = GroupedMatmulMxA8W4KernelEntry<WeightType_, OutputType_, IsSingleMultiSingle_>;
+    auto kernel = GroupedMatmulMxA8W4KernelEntry<WeightType_, OutputType_, IsSingleMultiSingle_, Aligned>;
     ASSERT_TRUE(KERNEL_RUN_KF(kernel, 1U, buffers.A(), buffers.B(), config.hasBias == 1U ? buffers.Bias() : nullptr,
                               buffers.ScaleA(), buffers.ScaleB(), buffers.C(), buffers.GroupList(), buffers.Tiling()))
         << "Grouped MX A8W4 mixed-kernel smoke execution failed";
@@ -270,6 +270,20 @@ TEST(GroupedMatmulMxA8W4KernelTest, E2M1SparseContiguousBiasBf16)
     const CaseConfig config{
         {1, 7, 3, 10, 0, 0, 2, 0}, 17, 64, 128, 32, GROUP_LIST_TYPE_SPARSE, 1, 1, 64, 1, 0, 0, 0, 0};
     RunCase<fp4x2_e2m1_t, bfloat16_t, false>(config);
+}
+
+TEST(GroupedMatmulMxA8W4KernelTest, AlignedPairedWeightFragmentsAndFallback)
+{
+    constexpr uint16_t fullTile = 256U;
+    constexpr uint16_t halfTile = 128U;
+    constexpr uint64_t pairThresholdK = 512UL;
+    constexpr uint64_t wraparoundK = 1024UL;
+    for (const uint64_t k : {static_cast<uint64_t>(fullTile), pairThresholdK, wraparoundK}) {
+        const CaseConfig config{{fullTile}, fullTile, fullTile, k, fullTile, 1, 1, 0, fullTile, 1, 0, 0, 0, 0};
+        RunCase<fp4x2_e2m1_t, bfloat16_t, false, true>(config);
+    }
+    const CaseConfig tail{{fullTile}, fullTile, halfTile, pairThresholdK, fullTile, 1, 1, 0, halfTile, 1, 0, 0, 0, 0};
+    RunCase<fp4x2_e2m1_t, bfloat16_t, false, true>(tail);
 }
 
 } // namespace

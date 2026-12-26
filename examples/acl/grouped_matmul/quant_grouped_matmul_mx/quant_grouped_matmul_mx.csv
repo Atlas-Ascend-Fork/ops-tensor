@@ -31,3 +31,8 @@ qgmm_kgroup_e3_m64_k192_n128_fp4_e2m1_weight_nd_single_length_odd_tail,3,64,128,
 qgmm_kgroup_e3_m128_k128_n256_fp4_e2m1_weight_nd_single_offset_odd,3,128,256,128,16,64,128,128,128,128,128,0,2,2,2,0,1,mxfp4_e2m1,dn,nd,17;64;128,0,float32
 qgmm_kgroup_e4_m64_k256_n256_fp4_e2m1_weight_nd_single_offset_l1_2,4,64,256,256,16,64,128,128,128,128,128,0,2,2,2,0,1,mxfp4_e2m1,dn,nd,1;64;128;256,0,float16
 qgmm_kgroup_e8_m512_k512_n1024_fp4_e2m1_weight_nd_single_length_l1_3,8,512,1024,512,16,64,128,128,128,128,128,0,2,3,2,1,1,mxfp4_e2m1,dn,nd,1;31;33;63;64;65;96;159,0,bfloat16
+qgmm_split_output_fp8_zn_n_tail_multiple_k,2,256,272,512,256,256,128,128,128,512,512,0,1,2,0,1,1,mxfp8_e4m3,nd,zn,256;256,0,bfloat16
+qgmm_split_output_fp4_dn_n_tail_multiple_k,2,256,272,512,256,256,256,256,256,512,512,0,1,2,0,1,1,mxfp4_e2m1,nd,dn,256;256,0,bfloat16
+qgmm_split_output_fp8_zn_k_tail_fallback,1,256,256,576,256,256,128,128,128,512,512,0,1,2,0,1,1,mxfp8_e4m3,nd,zn,256,0,bfloat16
+qgmm_split_output_fp8_dn_bias_fallback,1,128,256,512,128,256,128,128,128,512,512,1,1,2,0,1,1,mxfp8_e4m3,nd,dn,128,0,bfloat16
+qgmm_split_output_fp8_zn_l0c_db_fallback,1,128,256,512,128,256,128,128,128,512,512,0,2,2,0,1,1,mxfp8_e4m3,nd,zn,128,0,bfloat16

@@ -301,6 +301,62 @@ void RunQgmmShapeCase(uint32_t e, int64_t m, int64_t n, int64_t k, uint8_t l1Buf
                               groupList.Get(), tiling.Get()));
 }
 
+// Exercise both N panels, balanced M and the N tail with distinct scales.
+// The CPU PV memory functions are stubs; numerical comparisons run on the NPU.
+template <typename MxType, typename LayoutB = asc::te::dn_ext_layout_ptn>
+void RunSplitOutputCase()
+{
+    constexpr uint32_t groups = 2U;
+    constexpr int64_t fullRows = 256L;
+    constexpr int64_t tailRows = fullRows + 1;
+    constexpr int64_t rows = fullRows + tailRows;
+    constexpr int64_t panelCols = 128L;
+    constexpr int64_t cols = panelCols * Blaze::Gemm::DOUBLE_BUFFER_COUNT + Blaze::Gemm::BLOCK_CUBE;
+    constexpr int64_t reduction = 512L;
+    constexpr uint32_t fp4BaseK = 256U;
+    constexpr size_t scaleCols = reduction / Blaze::Gemm::MXFP_DIVISOR_SIZE * Blaze::Gemm::MXFP_MULTI_BASE_SIZE;
+    constexpr uint8_t unitExponent = 127U;
+    constexpr float outputPoison = -1.0F;
+    const size_t aBytes = MxDataSize<MxType>(rows * reduction);
+    const size_t bBytes = MxDataSize<MxType>(groups * cols * reduction);
+    GmBuffer a(aBytes), b(bBytes), sa(rows * scaleCols), sb(groups * cols * scaleCols);
+    GmBuffer c(rows * cols * sizeof(bfloat16_t)), list(groups * sizeof(int64_t));
+    GmBuffer tiling(sizeof(QGMMUT::QgmmTilingData));
+    ASSERT_NE(a.Get(), nullptr);
+    ASSERT_NE(b.Get(), nullptr);
+    ASSERT_NE(sa.Get(), nullptr);
+    ASSERT_NE(sb.Get(), nullptr);
+    ASSERT_NE(c.Get(), nullptr);
+    ASSERT_NE(list.Get(), nullptr);
+    ASSERT_NE(tiling.Get(), nullptr);
+    std::fill_n(reinterpret_cast<uint8_t*>(a.Get()), aBytes, MxOneByte<MxType>());
+    std::fill_n(reinterpret_cast<uint8_t*>(b.Get()), bBytes, MxOneByte<MxType>());
+    std::fill_n(reinterpret_cast<uint8_t*>(sa.Get()), rows * scaleCols, unitExponent);
+    std::fill_n(reinterpret_cast<bfloat16_t*>(c.Get()), rows * cols, bfloat16_t(outputPoison));
+    for (uint32_t g = 0; g < groups; ++g) {
+        for (int64_t n = 0; n < cols; ++n) {
+            const auto exponent = static_cast<uint8_t>(unitExponent + g + n / panelCols);
+            std::fill_n(reinterpret_cast<uint8_t*>(sb.Get()) + (g * cols + n) * scaleCols, scaleCols, exponent);
+        }
+    }
+    reinterpret_cast<int64_t*>(list.Get())[0] = fullRows;
+    reinterpret_cast<int64_t*>(list.Get())[1] = tailRows;
+    const auto baseK = IS_FP4_TYPE<MxType> ? fp4BaseK : static_cast<uint32_t>(panelCols);
+    *reinterpret_cast<QGMMUT::QgmmTilingData*>(tiling.Get()) = {groups,    rows,
+                                                                cols,      reduction,
+                                                                fullRows,  panelCols * Blaze::Gemm::DOUBLE_BUFFER_COUNT,
+                                                                baseK,     baseK,
+                                                                baseK,     reduction,
+                                                                reduction, 0,
+                                                                1,         Blaze::Gemm::DOUBLE_BUFFER_COUNT,
+                                                                0,         1,
+                                                                1};
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+    auto fn = qgmm_mx_kernel_entry<MxType, MxType, bfloat16_t, float, asc::te::nd_ext_layout_ptn, LayoutB, true>;
+    ASSERT_TRUE(
+        KERNEL_RUN_KF(fn, BLOCK_NUM, a.Get(), b.Get(), sa.Get(), sb.Get(), nullptr, c.Get(), list.Get(), tiling.Get()));
+}
+
 // K-axis grouping: A is DN (physical [totalK, m]) and each group contributes its own k_g.
 // The scale layout holds totalK/64 + groupNum rows, plus one spare row for the last group's
 // tail over-read. The example validates numerics; this UT exercises the FP4 K-group branch,
@@ -365,6 +421,15 @@ protected:
         (void)system(cleanCmd.c_str());
     }
 };
+
+TEST_F(QgmmMxKernelTest, MxFp8SplitOutputWithBalancedRowsAndNTail) { RunSplitOutputCase<fp8_e4m3fn_t>(); }
+
+TEST_F(QgmmMxKernelTest, MxFp4SplitOutputWithBalancedRowsAndNTail) { RunSplitOutputCase<fp4x2_e2m1_t>(); }
+
+TEST_F(QgmmMxKernelTest, MxFp8WeightNzSplitOutputWithMultipleKTiles)
+{
+    RunSplitOutputCase<fp8_e4m3fn_t, asc::te::zn_layout_ptn>();
+}
 
 TEST_F(QgmmMxKernelTest, MxFp8NdSingleTensor)
 {

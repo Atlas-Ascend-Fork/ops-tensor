@@ -71,6 +71,19 @@ HiF4 的 `ElementsToBytes` 按每字节两个元素向上取整。此分支直�
 默认将结果直接输出到 GM；当 `TensorC` 位于 UB 时，使用 MIX Split-M copy trait 将 float
 L0C 结果写到双 AIV 可见的 UB，供融合 Epilogue 消费。
 
+### N 拆分输出
+
+`GroupedMatmulWithScaleMx` 的第五个模板参数 `SplitOutput_` 默认为 `false`。设为 `true` 时，
+普通 MX GMM 可在满足以下条件时将当前 N tile 的 256 列拆为两个 128 列面板：
+
+- 输出位于 GM，不启用原子累加、bias 或 L0C 双缓冲。
+- `kAL1 >= kBL1`，且当前 N tile 的实际宽度为 256。
+- 当前 M tile 为正数、16 对齐，且 `curM * 256 * sizeof(float)` 不超过 L0C 容量。
+- `baseK > 0`，且当前 group 的 K 能被 `baseK` 整除。
+
+两个面板共享每个 K-L0 tile 的 A 和 ScaleA 搬运，在最后一个 K-L0 tile 中分别完成 MMAD 后立即通过 Fixpipe 写回对应的 GM 面板。
+任一条件不满足时，使用原有整块计算和输出路径。
+
 ### SwiGLU 双源拼接
 
 - `LayoutB_` 可直接传入 B 布局，也可传入 `tuple<LayoutB, LayoutScaleB>`。当 B 为 NZ/ZN 时，

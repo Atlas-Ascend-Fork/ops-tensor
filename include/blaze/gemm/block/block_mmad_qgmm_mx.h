@@ -31,10 +31,11 @@ namespace Blaze {
 namespace Gemm {
 namespace Block {
 
-template <uint64_t FullLoadMode_, bool AtomicAdd_, class ScheduleType_, bool IsDualLevel_, class AType_, class LayoutA_,
-          class BType_, class LayoutB_, class CType_, class LayoutC_, class BiasType_, class LayoutBias_>
-class BlockMmad<GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_, IsDualLevel_>, AType_, LayoutA_,
-                BType_, LayoutB_, CType_, LayoutC_, BiasType_, LayoutBias_> {
+template <uint64_t FullLoadMode_, bool AtomicAdd_, class ScheduleType_, bool IsDualLevel_, bool SplitOutput_,
+          class AType_, class LayoutA_, class BType_, class LayoutB_, class CType_, class LayoutC_, class BiasType_,
+          class LayoutBias_>
+class BlockMmad<GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_, IsDualLevel_, SplitOutput_>, AType_,
+                LayoutA_, BType_, LayoutB_, CType_, LayoutC_, BiasType_, LayoutBias_> {
 public:
     using AType = AType_;
     using BType = BType_;
@@ -53,7 +54,8 @@ public:
     using LayoutC = LayoutC_;
     using BiasType = BiasType_;
     using LayoutBias = LayoutBias_;
-    using DispatchPolicy = GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_, IsDualLevel_>;
+    using DispatchPolicy = GroupedMatmulWithScaleMx<FullLoadMode_, AtomicAdd_, ScheduleType_, IsDualLevel_,
+                                                    SplitOutput_>;
     using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
     using BlockShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
     using KZeroPadding = Tile::MxKZeroPaddingTrait<AType, LayoutA, BType, LayoutB>;
@@ -192,6 +194,8 @@ public:
     }
 
 private:
+    static constexpr uint64_t SPLIT_OUTPUT_PANEL_N = 128UL;
+
     template <class Tensor_, uint32_t BufferCount, class PartialTiles_>
     struct PartialBuffers {
         const Tensor_ (&views)[BufferCount];
@@ -754,6 +758,53 @@ private:
         }
     }
 
+    template <typename OutputPair, typename TensorA, typename TensorB, typename TensorScaleB>
+    __aicore__ inline void IterateSplitOutput(const OutputPair& outputs, const TensorA& a, const TensorB& b,
+                                              const TensorScaleB& scales, uint64_t curM, uint64_t curN, uint64_t curK,
+                                              uint64_t bKOffset, uint64_t scaleKOffset, uint64_t l0Offset,
+                                              uint64_t absKOffset)
+    {
+        const uint64_t halfN = curN / DOUBLE_BUFFER_COUNT;
+        const uint64_t halfBBytes = ElementsToBytes<BType>(curK * halfN);
+        constexpr auto copyB = asc::te::make_copy(asc::te::copy_l1_to_l0b{});
+        constexpr auto copyScaleB = asc::te::make_copy(asc::te::copy_l1_to_l0scaleb{});
+        constexpr auto mm = asc::te::make_mmad(asc::te::mmad_operation{}, Tile::MmadTraitMX{});
+        constexpr auto copyC = asc::te::make_copy(asc::te::copy_l0c_to_gm{});
+        asc::te::mmad_params params;
+        params.m = static_cast<uint16_t>(curM);
+        params.k = static_cast<uint16_t>(curK);
+        params.n = static_cast<uint16_t>(halfN);
+        params.unit_flag = absKOffset + curK >= k_ ? asc::te::unit_flag_mode::enable_update :
+                                                     asc::te::unit_flag_mode::enable_keep;
+        params.init_with_zero = absKOffset == 0;
+        for (uint64_t part = 0; part < DOUBLE_BUFFER_COUNT; ++part) {
+            const uint64_t nOffset = part * halfN;
+            const uint64_t bOffset = l0Offset + part * halfBBytes;
+            auto bL0 = asc::te::make_tensor(
+                asc::te::make_mem_ptr<asc::te::location::l0b, BType>(bOffset),
+                asc::te::make_frame_layout<asc::te::zn_layout_ptn, AscendC::Std::Int<C0_SIZE_B>>(curK, halfN));
+            asc::te::copy(copyB, bL0,
+                          b.slice(asc::te::make_coord(bKOffset, nOffset), asc::te::make_shape(curK, halfN)));
+            auto scaleL0 = asc::te::make_tensor(
+                asc::te::make_mem_ptr<asc::te::location::l0scaleb, ScaleBType>(bOffset / GetScaleDivisor<BType>()),
+                asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleBLayoutC0>(MxScaleKLen<BType>(curK), halfN));
+            asc::te::copy(copyScaleB, scaleL0,
+                          scales.slice(asc::te::make_coord(scaleKOffset, nOffset),
+                                       asc::te::make_shape(MxScaleKLen<BType>(curK), halfN)));
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0PingPong_ & 1UL);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0PingPong_ & 1UL);
+            auto accum = AscendC::Std::get<0>(outputs).slice(asc::te::make_coord(0UL, nOffset),
+                                                             asc::te::make_shape(curM, halfN));
+            asc::te::mmad(mm.with(params), accum, a, bL0);
+            if (params.unit_flag == asc::te::unit_flag_mode::enable_update) {
+                auto output = AscendC::Std::get<1>(outputs).slice(asc::te::make_coord(0UL, nOffset),
+                                                                  asc::te::make_shape(curM, halfN));
+                asc::te::copy(copyC.with(asc::te::l0c_to_gm_params(asc::te::unit_flag_mode::enable_update)), output,
+                              accum);
+            }
+        }
+    }
+
     template <typename TensorL0C, typename TensorAL1, typename TensorBL1, typename TensorScaleAL1,
               typename TensorScaleBL1, typename TensorBiasL1>
     __aicore__ inline void Iterate(TensorL0C tensorL0C, TensorAL1 tensorAL1, TensorBL1 tensorBL1,
@@ -814,38 +865,43 @@ private:
                           tensorBlockScaleAL1.slice(asc::te::make_coord(0, scaleOffsetA),
                                                     asc::te::make_shape(curM, curKL0ScaleSpan)));
 
-            if (needBiasThisIter) {
-                asc::te::copy(copyL12BT, tensorBt, tensorBiasL1);
-            }
-
-            auto tensorBL0 = asc::te::make_tensor(
-                asc::te::make_mem_ptr<asc::te::location::l0b, BType>(l0Offset),
-                asc::te::make_frame_layout<asc::te::zn_layout_ptn, AscendC::Std::Int<C0_SIZE_B>>(curKL0, curN));
-            auto tensorBlockBL1 = tensorBL1.slice(asc::te::make_coord(kbL1Offset + kL0Offset, 0),
-                                                  asc::te::make_shape(curKL0, curN));
-            asc::te::copy(copyL12L0B, tensorBL0, tensorBlockBL1);
-
-            auto tensorScaleBL0 = asc::te::make_tensor(
-                asc::te::make_mem_ptr<asc::te::location::l0scaleb, ScaleBType>(l0Offset / GetScaleDivisor<BType>()),
-                asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleBLayoutC0>(curKL0ScaleBSpan, curN));
-            asc::te::copy(copyL12L0ScaleB, tensorScaleBL0,
-                          tensorBlockScaleBL1.slice(asc::te::make_coord(scaleOffsetB, 0),
-                                                    asc::te::make_shape(curKL0ScaleBSpan, curN)));
-
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0PingPong_ & 1UL);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0PingPong_ & 1UL);
-
-            asc::te::mmad_params mmadParams;
-            mmadParams.m = static_cast<uint16_t>(curM);
-            mmadParams.k = static_cast<uint16_t>(curKL0);
-            mmadParams.n = static_cast<uint16_t>(curN);
-            mmadParams.unit_flag = (absKOffset + curKL0 >= k_) ? asc::te::unit_flag_mode::enable_update :
-                                                                 asc::te::unit_flag_mode::enable_keep;
-            mmadParams.init_with_zero = !needBiasThisIter && (absKOffset == 0);
-            if (needBiasThisIter) {
-                asc::te::mmad(mmadAtom.with(mmadParams), tensorL0C, tensorAL0, tensorBL0, tensorBt);
+            if constexpr (AscendC::Std::is_tuple_v<TensorL0C>) {
+                IterateSplitOutput(tensorL0C, tensorAL0, tensorBL1, tensorBlockScaleBL1, curM, curN, curKL0,
+                                   kbL1Offset + kL0Offset, scaleOffsetB, l0Offset, absKOffset);
             } else {
-                asc::te::mmad(mmadAtom.with(mmadParams), tensorL0C, tensorAL0, tensorBL0);
+                if (needBiasThisIter) {
+                    asc::te::copy(copyL12BT, tensorBt, tensorBiasL1);
+                }
+
+                auto tensorBL0 = asc::te::make_tensor(
+                    asc::te::make_mem_ptr<asc::te::location::l0b, BType>(l0Offset),
+                    asc::te::make_frame_layout<asc::te::zn_layout_ptn, AscendC::Std::Int<C0_SIZE_B>>(curKL0, curN));
+                auto tensorBlockBL1 = tensorBL1.slice(asc::te::make_coord(kbL1Offset + kL0Offset, 0),
+                                                      asc::te::make_shape(curKL0, curN));
+                asc::te::copy(copyL12L0B, tensorBL0, tensorBlockBL1);
+
+                auto tensorScaleBL0 = asc::te::make_tensor(
+                    asc::te::make_mem_ptr<asc::te::location::l0scaleb, ScaleBType>(l0Offset / GetScaleDivisor<BType>()),
+                    asc::te::make_frame_layout<asc::te::nn_layout_ptn, ScaleBLayoutC0>(curKL0ScaleBSpan, curN));
+                asc::te::copy(copyL12L0ScaleB, tensorScaleBL0,
+                              tensorBlockScaleBL1.slice(asc::te::make_coord(scaleOffsetB, 0),
+                                                        asc::te::make_shape(curKL0ScaleBSpan, curN)));
+
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(l0PingPong_ & 1UL);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(l0PingPong_ & 1UL);
+
+                asc::te::mmad_params mmadParams;
+                mmadParams.m = static_cast<uint16_t>(curM);
+                mmadParams.k = static_cast<uint16_t>(curKL0);
+                mmadParams.n = static_cast<uint16_t>(curN);
+                mmadParams.unit_flag = (absKOffset + curKL0 >= k_) ? asc::te::unit_flag_mode::enable_update :
+                                                                     asc::te::unit_flag_mode::enable_keep;
+                mmadParams.init_with_zero = !needBiasThisIter && (absKOffset == 0);
+                if (needBiasThisIter) {
+                    asc::te::mmad(mmadAtom.with(mmadParams), tensorL0C, tensorAL0, tensorBL0, tensorBt);
+                } else {
+                    asc::te::mmad(mmadAtom.with(mmadParams), tensorL0C, tensorAL0, tensorBL0);
+                }
             }
 
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(mte1WaitMFlag);
@@ -942,6 +998,18 @@ private:
             l0cLayoutM, curN);
         auto tensorL0C = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(l0cOffset),
                                               layoutL0C);
+
+        // Only the plain GMM adapter opts in; keep UB consumers and other policies unchanged.
+        if constexpr (SplitOutput_ && isGmOutput && !AtomicAdd_) {
+            constexpr uint64_t maxSplitM = AscendC::TOTAL_L0C_SIZE /
+                                           (DOUBLE_BUFFER_COUNT * SPLIT_OUTPUT_PANEL_N * sizeof(float));
+            if (!isBias_ && !enableL0cPingPong_ && orderAL1BL1_ && curN == SPLIT_OUTPUT_PANEL_N * DOUBLE_BUFFER_COUNT &&
+                curM <= maxSplitM && curM % BLOCK_CUBE == 0 && baseK_ != 0UL && k_ % baseK_ == 0) {
+                auto outputs = AscendC::Std::make_tuple(tensorL0C, tensorC);
+                RunL1AOuter(gmA, gmB, gmScaleA, gmScaleB, gmBias, outputs, curM, curN);
+                return;
+            }
+        }
 
         if (orderAL1BL1_) {
             RunL1AOuter(gmA, gmB, gmScaleA, gmScaleB, gmBias, tensorL0C, curM, curN);

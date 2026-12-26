@@ -1903,14 +1903,13 @@ private:
     template <typename GMWeightTensorType_>
     __aicore__ inline void PrefetchFragment(const GMWeightTensorType_& gmWeightTensor,
                                             const WeightPrologueMxBlockParams& param, uint64_t firstSlot,
-                                            uint64_t fragIdx)
+                                            uint64_t fragIdx, uint64_t nSize)
     {
         const uint64_t slot = (firstSlot + fragIdx) & (UB_MTE2_BUFFER_NUM - 1);
         WaitFlag<HardEvent::V_MTE2>(VEC_EVENT_ID_V_TO_MTE2 + slot);
-        auto packed = MakeMxPackedWeightTensor<OutType, InType>(WEIGHT_FRAGMENT_K, param.nL1Size,
-                                                                WEIGHT_4BIT_OFFSETS[slot]);
+        auto packed = MakeMxPackedWeightTensor<OutType, InType>(WEIGHT_FRAGMENT_K, nSize, WEIGHT_4BIT_OFFSETS[slot]);
         CopyMxPackedWeight(gmWeightTensor, packed, fragIdx * WEIGHT_FRAGMENT_K, WEIGHT_FRAGMENT_K, param.nOffset,
-                           param.nL1Size);
+                           nSize);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID_MTE2_TO_V + slot);
     }
 
@@ -1983,49 +1982,74 @@ private:
     }
 
     template <typename GMWeightTensorType_>
+    __aicore__ inline void ConvertAlignedFragment(const WeightPrologueMxBlockParams& param,
+                                                  const GMWeightTensorType_& gmWeight, uint64_t firstSlot,
+                                                  uint64_t& produced, uint64_t nSize, uint64_t offset, bool refill)
+    {
+        auto packed = MakeMxPackedWeightTensor<OutType, InType>(
+            WEIGHT_FRAGMENT_K, nSize, WEIGHT_4BIT_OFFSETS[ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1)]);
+        auto expanded = MakeMxConvertedWeightTensor<OutType>(WEIGHT_FRAGMENT_K, nSize, WEIGHT_8BIT_INIT_OFFSET,
+                                                             ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1),
+                                                             WEIGHT_8BIT_BUFFER_NUM);
+        auto l1 = MakeL1WeightTensor(WEIGHT_FRAGMENT_K, nSize, offset);
+        auto biasIn = MakeMxBiasUbTensor<BiasType>(BIAS_UB_INPUT_OFFSET, ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1), 0,
+                                                   BIAS_UB_SINGLE_BUFFER_SIZE);
+        auto biasOut = MakeMxBiasUbTensor<BiasType>(
+            BIAS_UB_OUTPUT_OFFSET, ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1), 0, BIAS_UB_SINGLE_BUFFER_SIZE);
+        auto biasL1 = MakeL1BiasTensor(0, 0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID_MTE2_TO_V + (ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1)));
+        if (refill) {
+            PrefetchFragment(gmWeight, param, firstSlot, produced++, nSize);
+        }
+        ConvertMxPackedWeight<OutType, InType>(
+            packed, expanded, biasIn, biasOut, false,
+            VEC_EVENT_ID_MTE3_TO_V + (ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1)));
+        SetFlag<HardEvent::V_MTE2>(VEC_EVENT_ID_V_TO_MTE2 + (ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1)));
+        ubMte2LoopIdx_++;
+        if (offset == 0 && cvLoopIdx_ >= DOUBLE_BUFFER_COUNT) {
+            Sync::WaitForCube<(MODE == MxPipelineMode::ParameterDriven) ? SYNC_AIC_AIV_MODE : Sync::SYNC_MODE_INTRA,
+                              PIPE_MTE3>((MODE == MxPipelineMode::ParameterDriven) ? freeFlag_ : SYNC_AIV_AIC_FLAG);
+        }
+        StoreMxConvertedWeight(WEIGHT_FRAGMENT_K, expanded, l1, biasOut, biasL1, false,
+                               VEC_EVENT_ID_MTE3_TO_V + (ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1)),
+                               ubComputeLoopIdx_);
+        if (offset != 0) {
+            Sync::NotifyCube<(MODE == MxPipelineMode::ParameterDriven) ? SYNC_AIC_AIV_MODE : Sync::SYNC_MODE_INTRA,
+                             PIPE_MTE3>((MODE == MxPipelineMode::ParameterDriven) ? readyFlag_ : SYNC_AIC_AIV_FLAG);
+            cvLoopIdx_++;
+        }
+    }
+
+    template <typename GMWeightTensorType_>
     __aicore__ inline void ComputeAlignedFragments(const WeightPrologueMxBlockParams& param,
                                                    const GMWeightTensorType_& gmWeight)
     {
+        constexpr uint64_t fullN = PipelineConfig::Consumer::L1_N;
+        constexpr uint64_t pairK = WEIGHT_FRAGMENT_K * DOUBLE_BUFFER_COUNT;
         const uint64_t fragments = param.kSize / WEIGHT_FRAGMENT_K;
         const uint64_t firstSlot = ubMte2LoopIdx_;
         uint64_t produced = 0UL;
+
+        if (param.nL1Size == fullN && param.kSize >= DOUBLE_BUFFER_COUNT * pairK && param.kSize % pairK == 0UL) {
+            // Each complete pair publishes one weight stage. Keep the final pair separate so it never refills.
+            for (; produced < DOUBLE_BUFFER_COUNT; ++produced) {
+                PrefetchFragment(gmWeight, param, firstSlot, produced, fullN);
+            }
+            while (produced < fragments) {
+                ConvertAlignedFragment(param, gmWeight, firstSlot, produced, fullN, 0UL, true);
+                ConvertAlignedFragment(param, gmWeight, firstSlot, produced, fullN, WEIGHT_FRAGMENT_K, true);
+            }
+            ConvertAlignedFragment(param, gmWeight, firstSlot, produced, fullN, 0UL, false);
+            ConvertAlignedFragment(param, gmWeight, firstSlot, produced, fullN, WEIGHT_FRAGMENT_K, false);
+            return;
+        }
+
         for (; produced < Min(static_cast<uint64_t>(DOUBLE_BUFFER_COUNT), fragments); ++produced) {
-            PrefetchFragment(gmWeight, param, firstSlot, produced);
+            PrefetchFragment(gmWeight, param, firstSlot, produced, param.nL1Size);
         }
         for (uint64_t index = 0UL; index < fragments; ++index) {
-            const uint64_t offset = (index & 1) * WEIGHT_FRAGMENT_K;
-            auto packed = MakeMxPackedWeightTensor<OutType, InType>(
-                WEIGHT_FRAGMENT_K, param.nL1Size, WEIGHT_4BIT_OFFSETS[ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1)]);
-            auto expanded = MakeMxConvertedWeightTensor<OutType>(
-                WEIGHT_FRAGMENT_K, param.nL1Size, WEIGHT_8BIT_INIT_OFFSET,
-                ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1), WEIGHT_8BIT_BUFFER_NUM);
-            auto l1 = MakeL1WeightTensor(WEIGHT_FRAGMENT_K, param.nL1Size, offset);
-            auto biasIn = MakeMxBiasUbTensor<BiasType>(BIAS_UB_INPUT_OFFSET, ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1),
-                                                       0, BIAS_UB_SINGLE_BUFFER_SIZE);
-            auto biasOut = MakeMxBiasUbTensor<BiasType>(
-                BIAS_UB_OUTPUT_OFFSET, ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1), 0, BIAS_UB_SINGLE_BUFFER_SIZE);
-            auto biasL1 = MakeL1BiasTensor(0, 0);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID_MTE2_TO_V + (ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1)));
-            if (produced < fragments) {
-                PrefetchFragment(gmWeight, param, firstSlot, produced++);
-            }
-            ConvertMxPackedWeight<OutType, InType>(
-                packed, expanded, biasIn, biasOut, false,
-                VEC_EVENT_ID_MTE3_TO_V + (ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1)));
-            SetFlag<HardEvent::V_MTE2>(VEC_EVENT_ID_V_TO_MTE2 + (ubMte2LoopIdx_ & (UB_MTE2_BUFFER_NUM - 1)));
-            ubMte2LoopIdx_++;
-            if (offset == 0 && cvLoopIdx_ >= DOUBLE_BUFFER_COUNT) {
-                Sync::WaitForCube<(MODE == MxPipelineMode::ParameterDriven) ? SYNC_AIC_AIV_MODE : Sync::SYNC_MODE_INTRA,
-                                  PIPE_MTE3>((MODE == MxPipelineMode::ParameterDriven) ? freeFlag_ : SYNC_AIV_AIC_FLAG);
-            }
-            StoreMxConvertedWeight(WEIGHT_FRAGMENT_K, expanded, l1, biasOut, biasL1, false,
-                                   VEC_EVENT_ID_MTE3_TO_V + (ubComputeLoopIdx_ & (WEIGHT_8BIT_BUFFER_NUM - 1)),
-                                   ubComputeLoopIdx_);
-            if (offset != 0) {
-                Sync::NotifyCube<(MODE == MxPipelineMode::ParameterDriven) ? SYNC_AIC_AIV_MODE : Sync::SYNC_MODE_INTRA,
-                                 PIPE_MTE3>((MODE == MxPipelineMode::ParameterDriven) ? readyFlag_ : SYNC_AIC_AIV_FLAG);
-                cvLoopIdx_++;
-            }
+            ConvertAlignedFragment(param, gmWeight, firstSlot, produced, param.nL1Size,
+                                   (index & 1UL) * WEIGHT_FRAGMENT_K, produced < fragments);
         }
     }
 

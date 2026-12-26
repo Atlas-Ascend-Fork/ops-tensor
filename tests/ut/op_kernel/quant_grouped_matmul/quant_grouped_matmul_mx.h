@@ -65,13 +65,15 @@ struct QgmmTilingData {
 #pragma pack(pop)
 
 template <typename AType, typename BType, typename CType, typename BiasType,
-          typename LayoutA = asc::te::nd_ext_layout_ptn, typename LayoutB = asc::te::nd_ext_layout_ptn>
+          typename LayoutA = asc::te::nd_ext_layout_ptn, typename LayoutB = asc::te::nd_ext_layout_ptn,
+          bool SplitOutput = false>
 __aicore__ inline void RunQgmmMx(GM_ADDR a, GM_ADDR b, GM_ADDR scaleA, GM_ADDR scaleB, GM_ADDR bias, GM_ADDR c,
                                  GM_ADDR groupList, const QgmmTilingData& t)
 {
     using Layout = asc::te::nd_ext_layout_ptn;
     using ProblemShape = asc::te::shape<int64_t, int64_t, int64_t, int64_t>;
-    using Policy = Blaze::Gemm::GroupedMatmulWithScaleMx<0>;
+    using Policy = Blaze::Gemm::GroupedMatmulWithScaleMx<0, false, Blaze::Gemm::KernelGroupedMmadWithScaleMx, false,
+                                                         SplitOutput>;
     using Mmad = Blaze::Gemm::Block::BlockMmad<Policy, AType, LayoutA, BType, LayoutB, CType, Layout, BiasType, Layout>;
     using Epilogue = Blaze::Gemm::Block::BlockEpilogueEmpty;
     using Scheduler = Blaze::Gemm::Block::BlockSchedulerGmmSwatWithTailSplit;
@@ -95,10 +97,11 @@ __aicore__ inline void RunQgmmMx(GM_ADDR a, GM_ADDR b, GM_ADDR scaleA, GM_ADDR s
 } // namespace QGMMUT
 
 template <typename AType, typename BType, typename CType, typename BiasType,
-          typename LayoutA = asc::te::nd_ext_layout_ptn, typename LayoutB = asc::te::nd_ext_layout_ptn>
+          typename LayoutA = asc::te::nd_ext_layout_ptn, typename LayoutB = asc::te::nd_ext_layout_ptn,
+          bool SplitOutput = false>
 __global__ __aicore__ void qgmm_mx_kernel_entry(GM_ADDR a, GM_ADDR b, GM_ADDR scaleA, GM_ADDR scaleB, GM_ADDR bias,
                                                 GM_ADDR c, GM_ADDR groupList, GM_ADDR tiling)
 {
-    QGMMUT::RunQgmmMx<AType, BType, CType, BiasType, LayoutA, LayoutB>(
+    QGMMUT::RunQgmmMx<AType, BType, CType, BiasType, LayoutA, LayoutB, SplitOutput>(
         a, b, scaleA, scaleB, bias, c, groupList, *reinterpret_cast<const QGMMUT::QgmmTilingData*>(tiling));
 }
