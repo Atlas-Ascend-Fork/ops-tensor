@@ -9,7 +9,7 @@
 1. 驱动一次 `BlockMmadSyrk` 调用：nd2nz GM→L1 搬运产出 L1 双视图（对角块一次搬运同时喂 L0A/L0B，非对角块两次），单条 Mmad 链产出 (i, j) 累加器。
 2. 输出路径按 `fill_mode` 与 CV 配比分派（`BlockMmadSyrk::CopyOutFromL0C2UB`）：
    - `full`（DAV_3510，1:2）：fixpipe 双发，`nz2nd` → AIV sub0 的 (i, j) ND 图像、`nz2dn`（硬件转置）→ sub1 的 (j, i) DN 图像；两路写回均无 GM 回读、无软件转置；对角块 (i, i) 只由 sub0 单次写出（镜像即自身）。
-   - `full`（DAV_9201/9202，1:1）：同样双发，但两幅图像都落单 AIV lane 的 UB（镜像在 `mirrorUbOffset`），该 lane 按每镜像一次 ready/free 握手串行消费两幅。
+   - `full`（DAV_9201/9202，1:1）：同样双发，但两幅图像都落单 AIV lane 的 UB（镜像由 `AccumulatorTensorParams::slot == 1` 定位，slot 步长为 block×block 图像字节，staging 紧随两幅图像之后），该 lane 按每镜像一次 ready/free 握手串行消费两幅。
    - `up`/`low`（DAV_3510）：`DUAL_DST_SPLIT_M` 单图像，两个 AIV 按行对半分写同一个三角 tile。
    - `up`/`low`（DAV_9201/9202）：单 lane 整幅 ND 图像，**单次 fixpipe、无 split-M**，epilogue 直接按元素级 `triMask` 写目标三角。
 3. scale-add epilogue：`full` 时两个 AIV 各写一个镜像 tile（sub0 写 C[i, j]、sub1 写 C[j, i]）；`up`/`low` 时 sub0、sub1 分行写同一三角 tile。

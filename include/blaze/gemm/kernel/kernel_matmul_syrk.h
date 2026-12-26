@@ -15,13 +15,15 @@
  * Iterates the compact upper-triangle index space (BlockSchedulerSyrkTriangular,
  * every core receives slots/cores +- 1 tiles). Each processed slot drives one BlockMmadSyrk call that
  * computes C[i, j] from two shared nd2nz L1 fetches (a single Mmad chain per
- * pair, halved cube work). In full mode both AIV sub-blocks then run the
- * scale-add epilogue in parallel over their own fp32 accumulator image:
- * sub 0 gets the (i, j) ND fixpipe, sub 1 the (j, i) DN-transposed fixpipe
- * (hardware nz2dn) and reads the genuine beta * C[j, i] rows -- no GM
- * read-back and no symmetric-C assumption anywhere. In up/low mode a single
- * DUAL_DST_SPLIT_M image is emitted and the two AIVs split its rows (half
- * each) over the same triangular tile. Lower-triangle slots are skipped
+ * pair, halved cube work). In full mode the scale-add epilogue consumes both
+ * fp32 accumulator images: on the 1:2 CV pairing each AIV sub-block receives
+ * one image at its own UB base (sub 0 the (i, j) ND fixpipe, sub 1 the (j, i)
+ * DN-transposed fixpipe, hardware nz2dn); on the 1:1 pairing the single AIV
+ * lane hosts both images in consecutive block-sized slots (slot 0 primary,
+ * slot 1 mirror). The mirror epilogue reads the genuine beta * C[j, i] rows --
+ * no GM read-back and no symmetric-C assumption anywhere. In up/low mode a
+ * single DUAL_DST_SPLIT_M image is emitted and the two AIVs split its rows
+ * (half each) over the same triangular tile. Lower-triangle slots are skipped
  * instantly, so the per-core work stays balanced while both GM->L1 traffic
  * and cube work are halved.
  *
@@ -126,7 +128,10 @@ public:
 
         BlockEpilogue epilogueOp;
         BlockMmad blockMmad;
-        epilogueOp.Init(params.epilogueParams);
+        auto epilogueParams = params.epilogueParams;
+        epilogueParams.baseM = static_cast<int64_t>(params.schParams.block);
+        epilogueParams.baseN = static_cast<int64_t>(params.schParams.block);
+        epilogueOp.Init(epilogueParams);
         if ASCEND_IS_AIC {
             blockMmad.Init(params.mmadParams);
         }
@@ -144,6 +149,38 @@ private:
     static constexpr uint32_t IMAGES_PER_SLOT = 2U;
     static constexpr uint32_t IMAGES_PER_LANE = (FILL_MODE == SYRK_FILL_MODE_FULL) ? (IMAGES_PER_SLOT / MIX_CV_RATIO) :
                                                                                      1U;
+
+    __aicore__ inline auto MakePrimaryTensor(const BlockEpilogue& epilogueOp, int64_t shapeMA, int64_t shapeN) const
+    {
+        constexpr uint64_t c0 = static_cast<uint64_t>(asc::te::c0_element<CType>);
+        int64_t rows = shapeMA;
+        int64_t cols = shapeN;
+        if constexpr (FILL_MODE == SYRK_FILL_MODE_LOW) {
+            rows = shapeN;
+            cols = shapeMA;
+        }
+        const uint64_t paddedRows = (SPLIT_M && (static_cast<uint64_t>(rows) & 1UL) != 0UL) ?
+                                        static_cast<uint64_t>(rows) + 1UL :
+                                        static_cast<uint64_t>(rows);
+        const uint64_t alignedCols = Blaze::Gemm::CeilAlign(static_cast<uint64_t>(cols), c0);
+        return epilogueOp.template GetAccumulatorTensor<asc::te::nd_ext_layout_ptn>(
+            {static_cast<int64_t>(paddedRows), static_cast<int64_t>(alignedCols), 0U});
+    }
+
+    template <typename TensorC>
+    __aicore__ inline auto MakeMirrorTensor(const BlockEpilogue& epilogueOp, TensorC& ubTensorC, int64_t shapeMA,
+                                            int64_t shapeN) const
+    {
+        if constexpr (FILL_MODE == SYRK_FILL_MODE_FULL) {
+            constexpr uint32_t mirrorSlot = (MIX_CV_RATIO == 1U) ? 1U : 0U;
+            const int64_t mirrorRows = static_cast<int64_t>(Blaze::Gemm::CeilAlign(
+                static_cast<uint64_t>(shapeMA), static_cast<uint64_t>(asc::te::c0_element<CType>)));
+            return epilogueOp.template GetAccumulatorTensor<asc::te::dn_ext_layout_ptn>(
+                {mirrorRows, shapeN, mirrorSlot});
+        } else {
+            return ubTensorC;
+        }
+    }
 
     __aicore__ inline void MatmulProcess(const Params& params, BlockEpilogue& epilogueOp, BlockMmad& blockMmad,
                                          BlockScheduler& bs, int64_t curBlockIdx, int64_t coreNums,
@@ -201,21 +238,27 @@ private:
             const int64_t accBase1 = splitM ? accBytes1Split : accBytes1;
             // With the 1:1 pairing the single lane hosts BOTH full-mode images;
             // up/low emits one image, so the staging starts right after it.
+            // Each image slot is block * block fp32 elements (matching the
+            // epilogue's slot stride).
             constexpr bool DUAL_IMAGE_SINGLE_LANE = (FILL_MODE == SYRK_FILL_MODE_FULL) && (MIX_CV_RATIO == 1U);
-            const int64_t mirrorUbOffset = DUAL_IMAGE_SINGLE_LANE ? accBytes0 : 0;
+            const int64_t blockSlotBytes = static_cast<int64_t>(static_cast<uint64_t>(params.schParams.block) *
+                                                                static_cast<uint64_t>(params.schParams.block) *
+                                                                sizeof(float));
             int64_t staging0Base = accBase0;
             int64_t staging1Base = accBase1;
             if constexpr (DUAL_IMAGE_SINGLE_LANE) {
-                staging0Base = accBytes0 + accBytes1;
+                staging0Base = blockSlotBytes * 2;
                 staging1Base = staging0Base;
             }
             const int64_t staging0Bytes = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE) - staging0Base -
                                           UB_TOP_RESERVED_BYTES;
             const int64_t staging1Bytes = static_cast<int64_t>(AscendC::TOTAL_UB_SIZE) - staging1Base -
                                           UB_TOP_RESERVED_BYTES;
-            auto ubTensorC = epilogueOp.GetAccumulatorTensor({shapeMA, shapeN});
-            auto ubTensorCT = epilogueOp.GetAccumulatorTensor(
-                {shapeN, shapeMA, 0U, 1L, static_cast<uint64_t>(mirrorUbOffset)});
+            // Both UB destination tensors are constructed here with the fixpipe
+            // destination layout already applied (ND for the primary image, DN
+            // for the FULL mirror image).
+            auto ubTensorC = MakePrimaryTensor(epilogueOp, shapeMA, shapeN);
+            auto ubTensorMirror = MakeMirrorTensor(epilogueOp, ubTensorC, shapeMA, shapeN);
             if ASCEND_IS_AIC {
                 for (uint32_t cycle = 0U; cycle < IMAGES_PER_LANE; ++cycle) {
                     Sync::WaitForVector<MIX_SYNC_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG, true);
@@ -227,9 +270,9 @@ private:
                     // across the AIVs (NZ2DN + dual-dst is unsupported).
                     TupleShape tileShapeT{shapeN, shapeMA, shapeK, 1};
                     TupleShape tileCoordT{coordN, coordM, 0, batchIdx};
-                    blockMmad(gmA, ubTensorCT, tileShapeT, tileCoordT, isDiagonal, mirrorUbOffset);
+                    blockMmad(gmA, ubTensorC, ubTensorMirror, tileShapeT, tileCoordT, isDiagonal);
                 } else {
-                    blockMmad(gmA, ubTensorC, tileShape, tileCoord, isDiagonal, mirrorUbOffset);
+                    blockMmad(gmA, ubTensorC, ubTensorMirror, tileShape, tileCoord, isDiagonal);
                 }
                 for (uint32_t cycle = 0U; cycle < IMAGES_PER_LANE; ++cycle) {
                     Sync::NotifyVector<MIX_SYNC_MODE, PIPE_FIX>(AIC_SYNC_AIV_FLAG, true);
@@ -246,7 +289,7 @@ private:
                 } else if constexpr (FILL_MODE == SYRK_FILL_MODE_LOW) {
                     const TupleShape tileShapeT{shapeN, shapeMA, shapeK, 1};
                     const uint8_t triMask = isDiagonal ? 2 : 0;
-                    epilogueOp(ubTensorCT, tileShapeT, offsetCTransposed, splitM, params.schParams.block,
+                    epilogueOp(ubTensorC, tileShapeT, offsetCTransposed, splitM, params.schParams.block,
                                params.schParams.block, staging1Base, staging1Bytes, false, triMask);
                 } else {
                     if (AscendC::GetSubBlockIdx() == 0) {
@@ -256,7 +299,7 @@ private:
                     if (AscendC::GetSubBlockIdx() == 1 || MIX_CV_RATIO == 1U) {
                         const TupleShape tileShapeT{shapeN, shapeMA, shapeK, 1};
                         const bool diagonalSkip = isDiagonal;
-                        epilogueOp(ubTensorCT, tileShapeT, offsetCTransposed, false, params.schParams.block,
+                        epilogueOp(ubTensorMirror, tileShapeT, offsetCTransposed, false, params.schParams.block,
                                    params.schParams.block, staging1Base, staging1Bytes, diagonalSkip, 0);
                     }
                 }

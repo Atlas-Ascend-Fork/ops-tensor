@@ -64,6 +64,7 @@ public:
     __aicore__ inline BlockEpilogueFmmWithScaleAdd();
     __aicore__ inline ~BlockEpilogueFmmWithScaleAdd();
     __aicore__ inline void Init(const Params& params);
+    template <typename LayoutPattern = asc::te::nd_ext_layout_ptn>
     __aicore__ inline auto GetAccumulatorTensor(const AccumulatorTensorParams& params) const;
 
     // Compatibility interfaces retained for existing callers.
@@ -141,6 +142,7 @@ private:
     int64_t baseM_{0};
     int64_t baseN_{0};
     bool splitM_{false};
+    uint64_t slotBytes_{0};
     float alpha_{FMM_WITH_SCALE_ADD_DEFAULT_SCALE_VALUE};
     float beta_{FMM_WITH_SCALE_ADD_DEFAULT_SCALE_VALUE};
     bool hasAlphaScale_{false};
@@ -169,6 +171,12 @@ __aicore__ inline BlockEpilogueFmmWithScaleAdd<DispatchPolicy_, ElementType_>::~
 template <class DispatchPolicy_, class ElementType_>
 __aicore__ inline void BlockEpilogueFmmWithScaleAdd<DispatchPolicy_, ElementType_>::Init(const Params& params)
 {
+    baseM_ = params.baseM;
+    baseN_ = params.baseN;
+    // One fp32 accumulator image slot is block * block elements. Initialize on
+    // both AIC and AIV: the kernel builds accumulator tensors on AIC before the
+    // AIC/AIV split, and slot 1 must resolve to the same offset on both cores.
+    slotBytes_ = static_cast<uint64_t>(baseM_) * static_cast<uint64_t>(baseN_) * sizeof(float);
     if ASCEND_IS_AIV {
         x3GmAddr_ = params.x3GmAddr;
         outputGmAddr_ = params.outputGmAddr;
@@ -181,8 +189,6 @@ __aicore__ inline void BlockEpilogueFmmWithScaleAdd<DispatchPolicy_, ElementType
         m_ = asc::te::get<Blaze::Gemm::MNK_M>(params.problemShape);
         n_ = asc::te::get<Blaze::Gemm::MNK_N>(params.problemShape);
         splitM_ = params.splitM;
-        baseM_ = params.baseM;
-        baseN_ = params.baseN;
     }
 }
 
@@ -196,11 +202,12 @@ __aicore__ inline void BlockEpilogueFmmWithScaleAdd<DispatchPolicy_, ElementType
 }
 
 template <class DispatchPolicy_, class ElementType_>
+template <typename LayoutPattern>
 __aicore__ inline auto BlockEpilogueFmmWithScaleAdd<DispatchPolicy_, ElementType_>::GetAccumulatorTensor(
     const AccumulatorTensorParams& params) const
 {
-    return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, L0CDataType>(params.ubOffsetBytes),
-                                asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(params.rows, params.cols));
+    return asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, L0CDataType>(params.slot * slotBytes_),
+                                asc::te::make_frame_layout<LayoutPattern>(params.rows, params.cols));
 }
 
 template <class DispatchPolicy_, class ElementType_>

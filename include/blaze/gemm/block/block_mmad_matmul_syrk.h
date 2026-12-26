@@ -41,9 +41,11 @@
  *     and <= L0C_SIZE for up/low (single fixpipe image); UB hosts the fp32
  *     accumulator image(s) plus both AIVs' staging regions.
  *   - no per-core tail splitting (a single tail block per axis).
- *   - single UB accumulator buffer (no ping-pong): the (i, j) ND image and
- *     the (j, i) DN image both land at UB offset 0, one per AIV sub-block
- *     (fixpipe sub_block_id 0 / 1); both AIVs' ready/free handshakes
+ *   - single UB accumulator buffer (no ping-pong): on the 1:2 pairing the
+ *     (i, j) ND image and the (j, i) DN image each land at their AIV
+ *     sub-block's UB offset 0 (fixpipe sub_block_id 0 / 1); on the 1:1 pairing
+ *     both images are hosted in the single lane in consecutive block-sized
+ *     slots (slot 0 primary, slot 1 mirror). Both AIVs' ready/free handshakes
  *     serialize the reuse across slots.
  */
 
@@ -113,8 +115,6 @@ public:
         mL1_ = params.block;
         nL1_ = params.block;
         kL1_ = params.kL1;
-        baseM_ = params.block;
-        baseN_ = params.block;
         baseK_ = params.kL0;
         l1Stages_ = params.l1Stages;
         // Single L0C accumulator slot for the (i, j) tile; the mirrored (j, i)
@@ -136,9 +136,9 @@ public:
         }
     }
 
-    template <typename TensorA, typename TensorC>
-    __aicore__ inline void operator()(TensorA& gmA, TensorC& ubC, TupleShape& blockShape, TupleShape& blockCoord,
-                                      bool isDiagonal, uint64_t mirrorUbOffset = 0U)
+    template <typename TensorA, typename TensorC, typename TensorCMirror>
+    __aicore__ inline void operator()(TensorA& gmA, TensorC& ubC, TensorCMirror& ubCMirror, TupleShape& blockShape,
+                                      TupleShape& blockCoord, bool isDiagonal)
     {
         const uint64_t curM = asc::te::get<MNK_M>(blockShape);
         const uint64_t curN = asc::te::get<MNK_N>(blockShape);
@@ -148,8 +148,12 @@ public:
 
         // Single L0C accumulator for the (i, j) tile (slot 0 of the L0C
         // ping-pong pair, per the singleL0cSlot contract); the (j, i) tile is
-        // produced by the kernel's transposed store.
-        auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(curM, curN);
+        // produced by the kernel's transposed store. The DUAL_DST_SPLIT_M
+        // fixpipe requires an even m_size (AIC err 169 on odd tail blocks), so
+        // pad the L0C layout by one row here instead of reconstructing it later.
+        constexpr bool splitM = (FILL_MODE != SYRK_FILL_MODE_FULL) && (MIX_CV_RATIO != 1U);
+        const uint64_t l0cM = (splitM && (curM & 1UL) != 0UL) ? curM + 1UL : curM;
+        auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(l0cM, curN);
         auto tensorL0C = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(0), layoutL0C);
 
         kL1_ = Min(k_, kL1_);
@@ -192,7 +196,7 @@ public:
             abL1LoopCnt_++;
         }
 
-        CopyOutFromL0C2UB(ubC, tensorL0C, curN, curM, isDiagonal, mirrorUbOffset);
+        CopyOutFromL0C2UB(ubC, ubCMirror, tensorL0C);
     }
 
 private:
@@ -291,29 +295,17 @@ private:
         asc::te::mmad(mmadAtom.with(mmadParams), tensorL0C, tensorAL0, tensorBL0);
     }
 
-    template <typename TensorUB, typename TensorL0C>
-    __aicore__ inline void CopyOutFromL0C2UB(TensorUB& tensorC, TensorL0C& tensorL0C, uint64_t tileN, uint64_t curM,
-                                             bool isDiagonal, uint64_t mirrorUbOffset)
+    template <typename TensorUB, typename TensorUBMirror, typename TensorL0C>
+    __aicore__ inline void CopyOutFromL0C2UB(TensorUB& tensorC, TensorUBMirror& tensorCMirror, TensorL0C& tensorL0C)
     {
         asc::te::l0c_to_ub_params fixpParams{asc::te::unit_flag_mode::enable_keep, 0};
-        uint64_t tileNAlign = Blaze::Gemm::CeilAlign(tileN, static_cast<uint64_t>(asc::te::c0_element<CType>));
-        // DUAL_DST_SPLIT_M halves m_size between the two AIV UBs; the
-        // hardware rejects an odd m_size with AIC err 169 ("fixpipe
-        // instruction parameter is invalid"). Pad the odd tail-block M by
-        // one padding row on BOTH layouts (m_size = min(src, dst) rows) so
-        // the halves stay integral. The epilogue only reads the valid
-        // rows: its per-sub split ceil(curM/2) / ceil(curM/2)-1 already
-        // matches the padded halves, and curM+1 never leaves the L0C
-        // fractal block (curM+1 <= ceil16(curM) for every odd curM).
-        // The 1:2 pairing (Arch3510) splits the up/low rows across the two
-        // AIV lanes with the DUAL_DST_SPLIT_M fixpipe. The 1:1 pairing
-        // (Arch9201/9202) has a single lane, so it emits one whole ND image
-        // and the epilogue masks the diagonal triangle element-wise.
+        // The DUAL_DST_SPLIT_M fixpipe halves m_size between the two AIV UBs
+        // and rejects an odd m_size with AIC err 169; the caller already pads
+        // the odd tail-block M in both the L0C and UB destination layouts.
+        // The 1:2 pairing (Arch3510) splits the up/low rows across the two AIV
+        // lanes; the 1:1 pairing (Arch9201/9202) emits one whole ND image and
+        // the epilogue masks the diagonal triangle element-wise.
         constexpr bool splitM = (FILL_MODE != SYRK_FILL_MODE_FULL) && (MIX_CV_RATIO != 1U);
-        const uint64_t fixpipeM = (splitM && (curM & 1UL) != 0UL) ? curM + 1UL : curM;
-        auto layoutUB = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(fixpipeM, tileNAlign);
-        auto ubTensor = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub>(tensorC.data().get()),
-                                             layoutUB);
         auto copyL0C2UB = asc::te::make_copy(asc::te::copy_l0c_to_ub{});
         Gemm::LockFix(L0C_BUFFER_ID_BASE);
         // Triangle-restricted output (compile-time fill mode): "up"/"low"
@@ -325,32 +317,24 @@ private:
             auto copyL0C2UBSplitM = asc::te::make_copy(asc::te::copy_l0c_to_ub{},
                                                        Blaze::Gemm::Tile::CopyL0C2UBTraitSplitM{});
             fixpParams = {asc::te::unit_flag_mode::enable_update};
-            auto layoutL0CPadded = asc::te::frame_layout_format<asc::te::nz_layout_ptn, asc::te::_16>{}(fixpipeM,
-                                                                                                        tileN);
-            auto tensorL0CPadded = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(0),
-                                                        layoutL0CPadded);
-            asc::te::copy(copyL0C2UBSplitM.with(fixpParams), ubTensor, tensorL0CPadded);
+            asc::te::copy(copyL0C2UBSplitM.with(fixpParams), tensorC, tensorL0C);
         } else if constexpr (FILL_MODE == SYRK_FILL_MODE_FULL) {
             // Full keeps the unit flag for the NZ2DN mirror fixpipe below.
-            asc::te::copy(copyL0C2UB.with(fixpParams), ubTensor, tensorL0C);
+            asc::te::copy(copyL0C2UB.with(fixpParams), tensorC, tensorL0C);
+            // L0C2UB NZ2DN: the same L0C accumulator fixpiped a second time with
+            // the hardware transposed (DN-layout) destination for the (j, i)
+            // mirror tile. The caller provides the mirror UB tensor with its
+            // destination layout already applied: the second intra-lane slot on
+            // the 1:1 pairing, or the other AIV lane's UB base (slot 0) written
+            // by the dual-dst fixpipe on the 1:2 pairing.
+            asc::te::l0c_to_ub_params fixpParamsT{asc::te::unit_flag_mode::enable_update,
+                                                  static_cast<uint8_t>(MIX_CV_RATIO - 1U)};
+            asc::te::copy(copyL0C2UB.with(fixpParamsT), tensorCMirror, tensorL0C);
         } else {
             // 1:1 up/low: single whole ND image, so this fixpipe consumes the
             // MMAD unit flag (there is no mirror copy to consume it later).
             fixpParams = {asc::te::unit_flag_mode::enable_update, 0};
-            asc::te::copy(copyL0C2UB.with(fixpParams), ubTensor, tensorL0C);
-        }
-        // L0C2UB NZ2DN: the same L0C accumulator fixpiped a second time with
-        // the hardware transposed (DN-layout) destination for the (j, i)
-        // mirror tile. With the 1:1 pairing the mirror lands in the same
-        // lane's UB right behind the primary image (mirrorUbOffset).
-        if constexpr (FILL_MODE == SYRK_FILL_MODE_FULL) {
-            uint64_t curMAlign = Blaze::Gemm::CeilAlign(curM, static_cast<uint64_t>(asc::te::c0_element<CType>));
-            auto layoutUBT = asc::te::make_frame_layout<asc::te::dn_ext_layout_ptn>(curMAlign, tileN);
-            auto ubTensorT = asc::te::make_tensor(
-                asc::te::make_mem_ptr<asc::te::location::ub, float>(static_cast<uint64_t>(mirrorUbOffset)), layoutUBT);
-            asc::te::l0c_to_ub_params fixpParamsT{asc::te::unit_flag_mode::enable_update,
-                                                  static_cast<uint8_t>(MIX_CV_RATIO - 1U)};
-            asc::te::copy(copyL0C2UB.with(fixpParamsT), ubTensorT, tensorL0C);
+            asc::te::copy(copyL0C2UB.with(fixpParams), tensorC, tensorL0C);
         }
         Gemm::UnLockFix(L0C_BUFFER_ID_BASE);
     }
@@ -360,8 +344,6 @@ private:
     uint64_t mL1_{1};
     uint64_t nL1_{1};
     uint64_t kL1_{1};
-    uint64_t baseM_{16};
-    uint64_t baseN_{16};
     uint64_t baseK_{16};
     uint64_t kL1Iter_{0};
     uint32_t l1Stages_{1};
