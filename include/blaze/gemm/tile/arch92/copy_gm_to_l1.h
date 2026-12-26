@@ -187,6 +187,7 @@ private:
         }
         asc_copy_gm2l1_align(dst, src, burstCount, burstLen, leftPadding, rightPadding, true, preAllocation, cacheMode,
                              srcStride, dstStride);
+        asc_set_gm2l1_loop_size(1UL, 1UL);
 #endif
     }
 };
