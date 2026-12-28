@@ -714,6 +714,59 @@ private:
         }
     }
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+    template <bool FULL_BLOCK>
+    static __simd_vf__ inline void QuantizeFp8Vf(MxQuantizeVfParams params)
+    {
+        auto* srcAddr = params.srcAddr;
+        auto* halfScaleLocalAddr = params.reciprocalAddr;
+        auto* outLocalAddr = params.yAddr;
+        const uint16_t loopNum = params.loopCount;
+        constexpr uint16_t VL_FOR_16F = asc_get_vf_len() / sizeof(bfloat16_t);
+        constexpr uint16_t ELEMENT_AFTER_REDUCE = asc_get_vf_len() / BLOCK_SIZE;
+        uint32_t remainingOdd = params.totalCount / INTERLEAVED_REG_FACTOR;
+        uint32_t remainingEven = remainingOdd + params.totalCount % INTERLEAVED_REG_FACTOR;
+        uint32_t remainingOutput = params.totalCount;
+        using T = bfloat16_t;
+        auto fullB16 = AscendC::Reg::CreateMask<T>();
+        auto fullB8 = AscendC::Reg::CreateMask<uint8_t>();
+        AscendC::Reg::RegTensor<uint16_t> halfScaleForMul;
+        AscendC::Reg::RegTensor<T> vdExp0, vdExp1;
+        AscendC::Reg::RegTensor<DataTypeOut> vdExp0FP8, vdExp1FP8;
+        AscendC::Reg::RegTensor<uint8_t> merged;
+        static constexpr AscendC::Reg::CastTrait castTraitEven = {
+            AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::SAT, AscendC::Reg::MaskMergeMode::ZEROING,
+            AscendC::RoundMode::CAST_RINT};
+        static constexpr AscendC::Reg::CastTrait castTraitOdd = {
+            AscendC::Reg::RegLayout::ONE, AscendC::Reg::SatMode::SAT, AscendC::Reg::MaskMergeMode::ZEROING,
+            AscendC::RoundMode::CAST_RINT};
+        for (uint16_t i = 0; i < loopNum; i++) {
+            auto maskEven = fullB16;
+            auto maskOdd = fullB16;
+            auto outMask = fullB8;
+            if constexpr (!FULL_BLOCK) {
+                maskEven = AscendC::Reg::UpdateMask<T>(remainingEven);
+                maskOdd = AscendC::Reg::UpdateMask<T>(remainingOdd);
+                outMask = AscendC::Reg::UpdateMask<int8_t>(remainingOutput);
+            }
+            AscendC::Reg::DataCopy<T, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_DINTLV_B16>(vdExp0, vdExp1, srcAddr,
+                                                                            VL_FOR_16F * INTERLEAVED_REG_FACTOR);
+            AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_E2B_B16>(halfScaleForMul, halfScaleLocalAddr,
+                                                                         ELEMENT_AFTER_REDUCE);
+            AscendC::Reg::Mul(vdExp0, vdExp0, (AscendC::Reg::RegTensor<T>&)halfScaleForMul, maskEven);
+            AscendC::Reg::Mul(vdExp1, vdExp1, (AscendC::Reg::RegTensor<T>&)halfScaleForMul, maskOdd);
+            AscendC::Reg::Cast<DataTypeOut, T, castTraitEven>(vdExp0FP8, vdExp0, maskEven);
+            AscendC::Reg::Cast<DataTypeOut, T, castTraitOdd>(vdExp1FP8, vdExp1, maskOdd);
+            AscendC::Reg::Or(merged, (AscendC::Reg::RegTensor<uint8_t>&)vdExp0FP8,
+                             (AscendC::Reg::RegTensor<uint8_t>&)vdExp1FP8, fullB8);
+            AscendC::Reg::DataCopy<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_NORM_B8>(
+                outLocalAddr, (AscendC::Reg::RegTensor<int8_t>&)merged, VL_FOR_16F * INTERLEAVED_REG_FACTOR, outMask);
+        }
+    }
+#else
     template <bool FULL_BLOCK>
     static __simd_vf__ inline void QuantizeFp8Vf(MxQuantizeVfParams params)
     {
@@ -776,6 +829,7 @@ private:
                 VL_FOR_16F * INTERLEAVED_REG_FACTOR, outputMask);
         }
     }
+#endif
 
     // Rotate-quant lineage: same as QuantizeFp8Vf with src symmetrically
     // clamped to [-limit, +limit] before the reciprocal multiply.

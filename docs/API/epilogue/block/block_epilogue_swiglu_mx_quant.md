@@ -7,7 +7,7 @@
 `BlockEpilogueSwigluMxQuant` 在 AIV 上读取 AIC 通过 Fixpipe 写入 UB 的两路 FP32 矩阵乘结果，执行 SwiGLU。
 
 - 非量化 GMM 支持单 AIV 处理完整块或双 AIV 沿 M 分工。结果直接转为 FP16 或 BF16 写入 `y`，不生成 scale。
-- MX 量化输出路径将激活值转为 BF16，按 N 轴每 32 个元素生成一个 E8M0 scale，输出 MXFP8 `y` 与 `yScale`。
+- MX 量化输出路径将激活值转为 BF16，按 N 轴每 32 个元素生成一个 E8M0 scale，输出 MXFP8 或 MXFP4 `y` 与 `yScale`。Ascend 950 使用 AIC:AIV=1:2，两个 AIV 沿 M 轴分工；DAV9201 使用 1:1，单个 AIV 处理整个 M tile。
 
 输入 UB 的逻辑布局为 `[M, 2*N]`，前 `N` 列为激活分支 left，后 `N` 列为右分支 right；
 输出布局为 `[M, N]`。可选的 expert smooth 在 FP32 SwiGLU 后、BF16RNE 前相乘。
@@ -34,7 +34,7 @@ template <typename DataTypeOut_, typename DataTypeIn_ = float,
 class BlockEpilogueSwigluMxQuant;
 ```
 
-`DataTypeIn_` 为 FP32 矩阵乘中间结果类型 `float`。第四参数 `DirectOutput_=true` 时跳过 MX 量化和 `yScale` 写回。第三参数还决定非量化直出的 UB 布局，组装时需区分以下场景。
+`DataTypeOut_` 为直接输出或量化输出类型（量化支持 `fp8_e4m3fn_t`、`fp8_e5m2_t`、`fp4x2_e2m1_t` 或 `fp4x2_e1m2_t`）；`DataTypeIn_` 为 FP32 矩阵乘中间结果类型 `float`。第四参数 `DirectOutput_=true` 时跳过 MX 量化和 `yScale` 写回。第三参数还决定非量化直出的 UB 布局，组装时需区分以下场景。
 
 | 场景 | `DataTypeOut_` | `DataTypeScale_` | `DirectOutput_` |
 |---|---|---|---|
@@ -47,7 +47,7 @@ class BlockEpilogueSwigluMxQuant;
 第五参数 `EnableSmoothScale_` 默认为 false。为 true 时启用激活前的 inputScale 恢复及可选 expert smooth，不能与
 `DirectOutput_=true` 组合。MX A8W4 融合路径使用
 `<fp8_e4m3fn_t,float,fp8_e8m0_t,false,true,true>`。
-第六参数`A8W4V3Fast_`仅由新V3 A8W4路径显式开启，启用独立UB布局、输出双缓冲、smooth缓存及合并量化步骤；默认false的全量化调用保持原路径。
+第六参数 `A8W4V3Fast_` 由 V3 A8W4 FP8 输出路径显式开启，启用独立 UB 布局、smooth 缓存及合并量化步骤。950 使用分段输出双缓冲；DAV9201 使用整 tile 单输出缓冲。DAV9201 普通 MX 量化路径使用两个输出槽位。
 
 ## 参数结构
 
@@ -71,10 +71,10 @@ struct Params {
 
 | 参数 | 说明 |
 | --- | --- |
-| `yGmAddr` | Y 的 GM 地址，必须非空 |
-| `yScaleGmAddr` | MX 量化输出必须提供 E8M0 地址。非量化直出填 `nullptr` |
+| `yGmAddr` | Y 的 GM 地址，必须非空；MX 量化输出支持 FP8 或 FP4 |
+| `yScaleGmAddr` | MX 量化输出必须提供 E8M0 地址；直接输出时不读取、不写回，填 `nullptr` |
 | `baseM/baseN` | 非量化直出必须传完整的 `mmParams.mL1/nL1`，两者均为正。禁止使用默认零值、半宽、分给单个 AIV 的行数或尾块实际尺寸。量化组合保持原约定 |
-| `swigluMode` | 非量化 GroupedMatmulActivation 和 V3 填 2。V2 兼容 mode 0 |
+| `swigluMode` | 非量化 GroupedMatmulActivation 和 V3 填 2；V2 兼容 mode 0 |
 | `clampLimit` | mode 2 裁剪上限；V3 要求有限且大于 0 |
 | `gluAlpha` | mode 2 sigmoid 输入缩放系数；V3 要求为有限 float |
 | `gluBias` | mode 2 gate 偏置；V3 要求为有限 float |
@@ -123,7 +123,7 @@ Split-M Fixpipe 要求复制行数为偶数。组件会为奇数 M tile 创建�
 auto GetAccumulatorTensor(const AccumulatorTensorParams& params) const;
 ```
 
-返回供 AIC 写入的 `[ceil_align(params.rows,2), 2*params.cols]` float UB Tensor。默认路径从UB偏移0开始，A8W4快速路径从64 KiB处开始。
+返回供 AIC 写入的 `[ceil_align(params.rows,2), 2*params.cols]` float UB Tensor。默认路径从 UB 偏移0开始；A8W4 快速路径的 FP32 输入在950从64 KiB开始，在DAV9201从0开始。
 
 ### `Init`
 
@@ -147,7 +147,7 @@ void UpdateNextProblem(const ProblemShape& problemShape);
 void UpdateGlobalAddr(const OutputOffsets& baseOffsets);
 ```
 
-按当前 group 的基础偏移更新 `y/yScale` GM 地址。
+按当前 group 的基础偏移更新 `y/yScale` GM 地址。FP4 输出的逻辑行宽、group 基础偏移和 N tile 偏移须按两个 FP4 元素打包一字节的边界对齐。
 
 ### `SetSmoothScaleOffset`
 
@@ -172,7 +172,7 @@ void operator()(const BlockShape& blockShape, const OutputOffsets& outputOffsets
 
 `operator()` 返回后，由所属 Kernel 完成输入 UB 复用通知，零行 AIV 也遵循此流程。
 既有 QBMM 路径执行 `NotifyCube()`，详见 [QBMM Kernel 同步约定](../../gemm/kernel/kernel_qbmm_mx_activation_quant.md#输入-ub-复用通知的所有权)。
-新 [GmmWeightQuantMxKernel 后处理分支](../../gemm/kernel/kernel_wqgmm_mix_weight_prologue.md) 则由Prologue阶段交接保护共享输入UB，并持续复用Epilogue对象；独立的输出槽位通过本地事件5/6保护。
+新 [GmmWeightQuantMxKernel 后处理分支](../../gemm/kernel/kernel_wqgmm_mix_weight_prologue.md) 则由Prologue阶段交接保护共享输入UB，并持续复用Epilogue对象；输出槽位在950 fast双槽路径使用本地事件5/6，在DAV9201 fast单槽路径仅使用本地事件5（DAV9201普通MX双槽使用事件0/1）。
 输出与 scale 的搬出由本组件的流水事件保护。
 
 ## 资源与校验边界
@@ -192,11 +192,20 @@ void operator()(const BlockShape& blockShape, const OutputOffsets& outputOffsets
 
 ### MX 量化输出
 
-每个输入半区最多预留 `64*256` 个 float 元素；tiling 必须保证每个 AIV
-负责的 `M*Align64(N)` 不超过该容量。smooth 行缓冲从 `246 * 1024` 字节处开始，
-每个 AIV 最多使用 128 个 FP32 元素，即 512 字节，结束位置为 252416 字节，
-不超过 248 KiB UB。该区域与 prologue 及 epilogue 的其他缓冲均不重叠。
-MX A8W4快速路径的Prologue使用64 KiB输入区和128 KiB转换输出区，Epilogue从64 KiB处读取FP32输入，并使用212 KiB开始的FP8双缓冲、196 KiB开始的打包scale双缓冲。共享输入区遵守Prologue暂停、Epilogue处理、Prologue恢复的阶段交接顺序。
+普通 MX 路径要求每个 AIV 的单侧 `M*Align64(N)` 不超过 16384 个元素。A8W4 快速路径的资源如下：
+
+| 区域 | Ascend 950 | DAV9201 |
+| --- | --- | --- |
+| AIC:AIV | 1:2 | 1:1 |
+| 输入 FP32 | 从64 KiB开始，与prologue分阶段复用 | [0,256 KiB)，256行全tile |
+| BF16激活结果 | 独立分段处理 | [256,320 KiB) |
+| 最大指数 / raw scale / 倒数 | 192 KiB / 96 KiB / 97 KiB | 320 KiB / 322 KiB / 323 KiB |
+| FP8输出 | 212 KiB开始，双槽 | [325,357 KiB)，单槽 |
+| 打包scale | 196 KiB开始，双槽 | [357,365 KiB)，单槽 |
+| smooth行 | 246 KiB开始，最多512 B | 365 KiB开始，最多512 B |
+| UB容量上限 | 248 KiB | 376 KiB |
+
+950 MX A8W4 prologue 使用64 KiB输入区与128 KiB转换输出区，按阶段交接共享输入。DAV9201 在后处理阶段使用独立的整 tile 布局。输出槽复用均在 MTE3 完成后进行。DAV9201 普通 MX 的双槽与 fast 路径的单槽分别管理事件。
 
 Blaze Epilogue 是设备侧 `void`
 组件，不返回 ACLNN 状态码。必选输出地址及所有属性的合法性由上层
@@ -205,3 +214,9 @@ ACLNN/tiling 校验；必选空指针由上层按接口规范返回 `161001`。
 本文描述当前源码契约，不代表新增 smooth 路径已通过设备编译或 NPU 验证。
 
 旧 `GetL0c2UbTensor` 和 `GetConcatL0c2UbTensor` 保留兼容，按主线标记废弃；新调用使用 `GetAccumulatorTensor`。OCP 使用 `zeroScaleOnZeroExp=false`。
+
+## DAV9201调度
+
+DAV9201调用层使用MIX_AIC_1_1；一个AIV处理整个M tile。950保留MIX_AIC_1_2及双AIV split-M。
+调用层通过已有CopyL0C2UBTraitMix选择相应结果搬运，并按架构匹配同步信号，
+不得在1:1路径等待不存在的第二个AIV。M方向仍保留Fixpipe所需的行数对齐，避免奇数M的UB视图不匹配。

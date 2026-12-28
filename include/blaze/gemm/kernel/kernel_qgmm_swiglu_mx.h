@@ -22,6 +22,7 @@
 #include "blaze/gemm/kernel/kernel_universal_decl.h"
 #include "blaze/gemm/utils/common_utils.h"
 #include "blaze/gemm/utils/layout_utils.h"
+#include "blaze/gemm/utils/sync.h"
 #include "tensor_api/tensor.h"
 
 namespace Blaze {
@@ -47,10 +48,6 @@ private:
     static constexpr uint8_t SINGLE_WEIGHT_TENSOR = 1;
     static constexpr int64_t BIAS_ROW_COUNT = 1;
     static constexpr uint32_t UINT64_ADDRESS_SHIFT = 3;
-    static constexpr uint16_t FLAG_ID_MAX = 16;
-    static constexpr uint8_t SYNC_AIC_AIV_MODE = 4;
-    static constexpr uint16_t AIC_SYNC_AIV_FLAG = 4;
-    static constexpr uint16_t AIV_SYNC_AIC_FLAG = 6;
 
 public:
     using ProblemShape = ProblemShape_;
@@ -65,8 +62,9 @@ public:
     using LayoutB = typename BlockMmad::LayoutB;
     using LayoutC = typename BlockMmad::LayoutC;
     using LayoutBias = typename BlockMmad::LayoutBias;
-    static_assert((IsFp4<AType>() && IsFp4<BType>()) || (IsFp8<AType>() && IsFp8<BType>()),
-                  "QGMM SwiGLU MX only supports same bit-width MXFP4/MXFP8 AType and BType.");
+    static_assert((IsFp4<AType>() && IsFp4<BType>()) || (IsFp8<AType>() && IsFp8<BType>()) ||
+                      (IsFp8<AType>() && IsFp4<BType>()),
+                  "QGMM SwiGLU MX only supports MXFP4/MXFP8 AType/BType combinations.");
     static_assert(AscendC::Std::is_same_v<CType, float> && AscendC::Std::is_same_v<BiasType, float>,
                   "QGMM SwiGLU MX only supports float CType and BiasType.");
     static_assert(AscendC::Std::is_same_v<LayoutA, asc::te::nd_ext_layout_ptn>,
@@ -128,42 +126,29 @@ public:
     __aicore__ inline void operator()(const Params& params) { Run(params); }
 
 private:
-    static constexpr uint64_t INPUT_C0_SIZE = IsFp4<AType>() ? Blaze::Gemm::C0_SIZE_B4 : Blaze::Gemm::C0_SIZE_B8;
-    using MakeLayoutA = asc::te::frame_layout_format<LayoutA, AscendC::Std::Int<INPUT_C0_SIZE>>;
-    using MakeLayoutB = asc::te::frame_layout_format<LayoutB, AscendC::Std::Int<INPUT_C0_SIZE>>;
+    static constexpr bool MIXED_A8W4_MX = BlockMmad::IS_MX_A8W4;
+    static constexpr uint64_t C0_SIZE_A_INPUT = IsFp4<AType>() ? Blaze::Gemm::C0_SIZE_B4 : Blaze::Gemm::C0_SIZE_B8;
+    static constexpr uint64_t C0_SIZE_B_INPUT = IsFp4<BType>() ? Blaze::Gemm::C0_SIZE_B4 : Blaze::Gemm::C0_SIZE_B8;
+    using MakeLayoutA = asc::te::frame_layout_format<LayoutA, AscendC::Std::Int<C0_SIZE_A_INPUT>>;
+    using MakeLayoutB = asc::te::frame_layout_format<LayoutB, AscendC::Std::Int<C0_SIZE_B_INPUT>>;
     using MakeLayoutScaleA = AscendC::Std::conditional_t<
-        TRANS_A, asc::te::frame_layout_format<asc::te::scalea_dn_layout_ptn, AscendC::Std::Int<SCALE_C0>>,
-        asc::te::frame_layout_format<asc::te::scalea_nd_layout_ptn, AscendC::Std::Int<SCALE_C0>>>;
+        TRANS_A,
+        asc::te::frame_layout_format<asc::te::scalea_dn_layout_ptn,
+                                     AscendC::Std::Int<Blaze::Gemm::GetScaleC0<AType>()>>,
+        asc::te::frame_layout_format<asc::te::scalea_nd_layout_ptn,
+                                     AscendC::Std::Int<Blaze::Gemm::GetScaleC0<AType>()>>>;
     using MakeLayoutScaleB = AscendC::Std::conditional_t<
-        TRANS_B, asc::te::frame_layout_format<asc::te::scaleb_dn_layout_ptn, AscendC::Std::Int<SCALE_C0>>,
-        asc::te::frame_layout_format<asc::te::scaleb_nd_layout_ptn, AscendC::Std::Int<SCALE_C0>>>;
-    __aicore__ inline void SyncAicToAiv()
+        TRANS_B,
+        asc::te::frame_layout_format<asc::te::scaleb_dn_layout_ptn,
+                                     AscendC::Std::Int<Blaze::Gemm::GetScaleC0<BType>()>>,
+        asc::te::frame_layout_format<asc::te::scaleb_nd_layout_ptn,
+                                     AscendC::Std::Int<Blaze::Gemm::GetScaleC0<BType>()>>>;
+    __aicore__ inline auto GetAccumulatorUb(BlockEpilogue& blockEpilogue, uint64_t blockM, uint64_t blockN) const
     {
-        if ASCEND_IS_AIC {
-            AscendC::CrossCoreSetFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(AIC_SYNC_AIV_FLAG);
-            AscendC::CrossCoreSetFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(AIC_SYNC_AIV_FLAG + FLAG_ID_MAX);
-        }
-    }
-
-    __aicore__ inline void SyncAivToAic()
-    {
-        if ASCEND_IS_AIV {
-            AscendC::CrossCoreSetFlag<SYNC_AIC_AIV_MODE, PIPE_V>(AIV_SYNC_AIC_FLAG);
-        }
-    }
-
-    __aicore__ inline void WaitForAiv()
-    {
-        if ASCEND_IS_AIC {
-            AscendC::CrossCoreWaitFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG);
-            AscendC::CrossCoreWaitFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(AIV_SYNC_AIC_FLAG + FLAG_ID_MAX);
-        }
-    }
-
-    __aicore__ inline void WaitForAic()
-    {
-        if ASCEND_IS_AIV {
-            AscendC::CrossCoreWaitFlag<SYNC_AIC_AIV_MODE, PIPE_V>(AIC_SYNC_AIV_FLAG);
+        if constexpr (Blaze::Epilogue::Block::HasGetAccumulatorTensor<BlockEpilogue>::value) {
+            return blockEpilogue.GetAccumulatorTensor({static_cast<int64_t>(blockM), static_cast<int64_t>(blockN)});
+        } else {
+            return blockEpilogue.GetConcatL0c2UbTensor(blockM, blockN);
         }
     }
 
@@ -171,7 +156,7 @@ private:
     {
         if ASCEND_IS_AIC {
             if (isVecSetSyncCom_) {
-                WaitForAiv();
+                Sync::WaitForVector<Sync::SYNC_MODE_INTRA, PIPE_FIX>(Sync::MIX_AIV_SYNC_AIC_FLAG, MIX_CV_RATIO > 1U);
             }
         }
     }
@@ -179,7 +164,7 @@ private:
     __aicore__ inline void SetSchedulerTailAlign(BlockScheduler& bs)
     {
         uint32_t mTailAlign = DEFAULT_TAIL_ALIGNMENT;
-        uint32_t nTailAlign = TRANS_B ? static_cast<uint32_t>(BLOCK_CUBE) : static_cast<uint32_t>(INPUT_C0_SIZE);
+        uint32_t nTailAlign = TRANS_B ? static_cast<uint32_t>(BLOCK_CUBE) : static_cast<uint32_t>(C0_SIZE_B_INPUT);
         bs.SetTailAlign(mTailAlign, nTailAlign);
     }
 
@@ -352,12 +337,12 @@ private:
                 // Only a single batched FRACTAL_NZ tensor needs a physical per-group stride.
                 // TensorList entries already point to each group and retain the scheduler's zero offset.
                 const uint64_t weightGroupElements = TRANS_B ?
-                                                         CeilDiv(static_cast<uint64_t>(problemK), INPUT_C0_SIZE) *
+                                                         CeilDiv(static_cast<uint64_t>(problemK), C0_SIZE_B_INPUT) *
                                                              CeilDiv(static_cast<uint64_t>(problemN), C0_SIZE_fp16) *
-                                                             C0_SIZE_fp16 * INPUT_C0_SIZE :
+                                                             C0_SIZE_fp16 * C0_SIZE_B_INPUT :
                                                          CeilDiv(static_cast<uint64_t>(problemK), C0_SIZE_fp16) *
-                                                             CeilDiv(static_cast<uint64_t>(problemN), INPUT_C0_SIZE) *
-                                                             C0_SIZE_fp16 * INPUT_C0_SIZE;
+                                                             CeilDiv(static_cast<uint64_t>(problemN), C0_SIZE_B_INPUT) *
+                                                             C0_SIZE_fp16 * C0_SIZE_B_INPUT;
                 weightOffset = static_cast<int64_t>(groupIdx * weightGroupElements);
             }
         }
@@ -400,19 +385,20 @@ private:
                 asc::te::make_shape(groupInfo.inputScaleK, blockN));
 
             if ASCEND_IS_AIC {
-                if (isVecSetSyncCom_) {
-                    WaitForAiv();
-                }
-                if constexpr (Blaze::Epilogue::Block::HasGetAccumulatorTensor<BlockEpilogue>::value) {
-                    auto ubOut = blockEpilogue.GetAccumulatorTensor({blockM, blockN});
-                    if constexpr (IsWeightNz<LayoutB>::value) {
-                        blockMmad(gmBlockA, gmBlockBLeft, gmBlockBRight, gmBlockScaleA, gmBlockScaleBLeft,
-                                  gmBlockScaleBRight, ubOut, singleShape);
-                    } else {
-                        blockMmad(gmBlockA, gmBlockBLeft, gmBlockScaleA, gmBlockScaleBLeft, ubOut, singleShape);
+                auto ubOut = GetAccumulatorUb(blockEpilogue, blockM, blockN);
+                if constexpr (MIXED_A8W4_MX && IsWeightNz<LayoutB>::value) {
+                    blockMmad.template ComputeConcatN<true>(gmBlockA, gmBlockBLeft, gmBlockBRight, gmBlockScaleA,
+                                                            gmBlockScaleBLeft, gmBlockScaleBRight, singleShape);
+                    if (isVecSetSyncCom_) {
+                        Sync::WaitForVector<Sync::SYNC_MODE_INTRA, PIPE_FIX>(Sync::MIX_AIV_SYNC_AIC_FLAG,
+                                                                             MIX_CV_RATIO > 1U);
                     }
+                    blockMmad.FlushConcatN2Ub(ubOut);
                 } else {
-                    auto ubOut = blockEpilogue.GetConcatL0c2UbTensor(blockM, blockN);
+                    if (isVecSetSyncCom_) {
+                        Sync::WaitForVector<Sync::SYNC_MODE_INTRA, PIPE_FIX>(Sync::MIX_AIV_SYNC_AIC_FLAG,
+                                                                             MIX_CV_RATIO > 1U);
+                    }
                     if constexpr (IsWeightNz<LayoutB>::value) {
                         blockMmad(gmBlockA, gmBlockBLeft, gmBlockBRight, gmBlockScaleA, gmBlockScaleBLeft,
                                   gmBlockScaleBRight, ubOut, singleShape);
@@ -420,17 +406,23 @@ private:
                         blockMmad(gmBlockA, gmBlockBLeft, gmBlockScaleA, gmBlockScaleBLeft, ubOut, singleShape);
                     }
                 }
-                SyncAicToAiv();
+                Sync::NotifyVector<Sync::SYNC_MODE_INTRA, PIPE_FIX>(Sync::MIX_AIC_SYNC_AIV_FLAG, MIX_CV_RATIO > 1U);
             }
             isVecSetSyncCom_ = true;
 
             if ASCEND_IS_AIV {
-                WaitForAic();
+                if constexpr (BlockEpilogue::ENABLE_SMOOTH_SCALE) {
+                    blockEpilogue.SetSmoothScaleOffset(static_cast<int64_t>(groupIdx) *
+                                                           (problemN >> SWIGLU_N_SPLIT_SHIFT) +
+                                                       static_cast<int64_t>(blockInfo.bLeftNOffset));
+                    blockEpilogue.PrefetchSmoothScale(static_cast<uint32_t>(blockN));
+                }
+                Sync::WaitForCube<Sync::SYNC_MODE_INTRA, PIPE_V>(Sync::MIX_AIC_SYNC_AIV_FLAG);
                 const EpilogueBlockShape epiBlockShape = blockInfo.epilogueBlockShape;
                 const EpilogueOutputOffsets outputOffsets{blockInfo.outputOffsets.outputOffset,
                                                           blockInfo.outputOffsets.outputScaleOffset};
                 blockEpilogue(epiBlockShape, outputOffsets);
-                SyncAivToAic();
+                Sync::NotifyCube<Sync::SYNC_MODE_INTRA, PIPE_V>(Sync::MIX_AIV_SYNC_AIC_FLAG);
             }
         } while (bs.GetNextSwigluBlock(blockInfo));
     }

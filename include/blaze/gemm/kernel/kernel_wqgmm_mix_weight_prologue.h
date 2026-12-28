@@ -79,11 +79,16 @@ public:
                                       uint64_t kbL1Size, uint64_t kSize, uint64_t nL1Size, uint64_t nOffset,
                                       uint64_t nAlign);
     // V3 converts the two contiguous logical N segments together; no concat staging is needed.
+    template <uint64_t VECTOR_COUNT = MIX_CV_RATIO>
     __aicore__ inline static uint64_t GetContinuousPairKBlock(uint64_t m, uint64_t n)
     {
-        return m <= CONTINUOUS_PAIR_M_THRESHOLD && n * CONTINUOUS_PAIR_SIZE <= CONTINUOUS_PAIR_N_THRESHOLD ?
-                   CONTINUOUS_PAIR_K_LARGE :
-                   CONTINUOUS_PAIR_K_SMALL;
+        const uint64_t twoVectorK = m <= CONTINUOUS_PAIR_M_THRESHOLD &&
+                                            n * CONTINUOUS_PAIR_SIZE <= CONTINUOUS_PAIR_N_THRESHOLD ?
+                                        CONTINUOUS_PAIR_K_LARGE :
+                                        CONTINUOUS_PAIR_K_SMALL;
+        static_assert(VECTOR_COUNT == 1UL || VECTOR_COUNT == CONTINUOUS_PAIR_SIZE);
+        const uint64_t perVectorK = twoVectorK / CONTINUOUS_PAIR_SIZE;
+        return perVectorK * VECTOR_COUNT;
     }
 
     template <typename W>
@@ -93,7 +98,7 @@ public:
         static_assert(V3A8w4Fast, "Continuous pair pipeline requires the V3 A8W4 specialization");
         const uint64_t kb = GetContinuousPairKBlock(m, n);
         for (uint64_t pos = beginK; pos < endK; pos += kb) {
-            const uint64_t kHalf = kb / CONTINUOUS_PAIR_SIZE;
+            const uint64_t kHalf = kb / MIX_CV_RATIO;
             const uint64_t split = GetSubBlockIdx() * kHalf;
             const uint64_t realK = Min(kHalf, pos + split < k ? k - pos - split : 0UL);
             const uint64_t inputIndex = ubMte2LoopIdx_;

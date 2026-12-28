@@ -58,9 +58,16 @@ using DirectBf16 = Blaze::Epilogue::Block::BlockEpilogueSwigluMxQuant<bfloat16_t
 using Kernel = Blaze::Gemm::Kernel::GmmWeightQuantMxKernel<asc::te::shape<int64_t, int64_t, int64_t, int64_t>, Mmad,
                                                            Blaze::Gemm::Block::BlockSchedulerGmmSwatWithTailSplit,
                                                            Epilogue, Prologue, true>;
-constexpr uint64_t UB_BYTES = 248UL * 1024UL;
-constexpr uint64_t PROLOGUE_UB_BYTES = 229UL * 1024UL;
-constexpr uint64_t SMOOTH_UB_OFFSET = 246UL * 1024UL;
+constexpr uint64_t KIB = 1024UL;
+constexpr uint64_t UB_BYTES = 248UL * KIB;
+constexpr uint64_t PROLOGUE_UB_BYTES = 229UL * KIB;
+constexpr uint64_t SMOOTH_UB_OFFSET = 246UL * KIB;
+constexpr uint64_t A6_UB_BYTES = 376UL * KIB;
+constexpr uint64_t A6_SMOOTH_UB_OFFSET = 365UL * KIB;
+constexpr uint64_t A6_SCALE_BLOCK_UB_OFFSET = 357UL * KIB;
+constexpr uint64_t A5_SCALE_BLOCK_UB_OFFSET = 196UL * KIB;
+constexpr uint64_t A5_SCALE_BLOCK_BYTES = 16UL * KIB;
+constexpr uint64_t A6_SCALE_BLOCK_BYTES = 8UL * KIB;
 
 // Match the Transformer V3 wrapper, including its ND GM scale-A layout and BF16 bias type.
 static_assert(std::is_same_v<Kernel::AType, fp8_e4m3fn_t>);
@@ -144,10 +151,31 @@ constexpr uint64_t PROLOGUE_UB_END = *ReadMember(PrologueScaleOffset{}) +
                                      *ReadMember(PrologueScaleBytes{}) * *ReadMember(PrologueScaleBuffers{});
 static_assert(PROLOGUE_UB_END == PROLOGUE_UB_BYTES, "The fast prologue layout reserves 229 KiB");
 
+struct LegacySetupUb {
+    using Type = void (LegacyEpilogue::*)();
+    friend constexpr Type ReadMember(LegacySetupUb);
+};
+template struct MetadataAccess<LegacySetupUb, &LegacyEpilogue::SetupUbLayout>;
+
+struct LegacyQuantUbOffset {
+    using Type = uint64_t LegacyEpilogue::*;
+    friend constexpr Type ReadMember(LegacyQuantUbOffset);
+};
+template struct MetadataAccess<LegacyQuantUbOffset, &LegacyEpilogue::quantOutputUbOffset_>;
+
+struct LegacyScaleUbOffset {
+    using Type = uint64_t LegacyEpilogue::*;
+    friend constexpr Type ReadMember(LegacyScaleUbOffset);
+};
+template struct MetadataAccess<LegacyScaleUbOffset, &LegacyEpilogue::quantScaleOutputUbOffset_>;
+
 struct Metadata {
     int64_t smoothOffset;
     uint64_t smoothUbOffset;
     uint64_t scaleBlockUbOffset;
+    uint64_t ordinaryQuantUbOffset;
+    uint64_t ordinaryScaleUbOffset;
+    uint64_t dav9201;
 };
 
 // Run only metadata methods on AIC, where the epilogue constructor/destructor have no event side effects.
@@ -155,16 +183,28 @@ struct Metadata {
 __global__ __aicore__ void InspectEpilogueMetadata(GM_ADDR result, int64_t expert, int64_t halfN, int64_t tileNOffset,
                                                    int64_t previousOffset)
 {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202)
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);
+#else
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
     if ASCEND_IS_AIC {
         Epilogue epilogue;
         (epilogue.*ReadMember(SetupUb{}))();
         epilogue.SetSmoothScaleOffset(previousOffset);
         epilogue.UpdateNextProblem(asc::te::make_shape(17L, halfN, 128L));
         epilogue.SetSmoothScaleOffset(expert * halfN + tileNOffset);
-        *reinterpret_cast<__gm__ Metadata*>(result) = {epilogue.*ReadMember(SmoothOffset{}),
-                                                       epilogue.*ReadMember(SmoothUbOffset{}),
-                                                       epilogue.*ReadMember(ScaleBlockUbOffset{})};
+        LegacyEpilogue ordinary;
+        (ordinary.*ReadMember(LegacySetupUb{}))();
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+        constexpr uint64_t dav9201 = 1UL;
+#else
+        constexpr uint64_t dav9201 = 0UL;
+#endif
+        *reinterpret_cast<__gm__ Metadata*>(result) = {
+            epilogue.*ReadMember(SmoothOffset{}),        epilogue.*ReadMember(SmoothUbOffset{}),
+            epilogue.*ReadMember(ScaleBlockUbOffset{}),  ordinary.*ReadMember(LegacyQuantUbOffset{}),
+            ordinary.*ReadMember(LegacyScaleUbOffset{}), dav9201};
     }
 }
 
@@ -184,6 +224,15 @@ public:
 private:
     GM_ADDR address_;
 };
+
+TEST(WqgmmSwigluMxAssemblyTest, ContinuousPairKWindowPreservesPerVectorStorage)
+{
+    using Prologue = Blaze::Gemm::Kernel::GroupedWeightPrologueMx<fp8_e4m3fn_t, fp4x2_e2m1_t, bfloat16_t, true>;
+    EXPECT_EQ(Prologue::GetContinuousPairKBlock<1UL>(17UL, 64UL), 256UL);
+    EXPECT_EQ(Prologue::GetContinuousPairKBlock<1UL>(17UL, 128UL), 128UL);
+    EXPECT_EQ(Prologue::GetContinuousPairKBlock<2UL>(17UL, 64UL), 512UL);
+    EXPECT_EQ(Prologue::GetContinuousPairKBlock<2UL>(17UL, 128UL), 256UL);
+}
 
 TEST(WqgmmSwigluMxAssemblyTest, DefaultParamsKeepOptionalSmoothingDisabled)
 {
@@ -294,7 +343,8 @@ TEST_P(WqgmmSwigluMxMetadataTest, ExpertChannelOffsetAndTimeSharedUbBudget)
     const auto& item = GetParam();
     MetadataBuffer buffer;
     ASSERT_NE(buffer.Get(), nullptr);
-    *reinterpret_cast<Metadata*>(buffer.Get()) = {-1, UB_BYTES + 1, UB_BYTES + 1};
+    *reinterpret_cast<Metadata*>(buffer.Get()) = {
+        -1, A6_UB_BYTES + 1, A6_UB_BYTES + 1, A6_UB_BYTES + 1, A6_UB_BYTES + 1, 2UL};
     AscendC::SetKernelMode(KernelMode::MIX_MODE);
     ASSERT_TRUE(KERNEL_RUN_KF(InspectEpilogueMetadata, 1, buffer.Get(), item.expert, item.halfN, item.tileNOffset,
                               item.previousOffset));
@@ -302,14 +352,25 @@ TEST_P(WqgmmSwigluMxMetadataTest, ExpertChannelOffsetAndTimeSharedUbBudget)
     // Offsets count FP32 elements. This checks the epilogue contract, not assembly group-list traversal.
     EXPECT_EQ(actual.smoothOffset, item.expected);
     EXPECT_LT(actual.smoothOffset, (item.expert + 1) * item.halfN);
-    EXPECT_EQ(actual.scaleBlockUbOffset, 196UL * 1024UL);
-    EXPECT_EQ(actual.smoothUbOffset, SMOOTH_UB_OFFSET);
+    // Use the architecture compiled into the inspected kernel, not the host test compiler's macros.
+    ASSERT_LE(actual.dav9201, 1UL);
+    const bool isA6 = actual.dav9201 == 1UL;
+    const uint64_t expectedSmooth = isA6 ? A6_SMOOTH_UB_OFFSET : SMOOTH_UB_OFFSET;
+    const uint64_t expectedScaleBlock = isA6 ? A6_SCALE_BLOCK_UB_OFFSET : A5_SCALE_BLOCK_UB_OFFSET;
+    const uint64_t scaleBlockBytes = isA6 ? A6_SCALE_BLOCK_BYTES : A5_SCALE_BLOCK_BYTES;
+    EXPECT_EQ(actual.scaleBlockUbOffset, expectedScaleBlock);
+    EXPECT_EQ(actual.smoothUbOffset, expectedSmooth);
     EXPECT_GE(actual.smoothUbOffset, PROLOGUE_UB_END);
-    EXPECT_GE(actual.smoothUbOffset, actual.scaleBlockUbOffset + Epilogue::INPUT_UB_TILE_ELEMENTS);
+    EXPECT_GE(actual.smoothUbOffset, actual.scaleBlockUbOffset + scaleBlockBytes);
     const uint64_t epilogueEnd = actual.smoothUbOffset + item.halfN * sizeof(float);
-    EXPECT_EQ(epilogueEnd, item.halfN == 64 ? 252160UL : 252416UL);
-    EXPECT_LE(epilogueEnd, UB_BYTES);
+    EXPECT_EQ(epilogueEnd, expectedSmooth + item.halfN * sizeof(float));
+    EXPECT_LE(epilogueEnd, isA6 ? A6_UB_BYTES : UB_BYTES);
     EXPECT_LE(PROLOGUE_UB_END + sizeof(float), actual.smoothUbOffset);
+    // Ordinary MX uses a second result slot on DAV9201; the raw scale follows both slots.
+    constexpr uint64_t ordinaryInputBytes = 128UL * KIB;
+    constexpr uint64_t ordinaryOutputSlotBytes = 16UL * KIB;
+    EXPECT_EQ(actual.ordinaryQuantUbOffset, ordinaryInputBytes);
+    EXPECT_EQ(actual.ordinaryScaleUbOffset, ordinaryInputBytes + (isA6 ? 2UL : 1UL) * ordinaryOutputSlotBytes);
 }
 
 TEST(WqgmmSwigluMxMetadataTest, InvalidKBlockInputsDoNotDivideByZero)

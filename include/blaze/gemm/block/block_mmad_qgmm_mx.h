@@ -171,12 +171,12 @@ public:
         orderAL1BL1_ = kAL1_ >= kBL1_;
         scaleKL1_ = Max(params.l1Params.scaleKL1, 1UL);
 
-        scaleKL1SpanA_ = MxScaleKLen<AType>(scaleKL1_);
-        scaleKL1SpanB_ = MxScaleKLen<BType>(scaleKL1_);
         const uint64_t aMAlign = (IS_FP4_A && TRANS_A) ? CeilAlign(baseM_, C0_SIZE_A) : baseM_;
         aL1OneBuffer_ = ElementsToBytes<AType>(aMAlign * CeilAlign(kAL1_, MXFP_DIVISOR_SIZE));
         bL1OneBuffer_ = ElementsToBytes<BType>(baseN_ * CeilAlign(kBL1_, MXFP_DIVISOR_SIZE));
         concatBL1OneBuffer_ = ElementsToBytes<BType>(baseN_ * CONCAT_N_FACTOR * CeilAlign(kBL1_, MXFP_DIVISOR_SIZE));
+        scaleKL1SpanA_ = MxScaleKLen<AType>(scaleKL1_);
+        scaleKL1SpanB_ = MxScaleKLen<BType>(scaleKL1_);
         scaleAL1OneBuffer_ = baseM_ * scaleKL1SpanA_ * sizeof(ScaleAType);
         scaleBL1OneBuffer_ = baseN_ * scaleKL1SpanB_ * sizeof(ScaleBType);
         if (isBias_) {
@@ -390,6 +390,54 @@ public:
     {
         static_assert(IsWeightNz<LayoutB>::value, "Dual-source concatenation only supports NZ/ZN weight layouts.");
         RunConcatN<true>(gmA, gmBLeft, gmBRight, gmScaleA, gmScaleBLeft, gmScaleBRight, ubC, singleShape);
+    }
+
+    // Split concat-N execution so the AIC can compute the next tile while the
+    // previous tile is still being consumed by the AIV epilogue.
+    template <bool HasDualSource, typename TensorA, typename TensorB, typename TensorScaleA, typename TensorScaleB>
+    __aicore__ inline void ComputeConcatN(TensorA gmA, TensorB gmBLeft, TensorB gmBRight, TensorScaleA gmScaleA,
+                                          TensorScaleB gmScaleBLeft, TensorScaleB gmScaleBRight,
+                                          const BlockShape& singleShape)
+    {
+        enablePreAllocation_ = false;
+        const uint64_t curM = asc::te::get<MNK_M>(singleShape);
+        const uint64_t curN = asc::te::get<MNK_N>(singleShape);
+        const uint64_t concatN = curN * CONCAT_N_FACTOR;
+        const uint64_t halfL0CSize = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
+        const uint64_t l0cOffset = (l0cPingPong_ & 1UL) * halfL0CSize;
+        const uint64_t l0cLayoutM = CeilAlign(curM, SPLIT_M_ALIGN);
+        auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, AscendC::Std::Int<C0_SIZE_L0C>>{}(
+            l0cLayoutM, concatN);
+        auto tensorL0C = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(l0cOffset),
+                                              layoutL0C);
+        if (orderAL1BL1_) {
+            RunConcatNWithAOuter<HasDualSource>(tensorL0C, gmA, gmBLeft, gmBRight, gmScaleA, gmScaleBLeft,
+                                                gmScaleBRight, curM, curN, concatN);
+        } else {
+            RunConcatNWithBOuter<HasDualSource>(tensorL0C, gmA, gmBLeft, gmBRight, gmScaleA, gmScaleBLeft,
+                                                gmScaleBRight, curM, curN, concatN);
+        }
+        pendingL0cOffset_ = l0cOffset;
+        pendingL0cLayoutM_ = l0cLayoutM;
+        pendingConcatN_ = concatN;
+        hasPendingConcat_ = true;
+        if (enableL0cPingPong_) {
+            ++l0cPingPong_;
+        }
+    }
+
+    template <typename TensorUbC>
+    __aicore__ inline void FlushConcatN2Ub(TensorUbC& ubC)
+    {
+        if (!hasPendingConcat_) {
+            return;
+        }
+        auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, AscendC::Std::Int<C0_SIZE_L0C>>{}(
+            pendingL0cLayoutM_, pendingConcatN_);
+        auto tensorL0C = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(pendingL0cOffset_),
+                                              layoutL0C);
+        CopyConcatL0C2SingleUb(ubC, tensorL0C, 0UL, 0UL);
+        hasPendingConcat_ = false;
     }
 
 private:
@@ -1105,8 +1153,7 @@ private:
     template <typename TensorUbC, typename TensorL0C>
     __aicore__ inline void CopyConcatL0C2SingleUb(TensorUbC& ubC, TensorL0C tensorL0C, uint64_t, uint64_t)
     {
-        auto copyL0C2UBSplitM = asc::te::make_copy(asc::te::copy_l0c_to_ub{},
-                                                   Blaze::Gemm::Tile::CopyL0C2UBTraitSplitM{});
+        auto copyL0C2UBSplitM = asc::te::make_copy(asc::te::copy_l0c_to_ub{}, Blaze::Gemm::Tile::CopyL0C2UBTraitMix{});
         asc::te::copy(copyL0C2UBSplitM.with(asc::te::l0c_to_ub_params(asc::te::unit_flag_mode::enable_update)), ubC,
                       tensorL0C);
     }
@@ -1200,31 +1247,8 @@ private:
                                       const BlockShape& singleShape)
     {
         // Concat uses its own copy operations; keep its existing allocation behavior.
-        enablePreAllocation_ = false;
-        uint64_t curM = asc::te::get<MNK_M>(singleShape);
-        uint64_t curN = asc::te::get<MNK_N>(singleShape);
-        const uint64_t concatN = curN * CONCAT_N_FACTOR;
-        const uint64_t halfL0CSize = AscendC::TOTAL_L0C_SIZE / DOUBLE_BUFFER_COUNT;
-        uint64_t l0cOffset = (l0cPingPong_ & 1UL) * halfL0CSize;
-        uint64_t l0cLayoutM = curM;
-        l0cLayoutM = CeilAlign(curM, SPLIT_M_ALIGN);
-        auto layoutL0C = asc::te::frame_layout_format<asc::te::nz_layout_ptn, AscendC::Std::Int<C0_SIZE_L0C>>{}(
-            l0cLayoutM, concatN);
-        auto tensorL0C = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::l0c, float>(l0cOffset),
-                                              layoutL0C);
-
-        if (orderAL1BL1_) {
-            RunConcatNWithAOuter<HasDualSource>(tensorL0C, gmA, gmBLeft, gmBRight, gmScaleA, gmScaleBLeft,
-                                                gmScaleBRight, curM, curN, concatN);
-        } else {
-            RunConcatNWithBOuter<HasDualSource>(tensorL0C, gmA, gmBLeft, gmBRight, gmScaleA, gmScaleBLeft,
-                                                gmScaleBRight, curM, curN, concatN);
-        }
-
-        CopyConcatL0C2SingleUb(ubC, tensorL0C, curM, curN);
-        if (enableL0cPingPong_) {
-            l0cPingPong_++;
-        }
+        ComputeConcatN<HasDualSource>(gmA, gmBLeft, gmBRight, gmScaleA, gmScaleBLeft, gmScaleBRight, singleShape);
+        FlushConcatN2Ub(ubC);
     }
 
 private:
@@ -1260,6 +1284,10 @@ private:
     bool isBias_{false};
     bool enableL0cPingPong_{false};
     bool enablePreAllocation_{false};
+    uint64_t pendingL0cOffset_{0};
+    uint64_t pendingL0cLayoutM_{0};
+    uint64_t pendingConcatN_{0};
+    bool hasPendingConcat_{false};
 };
 
 } // namespace Block

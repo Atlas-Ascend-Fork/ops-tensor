@@ -42,6 +42,22 @@ constexpr uint32_t VECTOR_SUBBLOCK_COUNT = 2;
 constexpr uint64_t MX_QUANT_COMPUTE_ALIGN = 64UL;
 constexpr uint32_t MAX_SINGLE_MN = 64 * 256;
 constexpr uint32_t UB_BYTES_PER_KIB = 1024U;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+constexpr uint32_t A8W4_OUTPUT_EVENT_BASE = 5U;
+// Full 256-row single-buffer layout for the V3 A8W4 fast epilogue (374,272 B <= 385,024 B UB).
+constexpr uint32_t A8W4_MAX_M = 256U;
+constexpr uint32_t A8W4_MAX_OUT_N = 128U;
+constexpr uint32_t A8W4_MAX_SCALE_N = 4U;
+constexpr uint32_t A8W4_INPUT_UB_OFFSET = 0U;
+constexpr uint32_t A8W4_GLU_RES_UB_OFFSET = 256U * UB_BYTES_PER_KIB;
+constexpr uint32_t A8W4_MAX_EXP_UB_OFFSET = 320U * UB_BYTES_PER_KIB;
+constexpr uint32_t A8W4_SCALE_OUTPUT_UB_OFFSET = 322U * UB_BYTES_PER_KIB;
+constexpr uint32_t A8W4_HALF_SCALE_UB_OFFSET = 323U * UB_BYTES_PER_KIB;
+constexpr uint32_t A8W4_QUANT_OUTPUT_UB_OFFSET = 325U * UB_BYTES_PER_KIB;
+constexpr uint32_t A8W4_SCALE_BLOCK_UB_OFFSET = 357U * UB_BYTES_PER_KIB;
+constexpr uint64_t A8W4_SMOOTH_SCALE_UB_OFFSET = 365UL * UB_BYTES_PER_KIB;
+constexpr uint64_t A8W4_UB_CAPACITY_BYTES = 376UL * UB_BYTES_PER_KIB;
+#else
 constexpr uint32_t A8W4_INPUT_UB_OFFSET = 64U * UB_BYTES_PER_KIB;
 constexpr uint32_t A8W4_OUTPUT_EVENT_BASE = 5U;
 constexpr uint32_t A8W4_QUANT_OUTPUT_UB_OFFSET = 212U * UB_BYTES_PER_KIB;
@@ -49,6 +65,7 @@ constexpr uint32_t A8W4_SCALE_OUTPUT_UB_OFFSET = 96U * UB_BYTES_PER_KIB;
 constexpr uint32_t A8W4_MAX_EXP_UB_OFFSET = 192U * UB_BYTES_PER_KIB;
 constexpr uint32_t A8W4_HALF_SCALE_UB_OFFSET = 97U * UB_BYTES_PER_KIB;
 constexpr uint32_t A8W4_SCALE_BLOCK_UB_OFFSET = 196U * UB_BYTES_PER_KIB;
+#endif
 constexpr uint32_t OUTPUT_SLOT_COUNT = 2U;
 constexpr uint32_t OUTPUT_DATA_SLOT_BYTES = MAX_SINGLE_MN;
 constexpr uint32_t OUTPUT_SCALE_SLOT_BYTES = MAX_SINGLE_MN / OUTPUT_SLOT_COUNT;
@@ -59,8 +76,39 @@ constexpr uint16_t FP8_E4M3_MAX_EXP = 0x0400;
 constexpr uint16_t FP8_E5M2_MAX_EXP = 0x0780;
 constexpr float FP8_E4M3_MAX_VALUE = 448.0f;
 constexpr float FP8_E5M2_MAX_VALUE = 57344.0f;
+constexpr uint16_t FP4_E2M1_MAX_EXP = 0x0100;
+constexpr uint16_t FP4_E1M2_MAX_EXP = 0;
+constexpr float FP4_E2M1_MAX_VALUE = 6.0F;
+constexpr float FP4_E1M2_MAX_VALUE = 1.75F;
 constexpr int8_t FLOAT_OVERFLOW_MODE_CTRL = 60;
 } // namespace Constant
+
+namespace detail {
+// The default also preserves initialization for inactive non-quantized instances.
+template <typename T>
+struct SwigluQuantRange {
+    static constexpr uint16_t MAX_EXP = Constant::FP8_E4M3_MAX_EXP;
+    static constexpr float MAX_VALUE = Constant::FP8_E4M3_MAX_VALUE;
+};
+
+template <>
+struct SwigluQuantRange<fp8_e5m2_t> {
+    static constexpr uint16_t MAX_EXP = Constant::FP8_E5M2_MAX_EXP;
+    static constexpr float MAX_VALUE = Constant::FP8_E5M2_MAX_VALUE;
+};
+
+template <>
+struct SwigluQuantRange<fp4x2_e2m1_t> {
+    static constexpr uint16_t MAX_EXP = Constant::FP4_E2M1_MAX_EXP;
+    static constexpr float MAX_VALUE = Constant::FP4_E2M1_MAX_VALUE;
+};
+
+template <>
+struct SwigluQuantRange<fp4x2_e1m2_t> {
+    static constexpr uint16_t MAX_EXP = Constant::FP4_E1M2_MAX_EXP;
+    static constexpr float MAX_VALUE = Constant::FP4_E1M2_MAX_VALUE;
+};
+} // namespace detail
 
 #ifdef __NPU_ARCH__
 constexpr AscendC::Reg::CastTrait CT_SWIGLU_FP32_TO_16 = {AscendC::Reg::RegLayout::ZERO, AscendC::Reg::SatMode::NO_SAT,
@@ -76,6 +124,9 @@ constexpr AscendC::Reg::DivSpecificMode DIV_MODE = {
 constexpr AscendC::Reg::DivSpecificMode A8W4_MODE2_DIV_1ULP = {
     AscendC::Reg::MaskMergeMode::ZEROING,
     false,
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+    AscendC::DivAlgo::PRECISION_1ULP_FTZ_TRUE,
+#endif
 };
 #endif // __NPU_ARCH__
 
@@ -104,11 +155,18 @@ public:
     static constexpr bool DIRECT_OUTPUT = DirectOutput_;
     static constexpr bool DIRECT_BF16_OUTPUT = DIRECT_OUTPUT && AscendC::IsSameType<DataTypeOut, bfloat16_t>::value;
     static constexpr bool ENABLE_SMOOTH_SCALE = EnableSmoothScale_;
-    // Opt-in compile-time selection of the V3 A8W4 epilogue: dedicated UB layout,
-    // double-buffered output, smooth-scale prefetch, and fused SwiGLU/MX quant stages.
+    // Opt-in V3 A8W4 epilogue: dedicated UB layout, smooth-scale prefetch,
+    // fused SwiGLU/MX quant, and architecture-specific output buffering.
     // "FAST" is the historical specialization name, not a per-shape speed guarantee.
     // The default false keeps legacy instantiations on their existing implementation.
     static constexpr bool A8W4_V3_FAST = A8W4V3Fast_;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+    static constexpr bool DOUBLE_BUFFER_QUANT = !DIRECT_OUTPUT && !A8W4_V3_FAST;
+    static_assert(!A8W4_V3_FAST || Blaze::Gemm::IsFp8<DataTypeOut>(),
+                  "The DAV9201 V3 A8W4 fast epilogue requires FP8 output.");
+#else
+    static constexpr bool DOUBLE_BUFFER_QUANT = false;
+#endif
     static_assert(!A8W4_V3_FAST || (ENABLE_SMOOTH_SCALE && !DIRECT_OUTPUT),
                   "The V3 A8W4 fast path requires the MX expert-smoothing specialization.");
     static_assert(!ENABLE_SMOOTH_SCALE || !DIRECT_OUTPUT,
@@ -197,13 +255,20 @@ public:
                 singleN_ = columns;
             }
             if (params_->smoothScaleGmAddr != nullptr && smoothScalePrefetchedColumns_ < singleN_) {
+                if (smoothScaleLoaded_) {
+                    // Only synchronize V->MTE2 when overwriting a previously cached smooth-scale row.
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+                }
                 CopySmoothScaleToUb();
                 smoothScalePrefetchedColumns_ = singleN_;
+                smoothScaleLoaded_ = true;
             }
         }
     }
 
 private:
+    static constexpr uint64_t OUTPUT_PACK_FACTOR = Blaze::Gemm::IsFp4<DataTypeOut>() ? 2UL : 1UL;
     __aicore__ inline auto MakeUbTensor(const AccumulatorTensorParams& params, UbTensorKind kind) const;
 
     template <class T>
@@ -257,7 +322,7 @@ private:
                     R::LoadAlign(factor, p.smooth + block * LANES);
                     R::Mul(result, result, factor, mask);
                 }
-                R::Cast<bfloat16_t, float, CT_SWIGLU_FP32_TO_16>(rounded, result, mask);
+                R::Cast<bfloat16_t, float, CT_FP32_TO_BF16>(rounded, result, mask);
                 R::StoreAlign<bfloat16_t, R::StoreDist::DIST_PACK_B32>(p.output + row * p.outputPitch + block * LANES,
                                                                        rounded, mask);
             }
@@ -293,6 +358,7 @@ private:
     uint64_t smoothScaleUbOffset_{0};
     int64_t smoothScaleOffset_{0L};
     uint32_t smoothScalePrefetchedColumns_{0};
+    bool smoothScaleLoaded_{false};
 
     // ---- Dimensions ----
     int64_t n_{0};
@@ -317,7 +383,11 @@ __aicore__ inline BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataType
         return;
     }
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(OUTPUT_EVENT_BASE);
-    if constexpr (A8W4_V3_FAST) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+    if constexpr (DOUBLE_BUFFER_QUANT) {
+#else
+    if constexpr (A8W4_V3_FAST || DOUBLE_BUFFER_QUANT) {
+#endif
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(OUTPUT_EVENT_BASE + 1);
     }
 }
@@ -331,7 +401,11 @@ __aicore__ inline BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataType
         return;
     }
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(OUTPUT_EVENT_BASE);
-    if constexpr (A8W4_V3_FAST) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+    if constexpr (DOUBLE_BUFFER_QUANT) {
+#else
+    if constexpr (A8W4_V3_FAST || DOUBLE_BUFFER_QUANT) {
+#endif
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(OUTPUT_EVENT_BASE + 1);
     }
 }
@@ -406,17 +480,9 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
     }
     subBlockIdx_ = static_cast<uint32_t>(AscendC::GetSubBlockIdx());
 
-    if constexpr (AscendC::IsSameType<DataTypeOut, fp8_e4m3fn_t>::value) {
-        fpEmax_ = Constant::FP8_E4M3_MAX_EXP;
-        invDstTypeMax_ = Constant::RECIPROCAL_NUMERATOR / Constant::FP8_E4M3_MAX_VALUE;
-    } else if constexpr (AscendC::IsSameType<DataTypeOut, fp8_e5m2_t>::value) {
-        fpEmax_ = Constant::FP8_E5M2_MAX_EXP;
-        invDstTypeMax_ = Constant::RECIPROCAL_NUMERATOR / Constant::FP8_E5M2_MAX_VALUE;
-    } else {
-        // Preserve initialization for legacy, inactive non-FP8 template combinations.
-        fpEmax_ = Constant::FP8_E4M3_MAX_EXP;
-        invDstTypeMax_ = Constant::RECIPROCAL_NUMERATOR / Constant::FP8_E4M3_MAX_VALUE;
-    }
+    using Range = detail::SwigluQuantRange<DataTypeOut>;
+    fpEmax_ = Range::MAX_EXP;
+    invDstTypeMax_ = Constant::RECIPROCAL_NUMERATOR / Range::MAX_VALUE;
 }
 
 template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
@@ -438,6 +504,44 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
     }
 
     if constexpr (A8W4_V3_FAST) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+        // Full 256-row single-buffer layout (mirrors the V2 ASW UB plan):
+        // input [0,256K), gluRes [256K,320K), maxExp [320K,322K), raw scale
+        // [322K,323K), halfScale [323K,325K), yFp8 [325K,357K), scaleBlock
+        // [357K,365K), smooth [365K,365.5K). Total 374,272 B <= 385,024 B.
+        constexpr uint32_t kInputBytes = Constant::A8W4_MAX_M * Constant::SWIGLU_HALF_COUNT * Constant::A8W4_MAX_OUT_N *
+                                         sizeof(DataTypeIn);
+        constexpr uint32_t kGluResBytes = Constant::A8W4_MAX_M * Constant::A8W4_MAX_OUT_N * sizeof(bfloat16_t);
+        constexpr uint32_t kMaxExpBytes = Constant::A8W4_MAX_M * Constant::A8W4_MAX_SCALE_N * sizeof(uint16_t);
+        constexpr uint32_t kScaleOutBytes = Constant::A8W4_MAX_M * Constant::A8W4_MAX_SCALE_N * sizeof(int8_t);
+        constexpr uint32_t kHalfScaleBytes = Constant::A8W4_MAX_M * Constant::A8W4_MAX_SCALE_N * sizeof(uint16_t);
+        constexpr uint32_t kQuantOutBytes = Constant::A8W4_MAX_M * Constant::A8W4_MAX_OUT_N * sizeof(int8_t);
+        constexpr uint32_t kScaleBlockBytes = Constant::A8W4_MAX_M * AscendC::ONE_BLK_SIZE;
+        constexpr uint32_t kSmoothBytes = Constant::SMOOTH_SCALE_MAX_COLUMNS * sizeof(float);
+        static_assert(Constant::A8W4_INPUT_UB_OFFSET + kInputBytes <= Constant::A8W4_GLU_RES_UB_OFFSET,
+                      "A8W4 fast input region overlaps gluRes.");
+        static_assert(Constant::A8W4_GLU_RES_UB_OFFSET + kGluResBytes <= Constant::A8W4_MAX_EXP_UB_OFFSET,
+                      "A8W4 fast gluRes overlaps max-exp staging.");
+        static_assert(Constant::A8W4_MAX_EXP_UB_OFFSET + kMaxExpBytes <= Constant::A8W4_SCALE_OUTPUT_UB_OFFSET,
+                      "A8W4 fast max-exp staging overlaps raw scale output.");
+        static_assert(Constant::A8W4_SCALE_OUTPUT_UB_OFFSET + kScaleOutBytes <= Constant::A8W4_HALF_SCALE_UB_OFFSET,
+                      "A8W4 fast raw scale output overlaps half-scale staging.");
+        static_assert(Constant::A8W4_HALF_SCALE_UB_OFFSET + kHalfScaleBytes <= Constant::A8W4_QUANT_OUTPUT_UB_OFFSET,
+                      "A8W4 fast half-scale staging overlaps quant output.");
+        static_assert(Constant::A8W4_QUANT_OUTPUT_UB_OFFSET + kQuantOutBytes <= Constant::A8W4_SCALE_BLOCK_UB_OFFSET,
+                      "A8W4 fast quant output overlaps scale-block staging.");
+        static_assert(Constant::A8W4_SCALE_BLOCK_UB_OFFSET + kScaleBlockBytes <= Constant::A8W4_SMOOTH_SCALE_UB_OFFSET,
+                      "A8W4 fast scale-block staging overlaps smooth scale row.");
+        static_assert(Constant::A8W4_SMOOTH_SCALE_UB_OFFSET + kSmoothBytes <= Constant::A8W4_UB_CAPACITY_BYTES,
+                      "A8W4 fast UB layout exceeds capacity.");
+        quantOutputUbOffset_ = Constant::A8W4_QUANT_OUTPUT_UB_OFFSET;
+        quantScaleOutputUbOffset_ = Constant::A8W4_SCALE_OUTPUT_UB_OFFSET;
+        maxExpUbOffset_ = Constant::A8W4_MAX_EXP_UB_OFFSET;
+        halfScaleUbOffset_ = Constant::A8W4_HALF_SCALE_UB_OFFSET;
+        quantScaleBlockOutputUbOffset_ = Constant::A8W4_SCALE_BLOCK_UB_OFFSET;
+        gluResUbOffset_ = Constant::A8W4_GLU_RES_UB_OFFSET;
+        smoothScaleUbOffset_ = Constant::A8W4_SMOOTH_SCALE_UB_OFFSET;
+#else
         quantOutputUbOffset_ = Constant::A8W4_QUANT_OUTPUT_UB_OFFSET;
         quantScaleOutputUbOffset_ = Constant::A8W4_SCALE_OUTPUT_UB_OFFSET;
         maxExpUbOffset_ = Constant::A8W4_MAX_EXP_UB_OFFSET;
@@ -445,11 +549,14 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
         quantScaleBlockOutputUbOffset_ = Constant::A8W4_SCALE_BLOCK_UB_OFFSET;
         gluResUbOffset_ = V3_INPUT_OFFSET;
         smoothScaleUbOffset_ = Constant::SMOOTH_SCALE_UB_OFFSET;
+#endif
         return;
     }
+    constexpr uint32_t quantOutputBytes = (DOUBLE_BUFFER_QUANT ? Constant::OUTPUT_SLOT_COUNT : 1U) *
+                                          Constant::OUTPUT_DATA_SLOT_BYTES;
     quantOutputUbOffset_ = afterIn;
-    quantScaleOutputUbOffset_ = afterIn + Constant::MAX_SINGLE_MN * sizeof(int8_t);
-    constexpr uint32_t afterIO = afterIn + Constant::MAX_SINGLE_MN * sizeof(int8_t) +
+    quantScaleOutputUbOffset_ = afterIn + quantOutputBytes;
+    constexpr uint32_t afterIO = afterIn + quantOutputBytes +
                                  Constant::MAX_SINGLE_MN / AscendC::ONE_BLK_SIZE * sizeof(int8_t);
     gluResUbOffset_ = afterIO;
     constexpr uint32_t afterIOAndGlu = afterIO + Constant::MAX_SINGLE_MN * sizeof(bfloat16_t);
@@ -464,9 +571,12 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
     static_assert(Constant::SMOOTH_SCALE_UB_OFFSET + Constant::SMOOTH_SCALE_MAX_COLUMNS * sizeof(float) <=
                       Constant::UB_CAPACITY_BYTES,
                   "The smooth scale row must fit in the reserved UB tail.");
-    smoothScaleUbOffset_ = ENABLE_SMOOTH_SCALE ?
-                               Constant::SMOOTH_SCALE_UB_OFFSET :
-                               quantScaleBlockOutputUbOffset_ + Constant::MAX_SINGLE_MN * sizeof(int8_t);
+    constexpr uint32_t afterScaleBlock = afterIOAndGluExp +
+                                         Constant::MAX_SINGLE_MN / AscendC::ONE_BLK_SIZE * sizeof(uint16_t) +
+                                         Constant::MAX_SINGLE_MN * sizeof(int8_t);
+    static_assert(!DOUBLE_BUFFER_QUANT || afterScaleBlock <= Constant::UB_CAPACITY_BYTES,
+                  "Two quant output slots must fit in the epilogue UB layout.");
+    smoothScaleUbOffset_ = ENABLE_SMOOTH_SCALE ? Constant::SMOOTH_SCALE_UB_OFFSET : afterScaleBlock;
 }
 
 template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
@@ -476,7 +586,10 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutp
                            A8W4V3Fast_>::UpdateGlobalAddr(const OutputOffsets& baseOffsets)
 {
     if ASCEND_IS_AIV {
-        outputGmAddr_ = reinterpret_cast<__gm__ DataTypeOut*>(params_->yGmAddr) + baseOffsets.yOffset;
+        // FP4 uses byte-packed output. The public MX path aligns N/2 and each N tile
+        // offset to whole FP4 pairs, so both group and tile offsets are even.
+        outputGmAddr_ = reinterpret_cast<__gm__ DataTypeOut*>(params_->yGmAddr) +
+                        (baseOffsets.yOffset / OUTPUT_PACK_FACTOR);
         if constexpr (!DIRECT_OUTPUT) {
             quantScaleGmAddr_ = reinterpret_cast<__gm__ int8_t*>(params_->yScaleGmAddr) + baseOffsets.yScaleOffset;
         }
@@ -526,7 +639,15 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutp
                         outputOffsets.yScaleOffset + static_cast<int64_t>(mOffset) * scaleN_);
         return;
     }
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+    const uint64_t quantDataBase = quantOutputUbOffset_;
+    const uint64_t quantScaleBlockBase = quantScaleBlockOutputUbOffset_;
+    const uint32_t slot = DOUBLE_BUFFER_QUANT ? outputSlot_ : 0U;
+    if constexpr (DOUBLE_BUFFER_QUANT) {
+        quantOutputUbOffset_ = quantDataBase + slot * Constant::OUTPUT_DATA_SLOT_BYTES;
+        quantScaleBlockOutputUbOffset_ = quantScaleBlockBase + slot * Constant::OUTPUT_SCALE_SLOT_BYTES;
+    } else {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+    }
 
     if constexpr (ENABLE_SMOOTH_SCALE) {
         if (params_->smoothScaleGmAddr != nullptr) {
@@ -538,19 +659,27 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutp
     int64_t yOffset = outputOffsets.yOffset + static_cast<int64_t>(mOffset) * n_;
     int64_t yScaleOffset{0};
     if constexpr (!DIRECT_OUTPUT) {
+        if constexpr (DOUBLE_BUFFER_QUANT) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(slot);
+        }
         ComputeMxQuant(static_cast<uint16_t>(singleMInVec));
         yScaleOffset = outputOffsets.yScaleOffset + static_cast<int64_t>(mOffset) * scaleN_;
         TransMxScaleLayout(static_cast<uint16_t>(singleMInVec), static_cast<uint16_t>(scaleBlockN_));
     }
 
-    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
-    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(slot);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(slot);
     CopyOutputFromUb2Gm(static_cast<uint64_t>(singleMInVec), yOffset);
     if constexpr (!DIRECT_OUTPUT) {
         CopyScaleFromUb2Gm(static_cast<uint64_t>(singleMInVec), yScaleOffset);
     }
 
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(slot);
+    if constexpr (DOUBLE_BUFFER_QUANT) {
+        outputSlot_ = (slot + 1U) % Constant::OUTPUT_SLOT_COUNT;
+        quantOutputUbOffset_ = quantDataBase;
+        quantScaleBlockOutputUbOffset_ = quantScaleBlockBase;
+    }
 }
 
 template <typename DataTypeOut_, typename DataTypeIn_, typename DataTypeScale_, bool DirectOutput_,
@@ -563,9 +692,10 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutp
     int64_t nUbAligned;
     int64_t gmRowPitch;
 
-    nValid = static_cast<int64_t>(singleN_);
-    nUbAligned = static_cast<int64_t>(Blaze::Gemm::Align64(static_cast<uint64_t>(singleN_)));
-    gmRowPitch = n_;
+    nValid = static_cast<int64_t>((singleN_ / OUTPUT_PACK_FACTOR));
+    nUbAligned = static_cast<int64_t>((Blaze::Gemm::Align64(static_cast<uint64_t>(singleN_)) / OUTPUT_PACK_FACTOR));
+    gmRowPitch = (n_ / OUTPUT_PACK_FACTOR);
+    gmOffset = (gmOffset / OUTPUT_PACK_FACTOR);
 
     auto ubLayout = Gemm::MakeNDExtLayout(static_cast<int64_t>(blockCount), nValid, nUbAligned);
     auto gmLayout = Gemm::MakeNDExtLayout(static_cast<int64_t>(blockCount), nValid, gmRowPitch);
@@ -783,7 +913,11 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
                     AscendC::Reg::Muls(verg2, verg1, -params_->gluAlpha, mask);
                     AscendC::Reg::Exp(verg3, verg2, mask);
                     AscendC::Reg::Adds(verg4, verg3, scalarOne, mask);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+                    AscendC::Reg::Div<float, &A8W4_MODE2_DIV_1ULP>(swishOutput, verg1, verg4, mask);
+#else
                     AscendC::Reg::Div<float, &DIV_MODE>(swishOutput, verg1, verg4, mask);
+#endif
                     AscendC::Reg::Mins(gateInput, gateInput, params_->clampLimit, mask);
                     AscendC::Reg::Maxs(gateInput, gateInput, -params_->clampLimit, mask);
                     AscendC::Reg::Adds(gateInput, gateInput, params_->gluBias, mask);
@@ -840,14 +974,19 @@ __aicore__ inline void BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, Dat
                             Constant::MX_SCALE_REDUCTION_MASK, false};
     Tile::MxQuant<DataTypeOut> mx;
     if constexpr (A8W4_V3_FAST) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+        // Wait until the previous tile's MTE3 finished reading yFp8/scaleBlock before overwriting them.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(OUTPUT_EVENT_BASE);
+        mx.GroupMaxExp(gluResTensor, maxExpTensor, totalDataInUb, useCublas);
+        mx.GenScale(maxExpTensor, yScaleTensor, reciprocalTensor, cfg, totalScaleInUb);
+#else
         mx.GroupMaxAndScale(gluResTensor, maxExpTensor, yScaleTensor, reciprocalTensor, cfg, totalDataInUb,
                             totalScaleInUb);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputSlot_ + OUTPUT_EVENT_BASE);
+#endif
     } else {
         mx.GroupMaxExp(gluResTensor, maxExpTensor, totalDataInUb, useCublas);
         mx.GenScale(maxExpTensor, yScaleTensor, reciprocalTensor, cfg, totalScaleInUb);
-    }
-    if constexpr (A8W4_V3_FAST) {
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(outputSlot_ + OUTPUT_EVENT_BASE);
     }
     mx.Quantize(gluResTensor, reciprocalTensor, yTensor, totalDataInUb);
 }
@@ -858,6 +997,17 @@ __aicore__ inline void
 BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutput_, EnableSmoothScale_,
                            A8W4V3Fast_>::RunA8w4V3Output(uint32_t rows, int64_t yOffset, int64_t yScaleOffset)
 {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+    PrefetchSmoothScale();
+    ComputeSwiglu(static_cast<uint16_t>(rows));
+    ComputeMxQuant(static_cast<uint16_t>(rows));
+    TransMxScaleLayout(static_cast<uint16_t>(rows), static_cast<uint16_t>(scaleBlockN_));
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT_BASE);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(OUTPUT_EVENT_BASE);
+    CopyOutputFromUb2Gm(rows, yOffset);
+    CopyScaleFromUb2Gm(rows, yScaleOffset);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(OUTPUT_EVENT_BASE);
+#else
     const uint32_t rowPitch = static_cast<uint32_t>(Blaze::Gemm::Align64(static_cast<uint64_t>(singleN_)));
     const uint32_t rowsPerSlot = Constant::OUTPUT_DATA_SLOT_BYTES / rowPitch;
     const uint64_t dataBase = quantOutputUbOffset_;
@@ -884,6 +1034,7 @@ BlockEpilogueSwigluMxQuant<DataTypeOut_, DataTypeIn_, DataTypeScale_, DirectOutp
     inputRowOffset_ = 0;
     quantOutputUbOffset_ = dataBase;
     quantScaleBlockOutputUbOffset_ = scaleBase;
+#endif
 }
 
 } // namespace Block

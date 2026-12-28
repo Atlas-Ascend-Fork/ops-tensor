@@ -193,7 +193,7 @@ Transformer 的生产适配和 host tiling 映射位于 ops-transformer 的
 
 ### 融合计算与入口
 
-`GmmWeightQuantMxKernel` 在同一个模板类内，根据是否配置Epilogue，通过 `if constexpr` 选择 `RunGm` 或 `RunEpilogue`，不再单独定义后处理类特化。非空Epilogue分支将MX A8W4 Grouped Matmul、mode 2 SwiGLU、可选expert smooth和MXFP8量化组装为AIC:AIV=1:2的TensorAPI Kernel。中间矩阵结果由Fixpipe从L0C写入UB，不落GM。
+`GmmWeightQuantMxKernel` 在同一个模板类内，根据是否配置Epilogue，通过 `if constexpr` 选择 `RunGm` 或 `RunEpilogue`，不再单独定义后处理类特化。非空Epilogue分支将MX A8W4 Grouped Matmul、mode 2 SwiGLU、可选expert smooth和MXFP8量化组装为 TensorAPI Kernel，Ascend 950 的 AIC:AIV=1:2，DAV9201 使用1:1。中间矩阵结果由Fixpipe从L0C写入UB，不落GM。
 
 `Params` 按编译期配置选择原GM参数或UB后处理参数，调用方仍通过 `Kernel::Params` 和 `operator()` 传入参数；分支专用成员也按编译期配置选择。
 
@@ -257,11 +257,11 @@ Kernel把局部epilogue参数的`inputScale`设为64，恢复FP4转换的数值�
 
 ### 缓冲与同步
 
-新路径权重输入区为64 KiB、转换输出区为128 KiB；Epilogue的FP32输入从64 KiB处开始，与权重暂存区按阶段复用。量化输出和打包scale使用独立双缓冲；smooth行位于246 KiB处，最多128个FP32元素。总地址范围不超过248 KiB UB。
+950 的权重输入区为64 KiB、转换输出区为128 KiB，Epilogue的FP32输入从64 KiB开始，按阶段复用权重暂存区。量化输出和打包scale使用独立双缓冲，smooth行位于246 KiB，总地址范围不超过248 KiB。DAV9201 的 fast 后处理使用256行整tile布局，FP32输入从0开始，FP8输出从325 KiB、打包scale从357 KiB、smooth从365 KiB开始，单输出缓冲容量上限为376 KiB。完整区域划分见 [SwiGLU MX Epilogue](../../epilogue/block/block_epilogue_swiglu_mx_quant.md#资源与校验边界)。
 
 - K循环内使用L1双缓冲和AIC/AIV生产消费通知。
-- 结果就绪使用mode 4的2/18；输入UB可复用通知使用3/19。
-- Epilogue新路径使用独立本地事件5/6，保护两组输出槽位。
+- SwiGLU 结果就绪通知使用 `Sync::SYNC_MODE_INTRA`(mode 4) 的 `Sync::MIX_AIC_SYNC_AIV_FLAG`(0)；输入 UB 可复用通知使用 `Sync::MIX_AIV_SYNC_AIC_FLAG`(1)；仅 `MIX_CV_RATIO > 1`（如 950 1:2）时镜像发送 `+16`。
+- Epilogue fast 路径在 950 双输出槽使用本地事件 5/6，在 DAV9201 单输出槽仅使用本地事件 5（普通 MX 双输出槽使用事件 0/1）。
 - 模式和第二颗AIV的flag偏移复用公共sync常量；保留原pipe和等待顺序。
 
 同一expert、同一通道tile的smooth行会被缓存；切换expert或通道后重新搬入。关闭smooth时不搬运该输入。

@@ -472,6 +472,14 @@ private:
         depth = depth < maxDepth ? depth : maxDepth;
         ka = depth * kb;
         k0 = rows <= SMALL_TILE_LIMIT && columns <= SMALL_TILE_LIMIT ? MEDIUM_K : SMALL_K;
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 9201
+        // Each L0A/L0B ping-pong slot is half of TOTAL_L0A_SIZE (32 KiB). Rows larger than 256
+        // (used by the A8W4 M=512 tile) need a 64-K L0 slice so one A operand stays in one slot.
+        if (alignedRows * k0 > AscendC::TOTAL_L0A_SIZE / DOUBLE_BUFFER_COUNT ||
+            columns * k0 > AscendC::TOTAL_L0A_SIZE / DOUBLE_BUFFER_COUNT) {
+            k0 = SMALL_K / DOUBLE_BUFFER_COUNT;
+        }
+#endif
     }
 
     /*!
@@ -510,8 +518,9 @@ private:
     static constexpr auto COPY_L1_TO_L0SCALE_A_ATOM = asc::te::make_copy(asc::te::copy_l1_to_l0scalea{});
     static constexpr auto COPY_L1_TO_L0SCALE_B_ATOM = asc::te::make_copy(asc::te::copy_l1_to_l0scaleb{});
     static constexpr auto COPY_L1_TO_BT_ATOM = asc::te::make_copy(asc::te::copy_l1_to_biastable{});
-    static constexpr auto COPY_L0C_TO_UB_ATOM = asc::te::make_copy(asc::te::copy_l0c_to_ub{},
-                                                                   Tile::CopyL0C2UBTraitMixSplitM{});
+    static constexpr auto COPY_L0C_TO_UB_ATOM = asc::te::make_copy(
+        asc::te::copy_l0c_to_ub{},
+        AscendC::Std::conditional_t<DEFERRED_UB, Tile::CopyL0C2UBTraitMix, Tile::CopyL0C2UBTraitMixSplitM>{});
     static constexpr auto COPY_L0C_TO_GM_ATOM = asc::te::make_copy(asc::te::copy_l0c_to_gm{});
 
     __aicore__ inline void Init(const GroupedMatmulParams& params)
@@ -1197,6 +1206,11 @@ public:
                                              Blaze::Gemm::Block::Detail::MxWeightQuantGmmL1Layout::A_L1_SINGLE_BUF_SIZE,
                                              Blaze::Gemm::Block::Detail::MxWeightQuantGmmL1Layout::A_L1_SINGLE_BUF_SIZE,
                                              A_B_LOAD_BALANCE_FACTOR, kAL1Size_, kL1Size_, kL0Size_);
+        // Match the one-AIV prologue K window while keeping its per-AIV UB footprint unchanged.
+        if constexpr (MIX_CV_RATIO == 1U) {
+            kAL1Size_ /= SWIGLU_HALF_COUNT;
+            kL1Size_ /= SWIGLU_HALF_COUNT;
+        }
         const uint64_t copyRows = CeilAlign(rows, SPLIT_M_ROW_ALIGNMENT);
         const uint64_t bytes = CeilAlign(rows, static_cast<uint64_t>(BLOCK_CUBE)) * nL1Len_ * sizeof(float);
         if (continuousL0cOffset_ + bytes > AscendC::TOTAL_L0C_SIZE)
@@ -1440,14 +1454,18 @@ BLAZE_WQGMM_MX_MIX_MMAD_TEMPLATE_PARAM
 __aicore__ inline void BLAZE_WQGMM_MX_MIX_MMAD_CLASS::WaitAivToAic()
 {
     // Preserve second-AIV-first ordering with the existing Sync interface.
-    Sync::WaitForVector<WQGMM_MX_SYNC_MODE, PIPE_MTE1>(SYNC_AIC_AIV_FLAG + WQGMM_MX_FLAG_ID_MAX);
+    if constexpr (MIX_CV_RATIO > 1U || !DEFERRED_UB) {
+        Sync::WaitForVector<WQGMM_MX_SYNC_MODE, PIPE_MTE1>(SYNC_AIC_AIV_FLAG + WQGMM_MX_FLAG_ID_MAX);
+    }
     Sync::WaitForVector<WQGMM_MX_SYNC_MODE, PIPE_MTE1>(SYNC_AIC_AIV_FLAG);
 }
 
 BLAZE_WQGMM_MX_MIX_MMAD_TEMPLATE_PARAM
 __aicore__ inline void BLAZE_WQGMM_MX_MIX_MMAD_CLASS::SetAicToAiv()
 {
-    Sync::NotifyVector<WQGMM_MX_SYNC_MODE, PIPE_MTE1>(SYNC_AIV_AIC_FLAG + WQGMM_MX_FLAG_ID_MAX);
+    if constexpr (MIX_CV_RATIO > 1U || !DEFERRED_UB) {
+        Sync::NotifyVector<WQGMM_MX_SYNC_MODE, PIPE_MTE1>(SYNC_AIV_AIC_FLAG + WQGMM_MX_FLAG_ID_MAX);
+    }
     Sync::NotifyVector<WQGMM_MX_SYNC_MODE, PIPE_MTE1>(SYNC_AIV_AIC_FLAG);
 }
 
