@@ -104,7 +104,7 @@ __aicore__ inline void BlockEpilogueMulsAdd::operator()(BlockShape const& blockS
 
     uint16_t blockCount = static_cast<uint16_t>(blockShapeM);
     uint32_t blockLen = static_cast<uint32_t>(blockShapeN * sizeof(float));
-    uint32_t dstStride = static_cast<uint32_t>((n - blockShapeN) * sizeof(float));
+    int64_t dstStride = (n - blockShapeN) * static_cast<int64_t>(sizeof(float));
     AscendC::DataCopyExtParams copyParams{blockCount, blockLen, 0, dstStride, 0};
     AscendC::DataCopyPad<OutputType>(outputGlobal_[dstOffset], cLocalHigh_, copyParams);
 
