@@ -4,9 +4,9 @@
 
 ## 功能说明
 
-该 Kernel 面向 Batch 为 1 的 MX 量化矩阵乘场景，仅在 AIC 上执行，支持 MxFP4/MxFP8
-量化格式，并在 Ascend960 上支持 HiF4（`hifloat4x2_t`）量化格式。Kernel 由 `BlockMmadMX` 和
-`BlockSchedulerQbmm` 组装；由于 Batch 固定为 1，调度过程不执行多 Batch 地址换算和广播循环。
+该Kernel面向Batch为1的MX量化矩阵乘场景，仅在AIC上执行，支持MxFP4/MxFP8
+量化格式，并在Ascend960上支持HiF4（`hifloat4x2_t`）量化格式。Kernel由`BlockMmadMX`和
+`BlockSchedulerQbmm`组装；由于Batch固定为1，调度过程不执行多Batch地址换算和广播循环。
 
 **相关实现**：[Kernel Qbmm Mx](./kernel_qbmm_mx.md)
 
@@ -18,40 +18,40 @@
 
 - **MxFP4**：`fp4x2_e2m1_t`、`fp4x2_e1m2_t`
 - **MxFP8**：`fp8_e5m2_t`、`fp8_e4m3fn_t`
-- **HiF4**：`hifloat4x2_t`（仅 Ascend960）
+- **HiF4**：`hifloat4x2_t`（仅Ascend960）
 
-A/B、C dtype 和 A/B/C layout 的编译期 `static_assert` 约束为：A/B 必须为
-同 bit-width 的 MxFP4、MxFP8 或 HiF4 组合（Ascend960 上另支持 `fp8_e4m3fn_t` × `fp4x2_e2m1_t`/`hifloat4x2_t` 的非对称 A8W4 组合），C 支持 `half` / `bfloat16_t` / `float`；
-`LayoutA` 支持 ND/DN，`LayoutB` 支持 ND/DN/NZ/ZN，`LayoutC` 支持 `nd_ext_layout_ptn` / `dn_ext_layout_ptn`。
-Kernel 不额外校验 bias 类型、`LayoutBias` 或 scale。
+A/B、C dtype和A/B/C layout的编译期`static_assert`约束为：A/B必须为
+同bit-width的MxFP4、MxFP8或HiF4组合（Ascend960上另支持`fp8_e4m3fn_t` × `fp4x2_e2m1_t`/`hifloat4x2_t`的非对称A8W4组合），C支持`half` / `bfloat16_t` / `float`；
+`LayoutA`支持ND/DN，`LayoutB`支持ND/DN/NZ/ZN，`LayoutC`支持`nd_ext_layout_ptn` / `dn_ext_layout_ptn`。
+Kernel不额外校验bias类型、`LayoutBias`或scale。
 
-ND/DN 白名单保留 L0C 搬运路径支持的 C Tensor 布局；自定义 BlockEpilogue 必须与输出布局一致。
-模板校验通过不等同于任意后处理组件均支持 DN 输出。
+ND/DN白名单保留L0C搬运路径支持的C Tensor布局；自定义BlockEpilogue必须与输出布局一致。
+模板校验通过不等同于任意后处理组件均支持DN输出。
 
-### Scale 因子要求
+### Scale因子要求
 
-ScaleB 布局来自 `BlockMmad::LayoutScaleB`。原有非 tuple 的 B 布局调用仍使用 ND scale；
-ScaleNZ 调用使用独立 `nn_layout_ptn`。具体 shape 和转换约定见
-[MX BlockMmad 的 ScaleB 独立布局](../block/block_mmad_qbmm_mx.md#scaleb-独立布局)。
+ScaleB布局来自`BlockMmad::LayoutScaleB`。原有非tuple的B布局调用仍使用ND scale；
+ScaleNZ调用使用独立`nn_layout_ptn`。具体shape和转换约定见
+[MX BlockMmad的ScaleB独立布局](../block/block_mmad_qbmm_mx.md#scaleb独立布局)。
 
-ScaleNZ 的动态 N 尾块起点按 `SCALE_N_ALIGN` 对齐，避免从 NZ 的 N0 分组中间搬运。
+ScaleNZ的动态N尾块起点按`SCALE_N_ALIGN`对齐，避免从NZ的N0分组中间搬运。
 
-HiF4 的 scale 位置按布局折叠：ScaleA 的 M 坐标仅在 `scalea_dn_layout_ptn` 下、ScaleB 的 N 坐标仅在
-`scaleb_nd_layout_ptn` 下折半；`scalea_nd_layout_ptn`、`scaleb_dn_layout_ptn` 及独立 ScaleNZ
+HiF4的scale位置按布局折叠：ScaleA的M坐标仅在`scalea_dn_layout_ptn`下、ScaleB的N坐标仅在
+`scaleb_nd_layout_ptn`下折半；`scalea_nd_layout_ptn`、`scaleb_dn_layout_ptn`及独立ScaleNZ
 （`nn_layout_ptn`）保留逻辑坐标。
 
-必须提供两个 Scale 因子，元素类型由 `MxScaleType<AType/BType>` 决定：
+必须提供两个Scale因子，元素类型由`MxScaleType<AType/BType>`决定：
 
-- `scaleAGmAddr`：A 矩阵的 per-token scale（MxFP4/MxFP8 为 `AscendC::fp8_e8m0_t`，HiF4 为 `AscendC::hif4_scale`）
-- `scaleBGmAddr`：B 矩阵的 per-group scale（MxFP4/MxFP8 为 `AscendC::fp8_e8m0_t`，HiF4 为 `AscendC::hif4_scale`）
+- `scaleAGmAddr`：A矩阵的per-token scale（MxFP4/MxFP8为`AscendC::fp8_e8m0_t`，HiF4为`AscendC::hif4_scale`）
+- `scaleBGmAddr`：B矩阵的per-group scale（MxFP4/MxFP8为`AscendC::fp8_e8m0_t`，HiF4为`AscendC::hif4_scale`）
 
-### Batch 限制
+### Batch限制
 
-该类只处理单 Batch 输入，不包含 `batchA1`、`batchB1`、`batchC1` 等 Batch 广播参数。需要多 Batch 或广播场景时使用 `kernel_qbmm_mx.h` 中的 QBMM MX Kernel。
+该类只处理单Batch输入，不包含`batchA1`、`batchB1`、`batchC1`等Batch广播参数。需要多Batch或广播场景时使用`kernel_qbmm_mx.h`中的QBMM MX Kernel。
 
 ### 计算模式
 
-仅支持 AIC 模式，不支持 AIV 计算（AIV 核直接返回）。
+仅支持AIC模式，不支持AIV计算（AIV核直接返回）。
 
 ## 特殊数据结构
 
@@ -80,7 +80,7 @@ struct QBMMTiling {
 };
 ```
 
-`bMustHitL2` 为 1 时，B 矩阵的 `L2CacheHint` 设置为 `NORMAL`；为 0 时，Kernel 根据当前 tile 动态设置为 `NORMAL` 或 `DISABLE`。仅当当前 M tile 覆盖完整 M，且 B 已转置或当前 N tile 按 128 Bytes 对齐时，设置为 `DISABLE`。
+`bMustHitL2`为1时，B矩阵的`L2CacheHint`设置为`NORMAL`；为0时，Kernel根据当前tile动态设置为`NORMAL`或`DISABLE`。仅当当前M tile覆盖完整M，且B已转置或当前N tile按128 Bytes对齐时，设置为`DISABLE`。
 
 ### BlockMmadParams
 
@@ -103,28 +103,28 @@ struct Params {
 __aicore__ inline void operator()(const Params& params)
 ```
 
-该方法是 Kernel 的公开调用入口，内部调用私有的 `Run(params)`。外部代码应通过 `kernel(params)` 执行计算。
+该方法是Kernel的公开调用入口，内部调用私有的`Run(params)`。外部代码应通过`kernel(params)`执行计算。
 
 ## 内部实现
 
-### Run 函数
+### Run函数
 
 ```cpp
 __aicore__ inline void Run(const Params& params)
 ```
 
-`Run` 是私有方法，用于执行单 Batch MX 量化矩阵乘，仅供 `operator()` 内部调用。
+`Run`是私有方法，用于执行单Batch MX量化矩阵乘，仅供`operator()`内部调用。
 
 执行流程：
 
-1. AIV 核直接返回
-2. 配置 Atomic Add，并在该模式下禁用 C 的 L2 Cache（可选）
-3. 绑定 GM 地址并创建 BlockScheduler
-4. 初始化 BlockMmadMX
-5. 调用 `Process` 创建 GM Tensor，并按 tile 通过 `ProcessOneBlock` 调用 BlockMmadMX
-6. 清理 Atomic Add（可选）
+1. AIV核直接返回
+2. 配置Atomic Add，并在该模式下禁用C的L2 Cache（可选）
+3. 绑定GM地址并创建BlockScheduler
+4. 初始化BlockMmadMX
+5. 调用`Process`创建GM Tensor，并按tile通过`ProcessOneBlock`调用BlockMmadMX
+6. 清理Atomic Add（可选）
 
-### SetBL2Cache 函数
+### SetBL2Cache函数
 
 ```cpp
 template <typename TensorB>
@@ -136,19 +136,19 @@ __aicore__ inline void SetBL2Cache(
     TensorB& gmB)
 ```
 
-`SetBL2Cache` 是私有方法，用于动态配置 B 矩阵的 L2 Cache hint。
+`SetBL2Cache`是私有方法，用于动态配置B矩阵的L2 Cache hint。
 
 说明：
 
-- `bMustHitL2` 非 0 时，B 的 L2 Cache hint 保持为 `NORMAL`
-- `bMustHitL2` 为 0、M tile 覆盖完整 M 维，且 B 已转置或当前 N tile 满足相应量化格式的对齐要求时，将 B 的 L2 Cache hint 设置为 `DISABLE`
-- 当前实现不配置 ScaleB 的 L2 Cache hint，ScaleB 使用 Tensor API 默认 Cache 策略
+- `bMustHitL2`非0时，B的L2 Cache hint保持为`NORMAL`
+- `bMustHitL2`为0、M tile覆盖完整M维，且B已转置或当前N tile满足相应量化格式的对齐要求时，将B的L2 Cache hint设置为`DISABLE`
+- 当前实现不配置ScaleB的L2 Cache hint，ScaleB使用Tensor API默认Cache策略
 
 ## 调用示例
 
-完整可编译、可运行并带 golden 校验的示例见
+完整可编译、可运行并带golden校验的示例见
 [quant_batch_matmul_mx](../../../../examples/acl/quant_batch_matmul/quant_batch_matmul_mx/README.md)，
-对应 CSV 场景为 `qbmm_mx_without_batch`。
+对应CSV场景为`qbmm_mx_without_batch`。
 
 ```cpp
 using AType = fp8_e4m3fn_t;
@@ -184,18 +184,17 @@ QBMMKernel kernel;
 kernel(params);
 ```
 
-其中 `problemShape` 的 Batch 必须为 1；`perTokenScaleGM` 和 `scaleGM` 分别指向
-`MxScaleType<AType>` / `MxScaleType<BType>` 的 A per-token scale 与 B per-group scale。
+其中`problemShape`的Batch必须为1；`perTokenScaleGM`和`scaleGM`分别指向
+`MxScaleType<AType>` / `MxScaleType<BType>`的A per-token scale与B per-group scale。
 
 ## 适用场景
 
-- Batch 固定为 1 且无需广播的 MX 量化推理
-- 希望减少多 Batch 分支和地址偏移开销的 QBMM MX 场景
+- Batch固定为1且无需广播的MX量化推理
+- 希望减少多Batch分支和地址偏移开销的QBMM MX场景
 
+## 通过原Params传入Host L0子块计划
 
-## 通过原 Params 传入 Host L0 子块计划
-
-使用 L0C PingPong BlockMmad 时，调用方根据 tiling 填好 `mmadParams` 的计算子块和初始化字段，然后调用普通入口：
+使用L0C PingPong BlockMmad时，调用方根据tiling填好`mmadParams`的计算子块和初始化字段，然后调用普通入口：
 
 ```cpp
 params.mmadParams.mL0 = mL0;
@@ -212,13 +211,13 @@ MatmulKernel kernel;
 kernel(params);
 ```
 
-`l1TileShape` 表示 L1 搬运块，`mL0/nL0/kL0` 表示 MMAD 计算子块。NN 使用原 tiling 的 `kBL1` 填写搬运 K，使用 `baseK` 填写 `kL0`。
-`qbmmParams.baseM/baseN` 保留原搬运和调度块含义，不能替换成切分后的 M/N。
+`l1TileShape`表示L1搬运块，`mL0/nL0/kL0`表示MMAD计算子块。NN使用原tiling的`kBL1`填写搬运K，使用`baseK`填写`kL0`。
+`qbmmParams.baseM/baseN`保留原搬运和调度块含义，不能替换成切分后的M/N。
 
-编译期检查 Block Policy 的可选标记 `IS_L0C_PINGPONG`。省略或设为 `false` 时调用原多参数
-`Init`。标记为 `true` 且 `mmadParams.kL0` 非零时，Tensor 直接调用 `blockMmad.Init(mmadParams)`。旧调用保留默认零的 `kL0`，继续走原多参数 `Init`。仓内 Pingpong Policy 启用该标记，包括 AtomicAdd 特化。无 batch 原生 MXFP8/MXFP4 的计划约束见下方 Block 说明。
+编译期检查Block Policy的可选标记`IS_L0C_PINGPONG`。省略或设为`false`时调用原多参数
+`Init`。标记为`true`且`mmadParams.kL0`非零时，Tensor直接调用`blockMmad.Init(mmadParams)`。旧调用保留默认零的`kL0`，继续走原多参数`Init`。仓内Pingpong Policy启用该标记，包括AtomicAdd特化。无batch原生MXFP8/MXFP4的计划约束见下方Block说明。
 
-L0C PingPong 特化的 `BlockMmad::Params` 追加了默认初始化字段，外层 `Params` 因嵌入该类型也会变大。
-普通旧聚合初始化和 `kernel(params)` 写法仍受支持；不承诺固定布局、结构化绑定或新旧二进制混用兼容。
-`QBMMTiling`、`L1Params` 自身布局保持不变。约束与 Block 入口详见
-[BlockMmad 参数说明](../block/block_mmad_qbmm_mx_l0c_pingpong.md)。
+L0C PingPong特化的`BlockMmad::Params`追加了默认初始化字段，外层`Params`因嵌入该类型也会变大。
+普通旧聚合初始化和`kernel(params)`写法仍受支持；不承诺固定布局、结构化绑定或新旧二进制混用兼容。
+`QBMMTiling`、`L1Params`自身布局保持不变。约束与Block入口详见
+[BlockMmad参数说明](../block/block_mmad_qbmm_mx_l0c_pingpong.md)。

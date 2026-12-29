@@ -1,10 +1,11 @@
-# Compute（Tile 架构派发入口）
+# Compute（Tile架构派发入口）
+
 > [代码位置](../../../../include/blaze/epilogue/tile/compute.h)
 
 ## 功能说明
 
-`compute.h` 是 Block 层引入 Tile 组件的统一入口。
-当前在定义 `__NPU_ARCH__` 时引入 `arch35/` 实现。
+`compute.h`是Block层引入Tile组件的统一入口。
+当前在定义`__NPU_ARCH__`时引入`arch35/`实现。
 
 ```cpp
 #pragma once
@@ -25,15 +26,18 @@
 
 ## 特殊约束
 
-### include 规范
-Block Epilogue 通过 `blaze/epilogue/tile/compute.h` 引入组件，避免直接依赖 `tile/arch35/<name>.h`。
+### include规范
+
+Block Epilogue通过`blaze/epilogue/tile/compute.h`引入组件，避免直接依赖`tile/arch35/<name>.h`。
 
 ### 注册规范
-新增 Tile 时，在 `defined(__NPU_ARCH__)` 守卫内添加 include，并保持字母序。
+
+新增Tile时，在`defined(__NPU_ARCH__)`守卫内添加include，并保持字母序。
 
 ### 架构守卫
-当前 `arch35` 实现面向 Ascend 950 / dav-3510，在定义 `__NPU_ARCH__` 时引入。
-Block 在对应架构路径中通过本入口调用 Tile，调用处不再重复添加架构判断。
+
+当前`arch35`实现面向Ascend 950 / dav-3510，在定义`__NPU_ARCH__`时引入。
+Block在对应架构路径中通过本入口调用Tile，调用处不再重复添加架构判断。
 
 ## 使用方式
 
@@ -51,7 +55,7 @@ Blaze::Epilogue::Tile::Gelu<Blaze::Epilogue::Tile::GeluTanhTag>::Run(srcTensor, 
 
 ## 数据流
 
-```
+```text
 BlockEpilogue（管理 UB 偏移/同步/slot）
     ↓ #include
 tile/compute.h（按 __NPU_ARCH__ 派发）

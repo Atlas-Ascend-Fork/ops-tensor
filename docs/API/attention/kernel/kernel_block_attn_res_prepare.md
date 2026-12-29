@@ -2,14 +2,14 @@
 
 > [代码位置](../../../../include/blaze/attention/kernel/kernel_block_attn_res_prepare.h)
 
-`KernelBlockAttnResPrepare` 是以下组件的公开组合别名：
+`KernelBlockAttnResPrepare`是以下组件的公开组合别名：
 
 ```cpp
 AttentionUniversal<ProblemShape, BlockMmadTuple, BlockEpilogue, BlockScheduler>
 ```
 
-`ProblemShape` 按 `[S,N,D,T]` 解释，`BlockMmadTuple` 的元素 0/1 分别为 MM1 和 MM2。编译期通过
-`KernelBlockAttnResPrepareSchedule` 选择对应的 `AttentionUniversal` 特化。
+`ProblemShape`按`[S,N,D,T]`解释，`BlockMmadTuple`的元素0/1分别为MM1和MM2。编译期通过
+`KernelBlockAttnResPrepareSchedule`选择对应的`AttentionUniversal`特化。
 
 ## 参数组织
 
@@ -23,28 +23,28 @@ struct Params {
 };
 ```
 
-这种组织与 `GemmUniversal` 一致。ops-transformer 显式组装每个组件的参数；Tensor Kernel 不再接收专用
-扁平 Tiling 结构，也不在 Kernel 内重新计算 MM1/MM2 的 L1/L0 参数。
+这种组织与`GemmUniversal`一致。ops-transformer显式组装每个组件的参数；Tensor Kernel不再接收专用
+扁平Tiling结构，也不在Kernel内重新计算MM1/MM2的L1/L0参数。
 
 ## 职责
 
-- 把组件参数中的 GM 地址绑定为强类型 Tensor；
-- 读取并把 `validBlocks` 裁剪到 `[0,N]`；
-- 把物理 AIC/AIV index 映射为共享 workspace 的逻辑核 index；
-- 构造 Scheduler，并消费其 `BlockInfo` 和 `AivRowRange`；
-- 构造 residual、dot、E、max、sum、output 等语义化 Tensor；
-- 编排 MM1、AIV Epilogue、MM2 和 mode-4 跨核同步。
+- 把组件参数中的GM地址绑定为强类型Tensor；
+- 读取并把`validBlocks`裁剪到`[0,N]`；
+- 把物理AIC/AIV index映射为共享workspace的逻辑核index；
+- 构造Scheduler，并消费其`BlockInfo`和`AivRowRange`；
+- 构造residual、dot、E、max、sum、output等语义化Tensor；
+- 编排MM1、AIV Epilogue、MM2和mode-4跨核同步。
 
-Host Tiling 负责形状、容量和切分合法性，Kernel 不重复执行 `HasSafeStorageContract` 一类运行时校验。
+Host Tiling负责形状、容量和切分合法性，Kernel不重复执行`HasSafeStorageContract`一类运行时校验。
 
 ## 调用示例
 
-完整可编译、可运行并带三路输出 golden 校验的示例见
+完整可编译、可运行并带三路输出golden校验的示例见
 [block_attn_res_prepare](../../../../examples/acl/block_attn_res_prepare/block_attn_res_prepare/README.md)。
 
-以下代码展示在算子 Kernel entry 中如何把 host tiling 和 GM 地址完整映射到公开组合别名。
-该 Kernel 使用一个 AIC 和两个 AIV 的 MIX 任务组，因此入口必须声明
-`KERNEL_TYPE_MIX_AIC_1_2`。示例中的 `tiling` 字段均由 host tiling 计算得到。
+以下代码展示在算子Kernel entry中如何把host tiling和GM地址完整映射到公开组合别名。
+该Kernel使用一个AIC和两个AIV的MIX任务组，因此入口必须声明
+`KERNEL_TYPE_MIX_AIC_1_2`。示例中的`tiling`字段均由host tiling计算得到。
 
 ```cpp
 KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
@@ -116,8 +116,8 @@ Kernel kernel;
 kernel(params);
 ```
 
-`workspaceGM` 同时承载 MM1 dot、AIV 临时数据、E 和 MM2 输入。各区域大小及
-`workspacePerCoreElems` 必须与 host tiling 的布局完全一致，不能在 Kernel entry 中重新推导。
+`workspaceGM`同时承载MM1 dot、AIV临时数据、E和MM2输入。各区域大小及
+`workspacePerCoreElems`必须与host tiling的布局完全一致，不能在Kernel entry中重新推导。
 
 ## 流程
 
@@ -131,7 +131,7 @@ AIV: reduce(V^2) -> RMS normalize(dot) -> softmax -> E workspace
 AIC: MM2(E * V) -> numerator GM
 ```
 
-同一逻辑组的一个 AIC 和两个 AIV 共享一段 per-core workspace。Kernel 使用三组握手：dot ready、E ready、
-E buffer free。MM2 通过 Fixpipe 直接写最终 GM。
+同一逻辑组的一个AIC和两个AIV共享一段per-core workspace。Kernel使用三组握手：dot ready、E ready、
+E buffer free。MM2通过Fixpipe直接写最终GM。
 
-`validBlocks == 0` 时跳过 Cube，仅由 AIV0 把 `numerator`、`logitMax`、`expSum` 写 0。
+`validBlocks == 0`时跳过Cube，仅由AIV0把`numerator`、`logitMax`、`expSum`写0。

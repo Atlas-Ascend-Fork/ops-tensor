@@ -33,8 +33,8 @@ E为专家数，M为输入总行数，K为归约长度，N为输出列数。本�
 
 [数据生成器](../scripts/gen_qgmm_hif4_data.py)固定seed，为同一个K64生成不同的两个E8M0 scale，并生成带非零Eb/Ec的HiF4 scale。golden分别按A侧K32和B侧K64/K8/K4解码，以FP32累加并加bias，再转成输出类型。HiF4编码及半字顺序见[HiF4示例](../quant_grouped_matmul_hif4/README.md)。
 
-CSV的`biasDtype=none`省略bias，否则必须等于`outputDtype`。`dbL0C`为1或2，`cores`为AIC启动核数且不能超过设备可用核数，`outputRows`等于M。Kernel的A/B scale窗口均为2048个K元素。随附用例覆盖两种groupList、空组、FP16/BF16、可选bias、单双L0C缓冲、多核和K=2112/4160的跨窗口计算，以及K=2/32/34/64/66/130/2050、奇数N和N=1的尾块。
+CSV的`biasDtype=none`省略bias，否则必须等于`outputDtype`。`dbL0C`为1或2，`cores`为AIC启动核数且不能超过设备可用核数，`outputRows`等于M。Kernel的A/B scale窗口均为2048个K元素。随附用例覆盖两种groupList、空组、FP16/BF16、可选bias、单双L0C缓冲、多核和K = 2112/4160的跨窗口计算，以及K = 2/32/34/64/66/130/2050、奇数N和N = 1的尾块。
 
 [校验脚本](../scripts/verify_wqgmm_mx_a8w4.py)先检查输出元素数量。FP16和BF16均采用双千分之一标准。绝对误差大于`0.001`或含非有限值的元素计为错误点，错误点占比不超过`0.001`时通过。这是示例的数值检查，产品精度和性能验收需另行执行。两个示例共用的[序列化测试](../quant_grouped_matmul_hif4/tests/test_hif4_data.py)可在无NPU环境执行。
 
-`kn_tail_k66_n71_two_cores`使用两颗AIC处理K=66、N=71的双尾块。按`baseM=16`、`baseN=64`分块，三个专家的行数为`1;0;66`，预计每核处理6个分块。校验覆盖完整的`67×71`输出。
+`kn_tail_k66_n71_two_cores`使用两颗AIC处理K = 66、N = 71的双尾块。按`baseM=16`、`baseN=64`分块，三个专家的行数为`1;0;66`，预计每核处理6个分块。校验覆盖完整的`67×71`输出。

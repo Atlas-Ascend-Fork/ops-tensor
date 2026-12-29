@@ -1,26 +1,29 @@
 # Kernel Matmul Fixpipe Opti
+
 > [代码位置](../../../../include/blaze/gemm/kernel/kernel_matmul_fixpipe_opti.h)
 
 ## 功能说明
-Fixpipe 优化的非全载矩阵乘 Kernel，AIC+AIV 双核并行。AIC 做矩阵乘 + L0C→UB，AIV 做 epilogue（UB→GM）。B 矩阵非全载时使用此 Kernel，B 全载 + fixpipe 场景请使用 [KernelMatmulBL1FullLoad](./kernel_matmul_bl1_full_load.md)。
 
-根据 `FULL_LOAD_MODE` 选择 calc BlockMmad：
-- `B_FULL_LOAD_MODE` → 路由到 `BlockMmadBL1FullLoad`（B 全载）
-- 其他 → 路由到 `BlockMmadFixpipeOpti`（A/B 均流水）
+Fixpipe优化的非全载矩阵乘Kernel，AIC+AIV双核并行。AIC做矩阵乘 + L0C→UB，AIV做epilogue（UB→GM）。B矩阵非全载时使用此Kernel，B全载 + fixpipe场景请使用[KernelMatmulBL1FullLoad](./kernel_matmul_bl1_full_load.md)。
 
-**继承自**：GemmUniversal 基础模板，按 `KernelMmadMultiBlockFixpipeOpti` 调度策略特化。
+根据`FULL_LOAD_MODE`选择calc BlockMmad：
 
-**适用场景**：小 K 的 fixpipe1v1（fp16）和 fixpipe1v2（fp32）场景，大 K 场景应使用 B 全载 + fixpipe 的 `KernelMatmulBL1FullLoad`。
+- `B_FULL_LOAD_MODE` → 路由到`BlockMmadBL1FullLoad`（B全载）
+- 其他 → 路由到`BlockMmadFixpipeOpti`（A/B均流水）
 
-## 与相关 Kernel 对比
+**继承自**：GemmUniversal基础模板，按`KernelMmadMultiBlockFixpipeOpti`调度策略特化。
+
+**适用场景**：小K的fixpipe1v1（fp16）和fixpipe1v2（fp32）场景，大K场景应使用B全载 + fixpipe的`KernelMatmulBL1FullLoad`。
+
+## 与相关Kernel对比
 
 | 特性 | KernelMatmulFixpipeOpti | KernelMatmulBL1FullLoad |
 |------|------------------------|------------------------|
-| B 矩阵 | 每 K 迭代流水搬入 | 一次搬入，L1 常驻 |
-| AIC 侧 BlockMmad | `BlockMmadFixpipeOpti`（非全载） / `BlockMmadBL1FullLoad`（B 全载） | `BlockMmadBL1FullLoad` |
+| B矩阵 | 每K迭代流水搬入 | 一次搬入，L1常驻 |
+| AIC侧BlockMmad | `BlockMmadFixpipeOpti`（非全载） / `BlockMmadBL1FullLoad`（B全载） | `BlockMmadBL1FullLoad` |
 | BlockEpilogue | `BlockEpilogueFixpipe` | `BlockEpilogueEmpty` / `BlockEpilogueFixpipe` |
-| 输出模式 | 固定 Fixpipe | ON_THE_FLY + Fixpipe |
-| AIV 参与 | 是 | 仅 Fixpipe 模式 |
+| 输出模式 | 固定Fixpipe | ON_THE_FLY + Fixpipe |
+| AIV参与 | 是 | 仅Fixpipe模式 |
 
 ## 调度策略
 
@@ -34,13 +37,15 @@ using DispatchPolicy = conditional_t<
 
 ## 特殊约束
 
-### AIC-AIV 同步
+### AIC-AIV同步
+
 ```cpp
 构造:  AIV SetFlag(AIV_SYNC_AIC_FLAG) × 2    // 预置 UB 空闲信号
 析构:  AIC WaitFlag(AIV_SYNC_AIC_FLAG) × 4    // 等待所有 epilogue 完成
 ```
 
-### splitM 子块
+### splitM子块
+
 ```cpp
 if ASCEND_IS_AIV {
     if (!params.mmadParams.splitM && AscendC::GetSubBlockIdx() > 0) {
@@ -50,7 +55,8 @@ if ASCEND_IS_AIV {
 }
 ```
 
-### Calc BlockMmad 路由
+### Calc BlockMmad路由
+
 ```cpp
 if ASCEND_IS_AIC {
     if constexpr (FULL_LOAD_MODE == B_FULL_LOAD_MODE) {
@@ -61,7 +67,7 @@ if ASCEND_IS_AIC {
 }
 ```
 
-## Params 参数结构
+## Params参数结构
 
 ```cpp
 struct Params {
@@ -100,6 +106,7 @@ KernelMatmulFixpipeOpti
 ```
 
 详见：
+
 - [BlockMmadMatmulFixpipeOpti](../block/block_mmad_matmul_fixpipe_opti.md)
 - [BlockMmadMatmulBL1FullLoad](../block/block_mmad_matmul_bl1_full_load.md)
 - [BlockEpilogueFixpipe](../../epilogue/block/block_epilogue_fixpipe.md)

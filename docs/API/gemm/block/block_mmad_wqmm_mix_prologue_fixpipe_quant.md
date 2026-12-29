@@ -1,57 +1,58 @@
 # Block Mmad Wqmm Mix Prologue Fixpipe Quant
+
 > [代码位置](../../../../include/blaze/gemm/block/block_mmad_wqmm_mix_prologue_fixpipe_quant.h)
 
 ## 功能说明
 
-这是 `BlockMmad<MatmulWithWeightQuantPergroup, ...>` 的 arch35 特化，负责 AIC（Cube）侧
-的单 tile T-CG per-group 量化 matmul：等待 AIV（Vector）把 FP4 权重反量化成 FP8 写入共享
-L1 后，搬入 L0 执行 FP8×FP8 MMAD，最后 Fixpipe 阶段乘 per-channel yScale 量化输出
+这是`BlockMmad<MatmulWithWeightQuantPergroup, ...>`的arch35特化，负责AIC（Cube）侧
+的单tile T-CG per-group量化matmul：等待AIV（Vector）把FP4权重反量化成FP8写入共享
+L1后，搬入L0执行FP8×FP8 MMAD，最后Fixpipe阶段乘per-channel yScale量化输出
 （`out = (x1 @ (x2 ⊙ x2Scale)) ⊙ yScale`）。
 
-本组件不接收 B Tensor——B 的 L1 数据由 Kernel 内的 AIV prologue 写入；A/YScale/C 是
-Kernel 准备的 per-tile GM slice。转换后权重的 BL1 槽位也由本组件统一划分：AIV 侧通过
-`GetSharedMemPtr` 查询这些共享地址。
+本组件不接收B Tensor——B的L1数据由Kernel内的AIV prologue写入；A/YScale/C是
+Kernel准备的per-tile GM slice。转换后权重的BL1槽位也由本组件统一划分：AIV侧通过
+`GetSharedMemPtr`查询这些共享地址。
 
-**配套组件**：[Kernel Wqmm Mix Pergroup](../kernel/kernel_wqmm_mix_pergroup.md) 和
+**配套组件**：[Kernel Wqmm Mix Pergroup](../kernel/kernel_wqmm_mix_pergroup.md)和
 [Dequant](../../epilogue/tile/arch35/dequant.md)
 
 ## 特殊约束
 
-### 架构和 policy
+### 架构和policy
 
-仅支持 `__NPU_ARCH__ == 3510`（arch35），且只能与 `MatmulWithWeightQuantPergroup` 组合
-（`blaze/gemm/policy/dispatch_policy.h`）。跨核 ready/free 标志不经过 policy，全部取用
-公共接口 `blaze/gemm/utils/sync.h`：同步模式 `SYNC_MODE_INTRA=4`（块内 AIC 与单个 AIV
-之间的点对点握手）；ready 通道 `MIX_AIV_SYNC_AIC_FLAG=1`（AIV -> AIC，B 块已写入 L1）、
-free 通道 `MIX_AIC_SYNC_AIV_FLAG=0`（AIC -> AIV，B 块已读完）。当一个 AIC 同时与两个
-AIV 握手、或双 buffer 需要按槽位区分信号时，一条通道要用两路 flag id：第二路取原 id
-加 `MIX_FLAG_ID_MAX=16`，flag id 由此分成 0~15 与 16~31 两段。块侧与 Kernel 侧共用
+仅支持`__NPU_ARCH__ == 3510`（arch35），且只能与`MatmulWithWeightQuantPergroup`组合
+（`blaze/gemm/policy/dispatch_policy.h`）。跨核ready/free标志不经过policy，全部取用
+公共接口`blaze/gemm/utils/sync.h`：同步模式`SYNC_MODE_INTRA=4`（块内AIC与单个AIV
+之间的点对点握手）；ready通道`MIX_AIV_SYNC_AIC_FLAG=1`（AIV -> AIC，B块已写入L1）、
+free通道`MIX_AIC_SYNC_AIV_FLAG=0`（AIC -> AIV，B块已读完）。当一个AIC同时与两个
+AIV握手、或双buffer需要按槽位区分信号时，一条通道要用两路flag id：第二路取原id
+加`MIX_FLAG_ID_MAX=16`，flag id由此分成0 ~ 15与16 ~ 31两段。块侧与Kernel侧共用
 同名公共常量，无本地重复定义。
 
 ### 模板类型约束
 
-- `BTypeTuple` 为二元 tuple `{BType, ScaleType}`：B 必须为 packed FP4，ScaleB
-  （`half`/`bfloat16_t`）只在 AIV 反量化时使用，不进入 AIC。
-- A 必须为 `fp8_e4m3fn_t` 且非转置 ND layout。
-- 尾部 `BiasType/LayoutBias` 槽位仅是签名占位，必须传 `void`：T-CG 无 bias 输入。
+- `BTypeTuple`为二元tuple `{BType, ScaleType}`：B必须为packed FP4，ScaleB
+  （`half`/`bfloat16_t`）只在AIV反量化时使用，不进入AIC。
+- A必须为`fp8_e4m3fn_t`且非转置ND layout。
+- 尾部`BiasType/LayoutBias`槽位仅是签名占位，必须传`void`：T-CG无bias输入。
 
 ### 缓冲和同步
 
-- L1 总预算 512KB，`L1Storage` 按传入的 `BL1Pingpong/AL1Pingpong/vecPingpong` 组合规划
-  B/A 槽偏移（QUAD 模式下 B 槽 0/2 与 1/3 分居两个 256KB 半区，A 槽交错其间）。
-- B 的 L1 数据由 AIV 写入、AIC 读取：`InitSync` 启动时先发出 `BL1Pingpong` 个 AIC_FREE
-  标志，相当于预先声明这些槽位是空的；之后 AIV 每写完一个槽要先等到一个 AIC_FREE，
-  AIC 每读完一个槽再发回一个 AIC_FREE；`EndSync` 结束前把最初多发出的那几个标志等
-  回来。这样收尾时置位与等待次数刚好配平：AIC 一定读完了 AIV 写入的最后一批数据，
+- L1总预算512KB，`L1Storage`按传入的`BL1Pingpong/AL1Pingpong/vecPingpong`组合规划
+  B/A槽偏移（QUAD模式下B槽0/2与1/3分居两个256KB半区，A槽交错其间）。
+- B的L1数据由AIV写入、AIC读取：`InitSync`启动时先发出`BL1Pingpong`个AIC_FREE
+  标志，相当于预先声明这些槽位是空的；之后AIV每写完一个槽要先等到一个AIC_FREE，
+  AIC每读完一个槽再发回一个AIC_FREE；`EndSync`结束前把最初多发出的那几个标志等
+  回来。这样收尾时置位与等待次数刚好配平：AIC一定读完了AIV写入的最后一批数据，
   也不会留下残留的标志位干扰下一次运行。
-- 跨核等待/通知用哪路 flag id 由 `BL1Pingpong` 模式决定（代码里对应 `WeightFlagSel`
-  的 BASE_ONLY / OFFSET_ONLY / BOTH 三种选择）：QUAD 时一个 AIC 配两个 AIV，基础 id 和
-  id+16 两路都要等/都要发，分别对应两个 AIV（BOTH）；DOUBLE 时按 BL1 槽位选，slot 0
-  用基础 id（BASE_ONLY）、slot 1 用 id+16（OFFSET_ONLY）；单 buffer 时看
-  `vecCoreParallel`：0 表示只有一个 AIV，只等/发基础 id（BASE_ONLY）；1 表示两个 AIV，
+- 跨核等待/通知用哪路flag id由`BL1Pingpong`模式决定（代码里对应`WeightFlagSel`
+  的BASE_ONLY / OFFSET_ONLY / BOTH三种选择）：QUAD时一个AIC配两个AIV，基础id和
+  id+16两路都要等/都要发，分别对应两个AIV（BOTH）；DOUBLE时按BL1槽位选，slot 0
+  用基础id（BASE_ONLY）、slot 1用id+16（OFFSET_ONLY）；单buffer时看
+  `vecCoreParallel`：0表示只有一个AIV，只等/发基础id（BASE_ONLY）；1表示两个AIV，
   两路都等/发（BOTH）。
-- A 的 GM→L1/ L1→L0 / L0C→GM 搬运由本组件负责；intra-AIC 流水经
-  `BufferManager` 的槽位锁保护。
+- A的GM→L1/ L1→L0 / L0C→GM搬运由本组件负责；intra-AIC流水经
+  `BufferManager`的槽位锁保护。
 
 ## 特殊数据结构
 
@@ -73,20 +74,20 @@ struct Params {
 
 | 字段 | 说明 |
 | :--- | :--- |
-| `aGmAddr` / `cGmAddr` / `yScaleGmAddr` | A、输出 C、per-channel yScale 的 GM 地址；yScale 为 `(1, N)` 的 uint64 行 |
-| `l1TileShape` | L1 级 A/B 块尺寸；`kAL1Size` 是 L1 预算内 A 的自由大块，`kBL1Size` 受 AIV 产能约束偏小，典型 `kAL1Size ≥ kBL1Size` |
-| `l0TileShape` | L0 级基准 tile |
-| `vecCoreParallel` / `AL1Pingpong` / `BL1Pingpong` / `dbL0C` | 来自 host tiling 的流水配置 |
+| `aGmAddr` / `cGmAddr` / `yScaleGmAddr` | A、输出C、per-channel yScale的GM地址；yScale为`(1, N)`的uint64行 |
+| `l1TileShape` | L1级A/B块尺寸；`kAL1Size`是L1预算内A的自由大块，`kBL1Size`受AIV产能约束偏小，典型`kAL1Size ≥ kBL1Size` |
+| `l0TileShape` | L0级基准tile |
+| `vecCoreParallel` / `AL1Pingpong` / `BL1Pingpong` / `dbL0C` | 来自host tiling的流水配置 |
 
 ### 协作接口
 
-- `GetSharedMemPtr<WeightOperand>(slotId)`：纯地址查询，返回 BL1 槽相对 L1 起始的 byte
-  偏移；`slotId` 与 AIV 侧使用相同映射且小于 `BL1Pingpong`。跨核 ready/free 标志与此
-  无关，由 sync.h 公共同步常量统一管理。
-- `WeightOperand`：空的结构体标签（仅用于类型区分），当前共享数据只有 weight 一种。
+- `GetSharedMemPtr<WeightOperand>(slotId)`：纯地址查询，返回BL1槽相对L1起始的byte
+  偏移；`slotId`与AIV侧使用相同映射且小于`BL1Pingpong`。跨核ready/free标志与此
+  无关，由sync.h公共同步常量统一管理。
+- `WeightOperand`：空的结构体标签（仅用于类型区分），当前共享数据只有weight一种。
 
-它们是 Kernel prologue 与 BlockMmad 之间的内部协作契约，调用方通过 Kernel 使用，不应
-自行创建第二套 L1 地址或同步协议。
+它们是Kernel prologue与BlockMmad之间的内部协作契约，调用方通过Kernel使用，不应
+自行创建第二套L1地址或同步协议。
 
 ## 特殊成员方法
 
@@ -97,9 +98,9 @@ __aicore__ inline explicit BlockMmad(const Params& params);
 __aicore__ inline ~BlockMmad();
 ```
 
-构造只做布局计算和 `L1Storage` 初始化，不含任何只属于 AIC 的操作（`SetMMLayoutTransform`
-内部已按核类型区分，仅在 AIC 上生效），所以 AIC 和 AIV 都能执行同一个构造——配对的
-AIV 侧构造相同实例，即可查询到与 AIC 一致的共享地址。析构时关闭 MM layout transform。
+构造只做布局计算和`L1Storage`初始化，不含任何只属于AIC的操作（`SetMMLayoutTransform`
+内部已按核类型区分，仅在AIC上生效），所以AIC和AIV都能执行同一个构造——配对的
+AIV侧构造相同实例，即可查询到与AIC一致的共享地址。析构时关闭MM layout transform。
 
 ### `InitAIC` / `InitSync`
 
@@ -116,28 +117,28 @@ __aicore__ inline void operator()(const TensorA_& gmBlockA, const TensorYScale_&
                                   const TensorC_& gmBlockC, const BlockShape& blockShape);
 ```
 
-三个 Tensor 为当前 scheduler tile 的 GM slice（A: `(validM, k)`，YScale: `(1, validN)`，
-C: `(validM, validN)`）；一次调用处理一个 M/N tile，K/AL1/BL1/L0 循环在内部完成。
+三个Tensor为当前scheduler tile的GM slice（A: `(validM, k)`，YScale: `(1, validN)`，
+C: `(validM, validN)`）；一次调用处理一个M/N tile，K/AL1/BL1/L0循环在内部完成。
 
 ## 计算流程
 
-1. 记录 tile 的 `validM/validN`，按 `kSingleCoreIterNum`（K 按 `min(kAL1Size, kBL1Size)`
-   分段数）进入 K 生成循环。
-2. 外层生成循环（步进 `kAl1Factor`）表达"A 槽驻留期"：每代先把 A 的当前 K 段
-   ND2NZ 搬入 L1（`GetAL1`），随后在内层按 `kBL1Size` 逐 B 块推进。
-3. 内层每个 `kFactorIdx`：`WaitBL1`（B 块整倍数边界处等 AIV 的 ready 标志）→
-    `IterateMatmul`（L1→L0 搬运 + MMAD 累加到 L0C；从共享 BL1 槽的 intra-slot 偏移读
-    转换后 B）→ `PostProcess`（B 块整倍数边界处发回 free 标志、推进 BL1 槽）。
-4. K 循环结束后 `FixpipeOutput`：yScale 搬入 L1 尾部，L0C 经 `copy_l0c_to_gm` 携带
-   scale 量化写回 C 的 GM slice；末代/末块双尾截断对齐在循环边界处理。
+1. 记录tile的`validM/validN`，按`kSingleCoreIterNum`（K按`min(kAL1Size, kBL1Size)`
+   分段数）进入K生成循环。
+2. 外层生成循环（步进`kAl1Factor`）表达"A槽驻留期"：每代先把A的当前K段
+   ND2NZ搬入L1（`GetAL1`），随后在内层按`kBL1Size`逐B块推进。
+3. 内层每个`kFactorIdx`：`WaitBL1`（B块整倍数边界处等AIV的ready标志）→
+    `IterateMatmul`（L1→L0搬运 + MMAD累加到L0C；从共享BL1槽的intra-slot偏移读
+    转换后B）→ `PostProcess`（B块整倍数边界处发回free标志、推进BL1槽）。
+4. K循环结束后`FixpipeOutput`：yScale搬入L1尾部，L0C经`copy_l0c_to_gm`携带
+   scale量化写回C的GM slice；末代/末块双尾截断对齐在循环边界处理。
 
-A 的生成循环只为把"一个 A 槽的整个使用周期"圈进 bufMgr 槽位锁的作用域，B 的驻留
-用一个取模判断控制重载，两级循环与 ops-nn 旧实现的逐拍推进等价。
+A的生成循环只为把"一个A槽的整个使用周期"圈进bufMgr槽位锁的作用域，B的驻留
+用一个取模判断控制重载，两级循环与ops-nn旧实现的逐拍推进等价。
 
-## Kernel 内部调用
+## Kernel内部调用
 
-该 Block 不能脱离配套的 AIV 写入方独立调用：执行时按相同 tile 序列等 AIV 写入 B 并发
-ready 标志，AIV 也依赖其 `GetSharedMemPtr` 查询 BL1 地址。完整类型组装和参数构造见
+该Block不能脱离配套的AIV写入方独立调用：执行时按相同tile序列等AIV写入B并发
+ready标志，AIV也依赖其`GetSharedMemPtr`查询BL1地址。完整类型组装和参数构造见
 [Kernel Wqmm Mix Pergroup](../kernel/kernel_wqmm_mix_pergroup.md#调用示例)。
 
 ```cpp
@@ -152,7 +153,7 @@ for (uint64_t tileIdx = 0; tileIdx < tileCount; ++tileIdx) {
 
 ## 适用场景
 
-- `GemmUniversal` Weight-Quant-Pergroup 特化的 AIC 计算侧。
-- 配套 Kernel 支持 arch35 T-CG per-group A8W4 Weight ND/NZ 输入，AIV 负责反量化
-  前处理，输出经 per-channel yScale 量化。
-- 不适合单独调用；没有配套的 AIV 写入方时，B 的 L1 数据和 ready 标志都不存在。
+- `GemmUniversal` Weight-Quant-Pergroup特化的AIC计算侧。
+- 配套Kernel支持arch35 T-CG per-group A8W4 Weight ND/NZ输入，AIV负责反量化
+  前处理，输出经per-channel yScale量化。
+- 不适合单独调用；没有配套的AIV写入方时，B的L1数据和ready标志都不存在。

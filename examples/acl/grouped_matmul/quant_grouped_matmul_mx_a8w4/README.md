@@ -36,6 +36,6 @@ S为`2 × ceil(K / 64)`，即缩放系数按两个一组存储。生成器用`se
 
 `listType=1`使用分组行数，例如`3;0;9`。同一分组在`listType=0`时写作累计行数`3;3;12`。空组保留专家位置，所有组共处理M行。CSV以`biasDtype=none`省略bias，`dbL0C`选择单缓冲（1）或双缓冲（2），`cores`指定启动的AIC数，`outputDtype`固定为`float32`。
 
-随附用例包含两种groupList、空组、三种bias、L0C单双缓冲、K=258的尾块、K=66/N=71的双尾块及多核多K窗口。设备分块与参数构造见[示例源码](quant_grouped_matmul_mx_a8w4.cpp)。
+随附用例包含两种groupList、空组、三种bias、L0C单双缓冲、K = 258的尾块、K = 66/N = 71的双尾块及多核多K窗口。设备分块与参数构造见[示例源码](quant_grouped_matmul_mx_a8w4.cpp)。
 
-`kn_tail_k66_n71_two_cores`使用两颗AIC处理K=66、N=71的双尾块。按`baseM=16`、`baseN=64`分块，三个专家的行数为`1;0;66`，预计每核处理6个分块。校验覆盖完整的`67×71`输出。
+`kn_tail_k66_n71_two_cores`使用两颗AIC处理K = 66、N = 71的双尾块。按`baseM=16`、`baseN=64`分块，三个专家的行数为`1;0;66`，预计每核处理6个分块。校验覆盖完整的`67×71`输出。

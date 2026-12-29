@@ -1,11 +1,12 @@
-# Block Mmad 基础框架
+# Block Mmad基础框架
+
 > 公共接口说明
 
 ## 概述
 
-Attention Block 层矩阵乘计算组件的基础框架。与 Gemm 模块的 `BlockMmad` 类似，通过 SFINAE 对 `DispatchPolicy` 进行特化选择。主模板未匹配时触发编译期 `static_assert` 报错。
+Attention Block层矩阵乘计算组件的基础框架。与Gemm模块的`BlockMmad`类似，通过SFINAE对`DispatchPolicy`进行特化选择。主模板未匹配时触发编译期`static_assert`报错。
 
-详见：[README.md](./README.md) 查看 API 清单和实现对比。
+详见：[README.md](./README.md)查看API清单和实现对比。
 
 ## 类模板概述
 
@@ -21,18 +22,18 @@ class BlockMmad;
 
 | 参数 | 说明 |
 |------|------|
-| DispatchPolicy_ | 调度策略类型（如 `BlockFlatQuant`） |
-| QType_ | Q 矩阵数据类型（如 `bfloat16_t`） |
-| LayoutQ_ | Q 矩阵布局类型（如 `nd_ext_layout_ptn`） |
-| KType_ | K 矩阵数据类型 |
-| LayoutK_ | K 矩阵布局类型 |
-| VType_ | V 矩阵数据类型 |
-| LayoutV_ | V 矩阵布局类型 |
-| OutType_ | Out 矩阵（输出）数据类型 |
-| LayoutOut_ | Out 矩阵布局类型 |
-| ExtArgs_ | 可变模板参数，供后续 `DispatchPolicy` 特化扩展携带额外类型参数，不影响原有 9 个参数的顺序与语义 |
+| DispatchPolicy_ | 调度策略类型（如`BlockFlatQuant`） |
+| QType_ | Q矩阵数据类型（如`bfloat16_t`） |
+| LayoutQ_ | Q矩阵布局类型（如`nd_ext_layout_ptn`） |
+| KType_ | K矩阵数据类型 |
+| LayoutK_ | K矩阵布局类型 |
+| VType_ | V矩阵数据类型 |
+| LayoutV_ | V矩阵布局类型 |
+| OutType_ | Out矩阵（输出）数据类型 |
+| LayoutOut_ | Out矩阵布局类型 |
+| ExtArgs_ | 可变模板参数，供后续`DispatchPolicy`特化扩展携带额外类型参数，不影响原有9个参数的顺序与语义 |
 
-### SFINAE 分发机制
+### SFINAE分发机制
 
 主模板（未匹配）触发编译期报错：
 
@@ -45,22 +46,22 @@ class BlockMmad {
 };
 ```
 
-特化版本通过显式特化 `BlockMmad<BlockFlatQuant<>, ...>` 匹配。
+特化版本通过显式特化`BlockMmad<BlockFlatQuant<>, ...>`匹配。
 
 ### 特化版本
 
 | DispatchPolicy | 特化文件 | 说明 |
 |---------------|---------|------|
-| `BlockFlatQuant<>` | [block_mmad_flat_quant.md](./block_mmad_flat_quant.md) | 双矩阵乘 Block（A×P2→L1, P1×temp→UB） |
+| `BlockFlatQuant<>` | [block_mmad_flat_quant.md](./block_mmad_flat_quant.md) | 双矩阵乘Block（A×P2→L1, P1×temp→UB） |
 
 ## 公共约束
 
 1. **模板参数要求**：
-   - DispatchPolicy 必须提供 `ScheduleType` 类型，用于 Kernel 层 SFINAE 匹配
-   - LayoutQ/LayoutK 必须为 asc::te 的合法布局类型
+   - DispatchPolicy必须提供`ScheduleType`类型，用于Kernel层SFINAE匹配
+   - LayoutQ/LayoutK必须为asc::te的合法布局类型
 
-2. **SFINAE 匹配**：
-   - 未匹配的 DispatchPolicy 会触发编译期 `static_assert` 报错
+2. **SFINAE匹配**：
+   - 未匹配的DispatchPolicy会触发编译期`static_assert`报错
    - 匹配成功后进入对应特化实现
 
 ## 公共调用示例

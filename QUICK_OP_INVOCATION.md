@@ -1,21 +1,21 @@
 # 算子开发快速指南
 
-本指南介绍如何基于 `ops-tensor` 进行算子开发，包括编写 Kernel UT 测试、运行测试和调试。
+本指南介绍如何基于`ops-tensor`进行算子开发，包括编写Kernel UT测试、运行测试和调试。
 
-## 一、开发流程概览
+## 开发流程概览
 
-### 1. 算子开发步骤
+### 算子开发步骤
 
-```
+```text
 1. 在 include/blaze/ 下实现算子 Kernel
 2. 在 tests/ut/op_kernel/ 下编写 Kernel UT 测试
 3. 运行 Kernel UT 验证正确性
 4. 优化和迭代
 ```
 
-### 2. 目录结构参考
+### 目录结构参考
 
-```
+```text
 tests/ut/op_kernel/
 ├── mat_mul/                      # MatMul 算子 Kernel UT
 │   ├── mat_mul.cpp              # Kernel 入口（统一调度）
@@ -45,9 +45,9 @@ tests/ut/op_kernel/
 └── kernel_ut_runner.h            # UT 运行器（捕获子进程失败）
 ```
 
-## 二、编写 Kernel UT 测试
+## 编写Kernel UT测试
 
-### 1. 创建测试目录
+### 创建测试目录
 
 ```bash
 cd tests/ut/op_kernel
@@ -55,10 +55,10 @@ mkdir my_operator
 cd my_operator
 ```
 
-### 2. 编写 Kernel 入口（统一或按实现拆分）
+### 编写Kernel入口（统一或按实现拆分）
 
-可参考 `mat_mul.cpp` 创建统一入口文件，也可参考 `qbmm_cube.h`、`qbmm_mix.h`
-和 `qbmm_mx.h` 按实现类型拆分 Wrapper 与 Kernel 入口：
+可参考`mat_mul.cpp`创建统一入口文件，也可参考`qbmm_cube.h`、`qbmm_mix.h`
+和`qbmm_mx.h`按实现类型拆分Wrapper与Kernel入口：
 
 ```cpp
 // my_operator.cpp
@@ -94,11 +94,11 @@ __global__ __aicore__ void my_operator_kernel_entry(
 
 **关键点**：
 
-- 使用 `namespace` 避免符号冲突
-- 入口文件由测试文件直接 include，可保留 `#pragma once` 避免同一编译单元重复包含；各测试源文件仍单独编译
-- 统一入口通过 `OP_TYPE` 参数区分不同实现
+- 使用`namespace`避免符号冲突
+- 入口文件由测试文件直接include，可保留`#pragma once`避免同一编译单元重复包含；各测试源文件仍单独编译
+- 统一入口通过`OP_TYPE`参数区分不同实现
 
-### 3. 编写 Wrapper 实现
+### 编写Wrapper实现
 
 ```cpp
 // my_operator_tiling_data.h
@@ -142,7 +142,7 @@ __aicore__ inline void MyOperatorBasicWrapper(
 } // namespace MyOpUT
 ```
 
-### 4. 编写 GTest 测试用例
+### 编写GTest测试用例
 
 ```cpp
 // test_my_operator.cpp
@@ -189,16 +189,16 @@ TEST_F(MyOperatorTest, TestBasicFP16) {
 }
 ```
 
-### 5. 配置 CMakeLists.txt
+### 配置CMakeLists.txt
 
 ```cmake
 # CMakeLists.txt
 AddOpTestCase(my_operator "ascend950pr_9599" "")
 ```
 
-## 三、运行 Kernel UT
+## 运行Kernel UT
 
-### 1. 基本命令
+### 基本命令
 
 ```bash
 # 构建并执行所有算子的 Kernel UT
@@ -211,48 +211,48 @@ AddOpTestCase(my_operator "ascend950pr_9599" "")
 ./build.sh --opkernel -u --ops=mat_mul,quant_batch_matmul
 ```
 
-### 2. 指定 SoC
+### 指定SoC
 
 ```bash
 # 为指定 SoC 执行 Kernel UT
 ./build.sh --opkernel -u --soc=ascend950
 ```
 
-### 3. 测试超时设置
+### 测试超时设置
 
 ```bash
 # 设置测试超时时间（默认 300 秒）
 ./build.sh --opkernel -u --test-timeout=600
 ```
 
-### 4. 查看测试结果
+### 查看测试结果
 
 成功输出：
 
-```
+```text
 [SUCCESS] Kernel UT all SoC tests passed
 ```
 
 失败输出：
 
-```
+```text
 [ERROR] mat_mul failed (exit code: 1)
 ```
 
-## 四、Kernel UT 运行机制
+## Kernel UT运行机制
 
-### 1. 测试框架架构
+### 测试框架架构
 
-```
+```text
 tests/ut/op_kernel/
 ├── kernel_ut_runner.h    # 捕获子进程失败
 ├── test_op_kernel_main.cpp  # GTest 主入口
 └── k3_pvwrap.cpp         # CANN 包装器
 ```
 
-### 2. KERNEL_RUN_KF 工作原理
+### KERNEL_RUN_KF工作原理
 
-`KERNEL_RUN_KF` 宏用于运行 Kernel 并捕获失败：
+`KERNEL_RUN_KF`宏用于运行Kernel并捕获失败：
 
 ```cpp
 // 捕获 stdout 输出
@@ -261,59 +261,59 @@ tests/ut/op_kernel/
 ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, args...));
 ```
 
-**注意**：CANN SDK 的 `ICPU_RUN_KF` 会 fork 子进程，子进程失败时父进程无法感知。`KERNEL_RUN_KF` 通过捕获 stdout 解决此问题。
+**注意**：CANN SDK的`ICPU_RUN_KF`会fork子进程，子进程失败时父进程无法感知。`KERNEL_RUN_KF`通过捕获stdout解决此问题。
 
-### 3. SoC 多版本测试
+### SoC多版本测试
 
-Kernel UT 会为每个支持的 SoC 生成独立可执行文件：
+Kernel UT会为每个支持的SoC生成独立可执行文件：
 
-```
+```text
 build/kernel_ut/
 ├── ops_tensor_kernel_ut_ascend950    # Ascend950 测试
 └── ops_tensor_kernel_ut_ascend910b   # Ascend910B 测试（暂不支持）
 ```
 
-## 五、调试技巧
+## 调试技巧
 
-### 1. 使用 VERBOSE 模式
+### 使用VERBOSE模式
 
 ```bash
 ./build.sh --opkernel -u --ops=mat_mul -v
 ```
 
-### 2. 检查 Tiling 数据
+### 检查Tiling数据
 
-在测试用例中打印 Tiling 数据：
+在测试用例中打印Tiling数据：
 
 ```cpp
 auto* tiling = reinterpret_cast<TilingData*>(tilingGM);
 std::cout << "M=" << tiling->m << ", N=" << tiling->n << std::endl;
 ```
 
-### 3. 使用 AscendC CPU Debug
+### 使用AscendC CPU Debug
 
 ```cpp
 AscendC::SetKernelMode(KernelMode::MIX_MODE);
 ```
 
-### 4. 查看临时文件
+### 查看临时文件
 
 测试数据通常位于：
 
-```
+```text
 tests/ut/op_kernel/mat_mul/matmul_data/
 ├── input_a.bin
 ├── input_b.bin
 └── golden_c.bin
 ```
 
-## 六、常见问题
+## 常见问题
 
-### Q1: OP_TYPE static_assert 错误
+### Q1: OP_TYPE static_assert错误
 
-**原因**：多个测试文件 include 同一个入口文件，`enum` 定义冲突。
+**原因**：多个测试文件include同一个入口文件，`enum`定义冲突。
 
-**解决**：使用 namespace 包裹 enum 定义：
+**解决**：使用namespace包裹enum定义：
 
 ```cpp
 namespace MyOpUT {
@@ -325,7 +325,7 @@ enum OpType : int { ... };
 
 **原因**：同一编译单元重复包含入口文件，或多个测试文件中定义了非内联的同名普通函数。
 
-**解决**：入口文件保留 `#pragma once` 防止重复包含；跨测试文件共享的普通函数放到独立源文件，或按 C++ 规则声明为 `inline`。
+**解决**：入口文件保留`#pragma once`防止重复包含；跨测试文件共享的普通函数放到独立源文件，或按C++规则声明为`inline`。
 
 ### Q3: 测试超时
 
@@ -337,15 +337,15 @@ enum OpType : int { ... };
 
 ### Q4: 子进程失败无法捕获
 
-**解决**：使用 `KERNEL_RUN_KF` 替代 `ICPU_RUN_KF`：
+**解决**：使用`KERNEL_RUN_KF`替代`ICPU_RUN_KF`：
 
 ```cpp
 ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, args...));
 ```
 
-## 七、参考示例
+## 参考示例
 
-### 1. MatMul Kernel UT
+### MatMul Kernel UT
 
 路径：`tests/ut/op_kernel/mat_mul/`
 
@@ -355,7 +355,7 @@ ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, args...));
 - FP16 StreamK MatMul
 - FP32 MatMul
 
-### 2. QuantBatchMatmul Kernel UT
+### QuantBatchMatmul Kernel UT
 
 路径：`tests/ut/op_kernel/quant_batch_matmul/`
 
@@ -366,9 +366,9 @@ ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, args...));
 - MXFP8 / MXFP4 MatMul
 - INT8 / FP8 StreamK
 
-## 八、更多信息
+## 更多信息
 
 - **完整构建文档**: [README.md](README.md)
 - **环境安装指南**: [QUICKSTART.md](QUICKSTART.md)
-- **API 文档**: [docs/API/](docs/API/)
-- **Blaze 模块**: [include/blaze/README.md](include/blaze/README.md)
+- **API文档**: [docs/API/](docs/API/)
+- **Blaze模块**: [include/blaze/README.md](include/blaze/README.md)

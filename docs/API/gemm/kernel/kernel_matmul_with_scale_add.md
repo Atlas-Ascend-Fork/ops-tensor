@@ -1,12 +1,16 @@
 # Kernel Matmul With Scale Add
+
 > [代码位置](../../../../include/blaze/gemm/kernel/kernel_matmul_with_scale_add.h)
 
 ## 功能说明
-兼容头文件保留原入口，并转发到公共 [Kernel Matmul With Epilogue](./kernel_matmul_with_epilogue.md)；原调度标签、分块与后处理计算接口保持兼容。
+
+兼容头文件保留原入口，并转发到公共[Kernel Matmul With Epilogue](./kernel_matmul_with_epilogue.md)；原调度标签、分块与后处理计算接口保持兼容。
 
 FusedMatMul scale_add场景的AIC+AIV融合Kernel，按`KernelMmadFmmWithScaleAdd`调度策略对`GemmUniversal`进行特化，实现：
 
-$$ y = alpha \times (x1@x2) + beta \times x3 $$
+$$
+y = alpha \times (x1@x2) + beta \times x3
+$$
 
 AIC执行矩阵乘并通过Fixpipe将fp32累加结果搬到UB，AIV使用`BlockEpilogueFmmWithScaleAdd`完成缩放、相加、类型转换和写回。
 
@@ -36,6 +40,7 @@ using DispatchPolicy = MatmulMultiBlockFixpipeOpti<
 ## 特殊约束
 
 ### AIC-AIV同步
+
 ```cpp
 构造: AIV SetFlag(AIV_SYNC_AIC_FLAG) × 2
 析构: AIC WaitFlag(AIV_SYNC_AIC_FLAG) × 4
@@ -44,6 +49,7 @@ using DispatchPolicy = MatmulMultiBlockFixpipeOpti<
 每个N tile由AIC发送ready标志，AIV完成后处理后发送free标志。析构时AIC等待两个AIV的最后一组free标志，保证输出完成后再退出。
 
 ### splitM子块
+
 ```cpp
 if ASCEND_IS_AIV {
     if (!params.mmadParams.splitM && AscendC::GetSubBlockIdx() > 0) {
@@ -56,6 +62,7 @@ if ASCEND_IS_AIV {
 FusedMatMul scale_add使用1:2 Fixpipe输出并开启splitM，两个AIV按M轴分工。
 
 ### UB配置
+
 ```cpp
 if ASCEND_IS_AIC {
     auto mmParams = params.mmadParams;
@@ -118,5 +125,6 @@ KernelMatmulWithScaleAdd
 ```
 
 详见：
+
 - [BlockMmadMatmulFixpipeOpti](../block/block_mmad_matmul_fixpipe_opti.md)
 - [BlockEpilogueFmmWithScaleAdd](../../epilogue/block/block_epilogue_fmm_with_scale_add.md)

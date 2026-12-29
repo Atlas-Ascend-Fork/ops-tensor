@@ -1,19 +1,20 @@
-# Attention/Kernel 模板概览
+# Attention/Kernel模板概览
 
-## API 清单
+## API清单
 
 | 组件名 | 说明 |
 | :--- | :---: |
-| [kernel_universal](./kernel_universal.md) | AttentionUniversal 基础框架，SFINAE 未匹配时编译报错 |
-| [kernel_flat_quant](./kernel_flat_quant.md) | FlatQuant 双矩阵乘 + AIV MX 量化 Kernel，AIC 完成双阶段矩阵乘后通过 L0C→UB 传递给 AIV 执行 MX FP4 量化 |
-| [kernel_block_attn_res_prepare](./kernel_block_attn_res_prepare.md) | BlockAttnResPrepare Phase 1 Kernel，基于共享 workspace 编排 MM1、AIV RMSNorm/Softmax 后处理与 MM2 加权输出 |
+| [kernel_universal](./kernel_universal.md) | AttentionUniversal基础框架，SFINAE未匹配时编译报错 |
+| [kernel_flat_quant](./kernel_flat_quant.md) | FlatQuant双矩阵乘 + AIV MX量化Kernel，AIC完成双阶段矩阵乘后通过L0C→UB传递给AIV执行MX FP4量化 |
+| [kernel_block_attn_res_prepare](./kernel_block_attn_res_prepare.md) | BlockAttnResPrepare Phase 1 Kernel，基于共享workspace编排MM1、AIV RMSNorm/Softmax后处理与MM2加权输出 |
 
 ## 公共框架
 
-所有 Kernel 组件均基于 [kernel_universal.md](./kernel_universal.md) 公共框架实现，统一包含：
+所有Kernel组件均基于[kernel_universal.md](./kernel_universal.md)公共框架实现，统一包含：
+
 - 模板参数
-- 数据结构，如 `Params`
-- 核心方法，如 `Init`、`operator()`
+- 数据结构，如`Params`
+- 核心方法，如`Init`、`operator()`
 
 详见：[kernel_universal.md](./kernel_universal.md)
 
@@ -33,16 +34,16 @@ AttentionUniversal (KernelBlockAttnResPrepare)
 
 ## 实现差异
 
-| Kernel 类型 | 计算模式 | 双矩阵乘 | 后处理 | AIC-AIV 同步 | BlockScheduler | 适用场景 |
+| Kernel类型 | 计算模式 | 双矩阵乘 | 后处理 | AIC-AIV同步 | BlockScheduler | 适用场景 |
 |------------|---------|---------|--------|-------------|---------------|---------|
-| KernelFlatQuant | AIC + AIV 双核 | 支持（A×P2→L1, P1×temp→UB） | MX FP4 量化 | 块内 AIC-AIV 同步（`Gemm::Sync`，PIPE_FIX/PIPE_V/PIPE_MTE3） | BlockSchedulerFlatQuant | Attention 双矩阵乘 + 在线量化 |
-| KernelBlockAttnResPrepare | AIC + AIV（1:2 混合） | 支持（MM1: Q×V^T, MM2: E×V） | reduce(V^2) + RMSNorm + Softmax | 块内 mode-4 同步（dot ready / E ready / E buffer free） | BlockSchedulerBlockAttnResPrepare | BlockAttnResPrepare Phase 1 融合计算 |
+| KernelFlatQuant | AIC + AIV双核 | 支持（A×P2→L1, P1×temp→UB） | MX FP4量化 | 块内AIC-AIV同步（`Gemm::Sync`，PIPE_FIX/PIPE_V/PIPE_MTE3） | BlockSchedulerFlatQuant | Attention双矩阵乘 + 在线量化 |
+| KernelBlockAttnResPrepare | AIC + AIV（1:2混合） | 支持（MM1: Q×V^T, MM2: E×V） | reduce(V^2) + RMSNorm + Softmax | 块内mode-4同步（dot ready / E ready / E buffer free） | BlockSchedulerBlockAttnResPrepare | BlockAttnResPrepare Phase 1融合计算 |
 
 ## 使用流程
 
 1. **查看公共框架**：了解模板参数和核心接口 → [kernel_universal.md](./kernel_universal.md)
-2. **选择具体实现**：当前提供 FlatQuant 与 BlockAttnResPrepare 路径
-3. **查看特殊约束**：了解 AIC-AIV 同步机制和 Batch 迭代策略
-4. **组装组件**：定义 ProblemShape、BlockMmad、BlockEpilogue、BlockScheduler
-5. **准备参数**：构造 Params 结构体
-6. **执行 Kernel**：实例化并调用 operator()
+2. **选择具体实现**：当前提供FlatQuant与BlockAttnResPrepare路径
+3. **查看特殊约束**：了解AIC-AIV同步机制和Batch迭代策略
+4. **组装组件**：定义ProblemShape、BlockMmad、BlockEpilogue、BlockScheduler
+5. **准备参数**：构造Params结构体
+6. **执行Kernel**：实例化并调用operator()

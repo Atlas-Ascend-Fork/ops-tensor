@@ -1,10 +1,12 @@
 # BlockMmad Matmul IterBatch
+
 > [代码位置](../../../../include/blaze/gemm/block/block_mmad_matmul_iterbatch.h)
 
 ## 功能说明
-IterBatch 矩阵乘 Block，多个 batch 同时驻留 L1 并在 L0 流水线中流水处理。支持 GM→L1 跨组预取流水（下一组搬运与当前组 MMAD 重叠）、L1→L0 分块 MMAD、L0C→GM/UB 多帧 fixpipe，以及 bias 广播至所有 batch。适用于批量矩阵乘场景。
 
-**特化自**：[block_mmad.md](./block_mmad.md) 公共模板，按 `MatmulIterBatch<FixpOpt>` 调度策略特化。
+IterBatch矩阵乘Block，多个batch同时驻留L1并在L0流水线中流水处理。支持GM→L1跨组预取流水（下一组搬运与当前组MMAD重叠）、L1→L0分块MMAD、L0C→GM/UB多帧fixpipe，以及bias广播至所有batch。适用于批量矩阵乘场景。
+
+**特化自**：[block_mmad.md](./block_mmad.md)公共模板，按`MatmulIterBatch<FixpOpt>`调度策略特化。
 
 ## 调度策略
 
@@ -19,15 +21,16 @@ struct MatmulIterBatch {
 };
 ```
 
-### FixpOpt 输出模式
+### FixpOpt输出模式
+
 | 值 | 含义 | 输出行为 |
 |----|------|---------|
-| `ON_THE_FLY` (0) | 直销 GM | L0C→GM 多帧 fixpipe（单条 `asc::te::copy_l0c_to_gm`，多帧 tensor） |
-| `ND_FIXPIPE_1_2` (2) | Fixpipe | L0C→UB 多帧 fixpipe（`set_register` 多帧 + 单条 `copy_l0c_to_ub`，`sub_block_id` 按 tile 奇偶路由）+ AIC/AIV `Sync` MODE_4 握手，AIV 侧经 [BlockEpilogueIterbatch](../../epilogue/block/block_epilogue_iterbatch.md) ND 写回 |
+| `ON_THE_FLY` (0) | 直销GM | L0C→GM多帧fixpipe（单条`asc::te::copy_l0c_to_gm`，多帧tensor） |
+| `ND_FIXPIPE_1_2` (2) | Fixpipe | L0C→UB多帧fixpipe（`set_register`多帧 + 单条`copy_l0c_to_ub`，`sub_block_id`按tile奇偶路由）+ AIC/AIV `Sync` MODE_4握手，AIV侧经[BlockEpilogueIterbatch](../../epilogue/block/block_epilogue_iterbatch.md) ND写回 |
 
 ## 数据流
 
-```
+```text
 GM(A/B, iterBatchL1 组) ──(MTE2, 组间预取重叠)──→ L1 双半区 [bias|A|B]
 L1(A: NZ/ZN, B: NZ/ZN) ──(单条多帧 load_data, MTE1)──→ L0A/L0B ──→ Mmad ──→ L0C（batch 维多帧）
 L0C ──(ON_THE_FLY: 多帧 fixpipe→GM / ND_FIXPIPE_1_2: 多帧 fixpipe→UB)──→ 输出
@@ -35,7 +38,7 @@ L0C ──(ON_THE_FLY: 多帧 fixpipe→GM / ND_FIXPIPE_1_2: 多帧 fixpipe→UB
 
 ## 特殊说明
 
-- **L1→L0 批量拷贝**：batch 轴折叠为单条多帧 load_data（`copy_l1_to_l0a/l0b`，`batchCnt == 1` 退化为单帧），无逐 batch 回退分支。折叠拷贝要求源数据在 L1 中连续：多 batch 进 L0（`iterBatchL0 > 1`）时 base 块须覆盖全对齐 m/n/k；M/N/K 需要分块时 `iterBatchL0` 必须为 1。此约束由 host tiling 保证。
-- **L0C 多帧**：`iterBatchL0` 个 batch 的结果以 NZ(batch, m, n) 帧布局驻留 L0C，一次 fixpipe 全部搬出。
-- **GM→L1 搬运模式**：host tiling 通过 `aCopyGM2L1Mode` / `bCopyGM2L1Mode` 选择 `ND2NZ`、`MERGE_ND2NZ` 或 `MOV_ALIGN`；`CopyGmToL1ByMode` 在 ND/ND_EXT 布局上分发到 [CopyMergeNd2nzGM2L1](../tile/copy_gm_to_l1.md#copymergend2nzgm2l1) / [CopyAlignGM2L1](../tile/copy_gm_to_l1.md#copyaligngm2l1)，其他布局回退 generic copy。当前仅 9201 下发 Merge/Align，3510 固定 `ND2NZ`。
-- **非连续布局**：MBK A、NBK/KBN B 由 kernel 描述 GM stride，block 通过现有多 batch copy 搬入连续的 L1 帧。
+- **L1→L0批量拷贝**：batch轴折叠为单条多帧load_data（`copy_l1_to_l0a/l0b`，`batchCnt == 1`退化为单帧），无逐batch回退分支。折叠拷贝要求源数据在L1中连续：多batch进L0（`iterBatchL0 > 1`）时base块须覆盖全对齐m/n/k；M/N/K需要分块时`iterBatchL0`必须为1。此约束由host tiling保证。
+- **L0C多帧**：`iterBatchL0`个batch的结果以NZ(batch, m, n) 帧布局驻留L0C，一次fixpipe全部搬出。
+- **GM→L1搬运模式**：host tiling通过`aCopyGM2L1Mode` / `bCopyGM2L1Mode`选择`ND2NZ`、`MERGE_ND2NZ`或`MOV_ALIGN`；`CopyGmToL1ByMode`在ND/ND_EXT布局上分发到[CopyMergeNd2nzGM2L1](../tile/copy_gm_to_l1.md#copymergend2nzgm2l1) / [CopyAlignGM2L1](../tile/copy_gm_to_l1.md#copyaligngm2l1)，其他布局回退generic copy。当前仅9201下发Merge/Align，3510固定`ND2NZ`。
+- **非连续布局**：MBK A、NBK/KBN B由kernel描述GM stride，block通过现有多batch copy搬入连续的L1帧。
