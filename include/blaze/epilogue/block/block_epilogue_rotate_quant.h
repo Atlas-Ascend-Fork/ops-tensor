@@ -205,6 +205,11 @@ private:
     static constexpr uint32_t FP4_ELEMENTS_PER_BYTE = 2;
     static constexpr int64_t SCALE_ALG_OCP = 0;
     static constexpr int64_t SCALE_ALG_PER_CHANNEL = 1;
+    static constexpr int64_t SCALE_ALG_UNBIASED = 1;
+    static constexpr float HIF4_E1P8_THRESH_MSE_FIRST = 4.0f;
+    static constexpr float HIF4_E1P16_THRESH_MSE_FIRST = 2.0f;
+    static constexpr float HIF4_E1P8_THRESH_UNBIASED = 3.75f;
+    static constexpr float HIF4_E1P16_THRESH_UNBIASED = 1.875f;
     static constexpr uint32_t SCALE_STORE_STRIDE = AscendC::ONE_BLK_SIZE;
     static constexpr uint32_t MX_READ_GUARD_BYTES = 512;
 
@@ -331,7 +336,7 @@ private:
     static constexpr uint32_t HIF4_MICROGROUPS_PER_GROUP = HIF4_GROUP_SIZE / HIF4_MICROGROUP_SIZE;
     static constexpr uint32_t HIF4_MAX8_GROUPS_PER_LOOP = HIF4_BF16_LANES / HIF4_SUBGROUPS_PER_GROUP;
     static constexpr uint32_t HIF4_MAX4_GROUPS_PER_LOOP = HIF4_BF16_LANES / HIF4_MICROGROUPS_PER_GROUP;
-    static constexpr uint32_t HIF4_EC_BYTES_PER_LOOP = HIF4_BF16_LANES / 8; // One bit per microgroup lane.
+    static constexpr uint32_t HIF4_E1P16_BYTES_PER_LOOP = HIF4_BF16_LANES / 8; // One bit per microgroup lane.
     static constexpr uint32_t HIF4_PAIR_LOAD_STEP = HIF4_VECTOR_BYTES / sizeof(float) * 2;
     static constexpr uint32_t HIF4_PACKED_STORE_STEP = HIF4_VECTOR_BYTES / sizeof(int32_t) / 4;
     static constexpr uint32_t HIF4_SCALE_LOAD_STEP = HIF4_VECTOR_BYTES / sizeof(float);
@@ -386,7 +391,8 @@ private:
                                  Hif4Ub<uint16_t>(HIF4_MAX8));
         asc_vf_call<Hif4SubgroupScales>(max4Loops, Hif4Ub<uint16_t>(HIF4_MAX4), Hif4Ub<uint16_t>(HIF4_MAX8),
                                         Hif4Ub<uint16_t>(HIF4_E8), Hif4Ub<uint32_t>(HIF4_E1P8),
-                                        Hif4Ub<uint8_t>(HIF4_E1P16), Hif4Ub<uint16_t>(HIF4_TMP));
+                                        Hif4Ub<uint8_t>(HIF4_E1P16), Hif4Ub<uint16_t>(HIF4_TMP),
+                                        static_cast<int32_t>(scaleAlg_));
         // MAX4 is dead after SubgroupScales and provides vector read-ahead for unaligned scale rows.
         const bool strided = shape_.b > 1 && rows > 1;
         const uint32_t packedScale = strided ? HIF4_MAX4 : HIF4_SCALE;
@@ -521,8 +527,13 @@ private:
     static __simd_vf__ inline void Hif4SubgroupScales(uint16_t regLoop, __ubuf__ uint16_t* maxPer4BufRead2Addr,
                                                       __ubuf__ uint16_t* maxPer8BufReadAddr,
                                                       __ubuf__ uint16_t* e8BufRead1Addr, __ubuf__ uint32_t* e1p8BufAddr,
-                                                      __ubuf__ uint8_t* e1p16BufAddr, __ubuf__ uint16_t* tmpScaleAddr)
+                                                      __ubuf__ uint8_t* e1p16BufAddr, __ubuf__ uint16_t* tmpScaleAddr,
+                                                      int32_t scaleAlg)
     {
+        const float e1p8Thresh = (scaleAlg == SCALE_ALG_UNBIASED) ? HIF4_E1P8_THRESH_UNBIASED :
+                                                                    HIF4_E1P8_THRESH_MSE_FIRST;
+        const float e1p16Thresh = (scaleAlg == SCALE_ALG_UNBIASED) ? HIF4_E1P16_THRESH_UNBIASED :
+                                                                     HIF4_E1P16_THRESH_MSE_FIRST;
         AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper4;
         AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper8;
         AscendC::Reg::RegTensor<bfloat16_t> vreg0Maxper64;
@@ -559,11 +570,12 @@ private:
             AscendC::Reg::ReciprocalCast<bfloat16_t, Hif4MainScaleCode, castTraitReciprocalCast>(
                 eaReciprocal, reinterpret_cast<AscendC::Reg::RegTensor<Hif4MainScaleCode>&>(vreg0Maxper64), maskAll);
             AscendC::Reg::Mul(vreg0Maxper8, vreg0Maxper8, eaReciprocal, maskAll);
-            AscendC::Reg::CompareScalar<bfloat16_t, AscendC::CMPMODE::GE>(vb1E8Comp, vreg0Maxper8, 4, maskAll);
+            AscendC::Reg::CompareScalar<bfloat16_t, AscendC::CMPMODE::GE>(vb1E8Comp, vreg0Maxper8, e1p8Thresh, maskAll);
             AscendC::Reg::Select(vreg0Maxper8, vregNumhalf, vregNum1, vb1E8Comp);
             AscendC::Reg::Mul(vreg0Maxper4, vreg0Maxper4, eaReciprocal, maskAll);
             AscendC::Reg::Mul(vreg0Maxper4, vreg0Maxper4, vreg0Maxper8, maskAll);
-            AscendC::Reg::CompareScalar<bfloat16_t, AscendC::CMPMODE::GE>(vb1E16Comp, vreg0Maxper4, 2, maskAll);
+            AscendC::Reg::CompareScalar<bfloat16_t, AscendC::CMPMODE::GE>(vb1E16Comp, vreg0Maxper4, e1p16Thresh,
+                                                                          maskAll);
             AscendC::Reg::Select(vreg0Maxper4, vregNumhalf, vregNum1, vb1E16Comp);
             AscendC::Reg::Mul(vreg0Maxper4, vreg0Maxper4, vreg0Maxper8, maskAll);
             AscendC::Reg::Mul(vregTmpScale, vreg0Maxper4, eaReciprocal, maskAll);
@@ -576,7 +588,7 @@ private:
             AscendC::Reg::StoreUnAlign<uint32_t>(e1p8BufAddr, vb1E8Comp, ureg1);
             AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
                                      AscendC::Reg::MaskDist::DIST_PACK>(e1p16BufAddr, vb1E16Comp,
-                                                                        HIF4_EC_BYTES_PER_LOOP);
+                                                                        HIF4_E1P16_BYTES_PER_LOOP);
         }
         AscendC::Reg::StoreUnAlignPost<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(e1p8BufAddr, ureg1, 0);
     }
