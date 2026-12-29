@@ -110,7 +110,8 @@ __aicore__ inline void BlockEpilogueIterbatch<DataTypeOut_, DataTypeIn_>::operat
                         uint64_t offsetCGMOfCopyOut = (iter1 * mainIterBatchL0 + batchIdx) * batchStride +
                                                       iterML0 * baseM * rowStride + iterNL0 * baseN;
                         auto ubOut = asc::te::make_tensor(
-                            asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(batchIdx * curML0 * alignNL0),
+                            asc::te::make_mem_ptr<asc::te::location::ub, DataTypeIn>(batchIdx * curML0 * alignNL0 *
+                                                                                     sizeof(DataTypeIn)),
                             Gemm::MakeNDExtLayout<DataTypeIn>(static_cast<int64_t>(rows), static_cast<int64_t>(curNL0),
                                                               static_cast<int64_t>(alignNL0)));
                         auto gmOut = asc::te::make_tensor(
