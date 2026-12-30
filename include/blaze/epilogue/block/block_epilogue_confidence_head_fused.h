@@ -77,7 +77,7 @@ private:
     GM_ADDR biasGmAddr_{nullptr};
     int64_t n_{0};
     uint32_t biasN_{0};
-    float negInvTemperature_{-1.0F};
+    float temperature_{1.0F};
     float lowLimit_{0.0F};
     float highLimit_{0.0F};
     bool hasLowLimit_{false};
@@ -145,12 +145,12 @@ __aicore__ inline auto BlockEpilogueConfidenceHeadFused<InType_, OutType_>::GetA
 template <class InType_, class OutType_>
 __aicore__ inline void BlockEpilogueConfidenceHeadFused<InType_, OutType_>::InitTileParams(const Params& params)
 {
-    negInvTemperature_ = -1.0F;
+    temperature_ = 1.0F;
     if (params.temperatureGmAddr != nullptr) {
         AscendC::GlobalTensor<float> temperatureGlobal;
         temperatureGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(params.temperatureGmAddr));
         const float temperature = temperatureGlobal.GetValue(0);
-        negInvTemperature_ = temperature == 0.0F ? -1.0F : (-1.0F / temperature);
+        temperature_ = temperature == 0.0F ? 1.0F : temperature;
     }
     lowLimit_ = params.lowLimit;
     highLimit_ = params.highLimit;
@@ -174,7 +174,7 @@ __aicore__ inline void BlockEpilogueConfidenceHeadFused<InType_, OutType_>::oper
     const uint64_t outUbOffset = slot == 0 ? ubOutputPing_ : ubOutputPong_;
     auto tensorOut = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::ub, OutType>(outUbOffset),
                                           Gemm::MakeNDExtLayout<OutType>(1L, curN, baseN_));
-    const Tile::ConfidenceHeadFused::Params tileParams{negInvTemperature_, lowLimit_, highLimit_, hasLowLimit_,
+    const Tile::ConfidenceHeadFused::Params tileParams{temperature_, lowLimit_, highLimit_, hasLowLimit_,
                                                        hasHighLimit_};
     if constexpr (ZeroInput) {
         if (hasZeroReductionBias_) {

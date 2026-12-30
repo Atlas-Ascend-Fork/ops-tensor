@@ -24,7 +24,7 @@ namespace Blaze::Epilogue::Tile {
 class ConfidenceHeadFused {
 public:
     struct Params {
-        float negInvTemperature{-1.0F};
+        float temperature{1.0F};
         float lowLimit{0.0F};
         float highLimit{0.0F};
         bool hasLowLimit{false};
@@ -100,7 +100,12 @@ private:
                 } else {
                     AscendC::Reg::LoadAlign(input, params.srcAddr + row * params.srcRowStride + col);
                 }
-                AscendC::Reg::Muls(scaled, input, params.params.negInvTemperature, mask);
+                // Divide by temperature directly. Precomputing 1/T overflows for
+                // valid tiny non-zero FP32 temperatures and makes 0 * Inf become NaN.
+                AscendC::Reg::RegTensor<float> temperature;
+                AscendC::Reg::Duplicate(temperature, params.params.temperature, mask);
+                AscendC::Reg::Div(scaled, input, temperature, mask);
+                AscendC::Reg::Muls(scaled, scaled, -1.0F, mask);
                 if (params.params.hasLowLimit) {
                     AscendC::Reg::Maxs(lowerClamped, scaled, params.params.lowLimit, mask);
                 } else {
