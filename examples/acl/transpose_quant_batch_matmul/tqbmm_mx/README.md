@@ -17,12 +17,13 @@
 
 ## 使用约束
 
-- 输入A shape: `[M, Batch, K]`（transA = false）或`[K, Batch, M]`（transA = true）
-- 输入B shape: `[K, Batch, N]`（transB = false）或`[N, Batch, K]`（transB = true）
+- 输入A shape: `[M, Batch, K]`（transA = false）
+- 输入B shape: `[Batch, K, N]`（transB = false）
 - 输出C shape: `[M, Batch, N]`
 - A/B dtype: fp8_e4m3, fp4_e2m1（A和B必须为相同类型）
 - C dtype: float16, bfloat16
-- ScaleA shape: `[M, scaleK]`，ScaleB shape: `[scaleK, N]`，`scaleK = ceil(K/64) * 2`
+- ScaleA shape: `[M, Batch, scaleK]`，ScaleB shape: `[Batch, scaleK, N]`，`scaleK = ceil(K/64) * 2`
+- 当前示例与 CSV 仅支持不转置（transA=false、transB=false）；`gen_data.py` 只按 `[M, Batch, K]` / `[Batch, K, N]` 生成输入和参考结果
 
 ## CSV驱动测试
 
@@ -46,8 +47,8 @@ bash examples/acl/common/run.sh --ops=transpose_quant_batch_matmul --target=tqbm
 
 ```csv
 casename,m,k,n,batch,a_dtype,b_dtype,c_dtype,transA,transB,format,base_m,base_n,base_k,tile_k_l1,scale_k_l1,l1_buffers,db_l0c,a_full_load
-tqbmm_mx_32_512_128_4_fp8_bf16,32,512,128,4,fp8_e4m3,fp8_e4m3,bfloat16,false,false,"(ND,ND)",32,128,64,128,16,2,1,false
-tqbmm_mx_64_1024_256_2_fp4_f16,64,1024,256,2,fp4_e2m1,fp4_e2m1,float16,false,false,"(ND,ND)",64,256,64,256,32,2,1,false
+tqbmm_mx_32_512_128_4_fp8_bf16,32,512,128,4,fp8_e4m3,fp8_e4m3,bfloat16,false,false,"(ND,ND)",32,128,64,128,128,2,1,false
+tqbmm_mx_64_1024_256_2_fp4_f16,64,1024,256,2,fp4_e2m1,fp4_e2m1,float16,false,false,"(ND,ND)",64,256,64,256,256,2,1,false
 ```
 
 **列说明**：
@@ -63,7 +64,7 @@ tqbmm_mx_64_1024_256_2_fp4_f16,64,1024,256,2,fp4_e2m1,fp4_e2m1,float16,false,fal
 | format                 | 输入格式：(ND,ND)                    |
 | base_m, base_n, base_k | L0 tile shape                        |
 | tile_k_l1              | L1 K方向tile大小                  |
-| scale_k_l1             | L1 scaleK方向tile大小             |
+| scale_k_l1             | L1 scaleK窗口（K元素单位，等于tile_k_l1，非scale元素个数） |
 | l1_buffers             | L1 buffer数                         |
 | db_l0c                 | L0C double buffer开关（1 = 关，2 = 开） |
 | a_full_load            | A全载到L1（true/false）            |
@@ -76,13 +77,16 @@ tqbmm_mx_64_1024_256_2_fp4_f16,64,1024,256,2,fp4_e2m1,fp4_e2m1,float16,false,fal
 
 ### 输入数据
 
-由`examples/acl/transpose_quant_batch_matmul/scripts/gen_data.py`生成：
+由`examples/acl/transpose_quant_batch_matmul/scripts/gen_data.py`生成（fp8_e4m3取值`{0.5, 1, -1, 2}`，fp4_e2m1为0~15，固定随机种子20260727；E8M0 scale按指数`(i+j)%4-1`生成0.5/1/2/4非全1值，每32个K元素对应一个scale）：
 
 - `input/input_a.bin`: A矩阵（FP8或打包FP4）
 - `input/input_b.bin`: B矩阵（FP8或打包FP4）
-- `input/scale_a.bin`: ScaleA（E8M0）
-- `input/scale_b.bin`: ScaleB（E8M0）
+- `input/scale_a.bin`: ScaleA（E8M0，非全1，`[M, Batch, scaleK]`）
+- `input/scale_b.bin`: ScaleB（E8M0，非全1，逻辑`[Batch, scaleK, N]`，按C0=2交错排列为`[Batch, scaleK/2, N, 2]`）
 - `input/initial_c.bin`: 初始化C（全零）
+- `input/golden_c.bin`: 参考输出（与`c_dtype`一致）
+
+依赖：`gen_data.py`需要`numpy`和`ml_dtypes`，hifp8分支按需导入`en_dtypes.hifloat8`。
 
 ### 输出数据
 
@@ -90,7 +94,7 @@ tqbmm_mx_64_1024_256_2_fp4_f16,64,1024,256,2,fp4_e2m1,fp4_e2m1,float16,false,fal
 
 ### 验证标准
 
-由`examples/acl/transpose_quant_batch_matmul/scripts/verify_result.py`执行，支持float16/bfloat16两种输出dtype的尺寸与结构校验。
+由`examples/acl/transpose_quant_batch_matmul/scripts/verify_result.py`执行：先校验输出尺寸与有限性，再读取`golden_c.bin`按容差比例比较（float16/bfloat16：`abs_diff > 1e-3`元素比例不超过`1e-3`），度量写入`verify_metrics.json`。
 
 ## 覆盖的场景
 
@@ -99,6 +103,7 @@ tqbmm_mx_64_1024_256_2_fp4_f16,64,1024,256,2,fp4_e2m1,fp4_e2m1,float16,false,fal
 | A/B dtype | mxFP8(fp8_e4m3), mxFP4(fp4_e2m1) |
 | C dtype   | float16, bfloat16                |
 | Batch     | 2, 4, 8, 16                      |
+| 转置      | 仅支持 transA=false、transB=false |
 
 ## 代码结构
 

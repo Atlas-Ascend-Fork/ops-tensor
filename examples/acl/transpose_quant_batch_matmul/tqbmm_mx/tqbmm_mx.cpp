@@ -157,12 +157,14 @@ __global__ __aicore__ void tqbmm_mx_example_kernel(GM_ADDR aGm, GM_ADDR bGm, GM_
                                                    uint64_t kL1, uint64_t scaleKL1, uint64_t l1BufferNum,
                                                    uint64_t dbL0C, uint64_t biasElements)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
     AscendC::InitSocState();
     using BiasType = float;
     using LayoutC = asc::te::nd_ext_layout_ptn;
     using LayoutBias = asc::te::nd_ext_layout_ptn;
-    using DispatchPolicy = Blaze::Gemm::MatmulWithScaleMx<FullLoadMode, false, Blaze::Gemm::KernelMmadMultiBlockTQBMM>;
+    using DispatchPolicy = Blaze::Gemm::MatmulWithScaleMx<
+        FullLoadMode, false, Blaze::Gemm::KernelMmadMultiBlockTQBMM, Blaze::Gemm::L0C2UB_MODE_NONE,
+        static_cast<uint64_t>(Blaze::Gemm::NoContiguousType::NON_CONTIGUOUS_TYPE_PERM_X1)>;
     using BlockScheduler = Blaze::Gemm::Block::BlockSchedulerQuantBatchMatmulV3<ProblemShape, FullLoadMode, LayoutA,
                                                                                 LayoutB, AType>;
     using BlockMmad = Blaze::Gemm::Block::BlockMmad<DispatchPolicy, AType, LayoutA, BType, LayoutB, CType, LayoutC,

@@ -18,12 +18,13 @@
 ## 使用约束
 
 - 输入A shape: `[M, Batch, K]`（perm_x1 =[1,0,2]，M轴非连续）
-- 输入B shape: `[Batch, K, N]`（transB = false）或`[Batch, N, K]`（transB = true）
+- 输入B shape: `[Batch, K, N]`（transB = false）
 - 输出C shape: `[M, Batch, N]`
 - A/B dtype: hifloat8（A和B必须为相同类型）
 - C dtype: float16, bfloat16
 - x2Scale shape: `[N]`，dtype为uint64（per-channel，编码格式为fixpipe 64-bit scale）
 - x1Scale: 可选，per-tensor float32 scale（本示例中为None）
+- 当前示例与 CSV 仅支持不转置（transA=false、transB=false）；`gen_data.py` 只按 `[M, Batch, K]` / `[Batch, K, N]` 生成输入和参考结果
 
 ## CSV驱动测试
 
@@ -75,12 +76,15 @@ tqbmm_hifp8_64_128_128_2_bf16,64,128,128,2,hifp8,bfloat16,false,64,128,64,128,12
 
 ### 输入数据
 
-由`examples/acl/transpose_quant_batch_matmul/scripts/gen_data.py`生成（`--dtype=hifp8`）：
+由`examples/acl/transpose_quant_batch_matmul/scripts/gen_data.py`生成（`--dtype=hifp8`，固定随机种子20260803；HIFP8输入使用`rng.integers(8, 30)`生成有限随机编码并按hifloat8解码）：
 
-- `input/input_a.bin`: A矩阵（hifloat8，每元素1字节）
-- `input/input_b.bin`: B矩阵（hifloat8，每元素1字节）
-- `input/scale.bin`: x2Scale（uint64 per-channel，编码1.0f = 0x3F80000000000000）
+- `input/input_a.bin`: A矩阵（hifloat8，有限随机编码，每元素1字节）
+- `input/input_b.bin`: B矩阵（hifloat8，有限随机编码，每元素1字节）
+- `input/scale.bin`: x2Scale（uint64 per-channel，随机非1值∈[0.01, 2]；FP32 scale清除低13位后编码为`(bits & 0xFFFFE000) | (1 << 46)`）
 - `input/initial_c.bin`: 初始化C（全零）
+- `input/golden_c.bin`: 参考输出（与`c_dtype`一致）
+
+依赖：`gen_data.py`需要`numpy`和`ml_dtypes`，hifp8分支按需导入`en_dtypes.hifloat8`。
 
 ### 输出数据
 
@@ -88,7 +92,7 @@ tqbmm_hifp8_64_128_128_2_bf16,64,128,128,2,hifp8,bfloat16,false,64,128,64,128,12
 
 ### 验证标准
 
-由`examples/acl/transpose_quant_batch_matmul/scripts/verify_result.py`执行，支持float16/bfloat16两种输出dtype的尺寸与结构校验。
+由`examples/acl/transpose_quant_batch_matmul/scripts/verify_result.py`执行：先校验输出尺寸与有限性，再读取`golden_c.bin`按两级标准比较（float16/bfloat16：相对误差`abs_diff / |golden| > 0.1`元素数必须为0；绝对误差`abs_diff > 1e-3`元素比例不超过`1e-3`），度量写入`verify_metrics.json`。
 
 ## 覆盖的场景
 
@@ -98,6 +102,7 @@ tqbmm_hifp8_64_128_128_2_bf16,64,128,128,2,hifp8,bfloat16,false,64,128,64,128,12
 | C dtype      | float16, bfloat16             |
 | Batch        | 1, 2, 4                        |
 | K            | 128, 256, 512                  |
+| 转置         | 仅支持 transA=false、transB=false |
 
 ## 代码结构
 
@@ -129,7 +134,7 @@ tqbmm_fixpipe_quant/
 | ----------------- | -------------------------------- | ------------------------------- |
 | A/B dtype         | fp8_e4m3 / fp4_e2m1              | hifloat8                        |
 | Scale类型        | E8M0（MX分组量化）              | uint64（per-channel fixpipe）   |
-| Scale shape       | [M, B, scaleK] / [scaleK, N]     | [N]                             |
+| Scale shape       | [M, B, scaleK] / [B, scaleK, N]（scale_b 物理按 C0=2 交错） | [N]                             |
 | 计算模式          | AIC-only                         | AIC-only                        |
 | 反量化位置        | Cube MMAD内联                   | Cube fixpipe                    |
 | ScheduleType      | KernelMmadMultiBlockTQBMM        | KernelMmadMultiBlockTQBMMFixpipeQuant |

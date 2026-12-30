@@ -18,12 +18,13 @@
 ## 使用约束
 
 - 输入A shape: `[M, Batch, K]`（perm_x1 =[1,0,2]，M轴非连续）
-- 输入B shape: `[Batch, K, N]`（transB = false）或`[Batch, N, K]`（transB = true）
+- 输入B shape: `[Batch, K, N]`（transB = false）
 - 输出C shape: `[M, Batch, N]`
 - A/B dtype: fp8_e4m3fn（A和B必须为相同类型）
 - C dtype: float16, bfloat16
 - x2Scale shape: `[N]`，dtype为float32（per-channel）
 - x1Scale shape: `[M]`，dtype为float32（per-token）
+- 当前示例与 CSV 仅支持不转置（transA=false、transB=false）；`gen_data.py` 只按 `[M, Batch, K]` / `[Batch, K, N]` 生成输入和参考结果
 
 ## CSV驱动测试
 
@@ -75,13 +76,16 @@ tqbmm_fp8_64_128_128_2_bf16,64,128,128,2,fp8,bfloat16,false,64,128,64,128,128,2,
 
 ### 输入数据
 
-由`examples/acl/transpose_quant_batch_matmul/scripts/gen_data.py`生成（`--dtype=fp8`）：
+由`examples/acl/transpose_quant_batch_matmul/scripts/gen_data.py`生成（`--dtype=fp8`，固定随机种子20260904；FP8输入取值`{0.5, 1, -1, 2}`）：
 
 - `input/input_a.bin`: A矩阵（fp8_e4m3fn，每元素1字节）
 - `input/input_b.bin`: B矩阵（fp8_e4m3fn，每元素1字节）
-- `input/scale.bin`: x2Scale（float32 per-channel，全1.0）
-- `input/pertoken_scale.bin`: x1Scale（float32 per-token，全1.0）
+- `input/scale.bin`: x2Scale（float32 per-channel，按列循环2.0, 0.5, 0.25, 1.0, 4.0）
+- `input/pertoken_scale.bin`: x1Scale（float32 per-token，按行循环0.5, 1.0, 2.0, 0.25）
 - `input/initial_c.bin`: 初始化C（全零）
+- `input/golden_c.bin`: 参考输出（与`c_dtype`一致）
+
+依赖：`gen_data.py`需要`numpy`和`ml_dtypes`，hifp8分支按需导入`en_dtypes.hifloat8`。
 
 ### 输出数据
 
@@ -89,7 +93,7 @@ tqbmm_fp8_64_128_128_2_bf16,64,128,128,2,fp8,bfloat16,false,64,128,64,128,128,2,
 
 ### 验证标准
 
-由`examples/acl/transpose_quant_batch_matmul/scripts/verify_result.py`执行，支持float16/bfloat16两种输出dtype的尺寸与结构校验。
+由`examples/acl/transpose_quant_batch_matmul/scripts/verify_result.py`执行：先校验输出尺寸与有限性，再读取`golden_c.bin`按容差比例比较（float16/bfloat16：`abs_diff > 1e-3`元素比例不超过`1e-3`），度量写入`verify_metrics.json`。
 
 ## 覆盖的场景
 
@@ -99,6 +103,7 @@ tqbmm_fp8_64_128_128_2_bf16,64,128,128,2,fp8,bfloat16,false,64,128,64,128,128,2,
 | C dtype      | float16, bfloat16             |
 | Batch        | 1, 2, 4                        |
 | K            | 128, 256, 512                  |
+| 转置         | 仅支持 transA=false、transB=false |
 
 ## 代码结构
 
