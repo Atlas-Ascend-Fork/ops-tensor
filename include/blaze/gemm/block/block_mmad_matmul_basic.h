@@ -362,15 +362,18 @@ private:
         // Scale GM->L1 (int8 output fixpipe quantization)
         if (kIdx == 0) {
             if constexpr (IS_INT8_OUT) {
-                auto layoutScaleL1 = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, curNOut_);
-                auto tensorScaleL1 = asc::te::make_tensor(
-                    asc::te::make_mem_ptr<asc::te::location::l1, uint64_t>(scaleL1Buffer_), layoutScaleL1);
-                auto layoutScaleGM = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, curNOut_);
-                auto gmScale = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(gmScalePtr_),
-                                                    layoutScaleGM);
-                Gemm::LockMte2(SCALEL1_BUFFER_ID_BASE);
-                asc::te::copy(copyGM2L1, tensorScaleL1, gmScale);
-                Gemm::UnLockMte2(SCALEL1_BUFFER_ID_BASE);
+                // scale 为空时（调用方未传 scaleGmAddr）跳过 scale 搬运，避免对 nullptr 解引用
+                if (gmScalePtr_ != nullptr) {
+                    auto layoutScaleL1 = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, curNOut_);
+                    auto tensorScaleL1 = asc::te::make_tensor(
+                        asc::te::make_mem_ptr<asc::te::location::l1, uint64_t>(scaleL1Buffer_), layoutScaleL1);
+                    auto layoutScaleGM = asc::te::make_frame_layout<asc::te::nd_ext_layout_ptn>(1UL, curNOut_);
+                    auto gmScale = asc::te::make_tensor(asc::te::make_mem_ptr<asc::te::location::gm>(gmScalePtr_),
+                                                        layoutScaleGM);
+                    Gemm::LockMte2(SCALEL1_BUFFER_ID_BASE);
+                    asc::te::copy(copyGM2L1, tensorScaleL1, gmScale);
+                    Gemm::UnLockMte2(SCALEL1_BUFFER_ID_BASE);
+                }
             }
         }
         Gemm::UnLockMte2(l1BufferId + L1_BUFFER_ID_BASE);

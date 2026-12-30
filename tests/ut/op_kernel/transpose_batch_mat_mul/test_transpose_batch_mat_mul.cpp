@@ -490,6 +490,89 @@ TEST_F(TbmmTest, Test_INT8_Batch2)
         << "Kernel execution failed: one or more cores exited with non-zero status";
 }
 
+TEST_F(TbmmTest, Test_INT8_NoScale)
+{
+    const int64_t M = 16;
+    const int64_t N = 16;
+    const int64_t K = 16;
+    const int64_t BATCH = 2;
+    const uint32_t blockNum = 1;
+
+    size_t aSize = BATCH * M * K * sizeof(half);
+    size_t bSize = BATCH * K * N * sizeof(half);
+    size_t biasSize = N * sizeof(float);
+    size_t cSize = M * BATCH * N * sizeof(int8_t);
+    size_t workspaceSize = blockNum * WORKSPACE_TILE_SIZE + WORKSPACE_OVERHEAD;
+
+    aGM = (GM_ADDR)AscendC::GmAlloc(aSize);
+    bGM = (GM_ADDR)AscendC::GmAlloc(bSize);
+    biasGM = (GM_ADDR)AscendC::GmAlloc(biasSize);
+    cGM = (GM_ADDR)AscendC::GmAlloc(cSize);
+    // 不分配 scale：scaleGM 保持 nullptr，覆盖 block_mmad 生产者侧 gmScalePtr_ 判空分支
+    scaleGM = nullptr;
+    workspaceGM = (GM_ADDR)AscendC::GmAlloc(workspaceSize);
+    tilingGM = (GM_ADDR)AscendC::GmAlloc(sizeof(TbmmBasicTilingData));
+
+    ASSERT_NE(aGM, nullptr);
+    ASSERT_NE(bGM, nullptr);
+    ASSERT_NE(biasGM, nullptr);
+    ASSERT_NE(cGM, nullptr);
+    ASSERT_NE(workspaceGM, nullptr);
+    ASSERT_NE(tilingGM, nullptr);
+
+    std::string dataDir = std::string(UT_KERNEL_SRC_DIR) + "/transpose_batch_mat_mul/tbmm_data";
+    std::string genCmd = std::string("cd ") + dataDir + " && rm -rf *.bin";
+    std::string genDataCmd = std::string("cd ") + dataDir +
+                             " && python3 gen_data.py --m 16 --n 16 --k 16 --batch 2 --dtype float16";
+    int genRet = system(genCmd.c_str());
+    ASSERT_EQ(genRet, 0) << "Failed to clean old .bin files in tbmm_data";
+    genRet = system(genDataCmd.c_str());
+    ASSERT_EQ(genRet, 0) << "gen_data.py failed with exit code " << genRet;
+
+    std::ifstream aFile(dataDir + "/input_a.bin", std::ios::binary);
+    ASSERT_TRUE(aFile.is_open()) << "Failed to open input_a.bin";
+    std::ifstream bFile(dataDir + "/input_b.bin", std::ios::binary);
+    ASSERT_TRUE(bFile.is_open()) << "Failed to open input_b.bin";
+    aFile.read(reinterpret_cast<char*>(aGM), aSize);
+    ASSERT_TRUE(aFile.good()) << "Failed to read input_a.bin (expected " << aSize << " bytes)";
+    bFile.read(reinterpret_cast<char*>(bGM), bSize);
+    ASSERT_TRUE(bFile.good()) << "Failed to read input_b.bin (expected " << bSize << " bytes)";
+
+    TbmmBasicTilingData* tilingData = reinterpret_cast<TbmmBasicTilingData*>(tilingGM);
+    tilingData->usedCoreNum = blockNum;
+    tilingData->m = 16;
+    tilingData->n = 16;
+    tilingData->k = 16;
+    tilingData->batch = 2;
+    tilingData->batchSplitFactor = 1;
+    tilingData->mL1 = 16;
+    tilingData->nL1 = 16;
+    tilingData->kL1 = 16;
+    tilingData->baseM = 16;
+    tilingData->baseN = 16;
+    tilingData->baseK = 16;
+    tilingData->mTailCnt = 1;
+    tilingData->nTailCnt = 1;
+    tilingData->mBaseTailSplitCnt = 1;
+    tilingData->nBaseTailSplitCnt = 1;
+    tilingData->mTailMain = 0;
+    tilingData->nTailMain = 0;
+    tilingData->isHf32 = 0;
+    tilingData->l1BufferNum = 1;
+    tilingData->l0cDB = 1;
+    tilingData->ubDB = 1;
+    tilingData->l2CacheDisable = TbmmL2CacheMode::L2_CACHE_DEFAULT;
+    tilingData->sliceM = 1;
+    tilingData->srcNdStride = 1;
+    tilingData->innerBatch = 1;
+
+    AscendC::SetKernelMode(KernelMode::MIX_MODE);
+
+    auto kernelFunc = transpose_batch_mat_mul_kernel_entry<OP_TYPE_TBMM_BASIC, half, half, int8_t, float>;
+    ASSERT_TRUE(KERNEL_RUN_KF(kernelFunc, blockNum, aGM, bGM, biasGM, cGM, workspaceGM, tilingGM, scaleGM))
+        << "Kernel execution failed with null scale: one or more cores exited with non-zero status";
+}
+
 TEST_F(TbmmTest, Test_INT8_Batch4_MultiCore)
 {
     const int64_t M = 32;
