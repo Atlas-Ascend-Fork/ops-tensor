@@ -64,7 +64,8 @@ __global__ __aicore__ void GmmaqMxKernel(GM_ADDR x, GM_ADDR weight, GM_ADDR weig
                                          GM_ADDR groupList, GM_ADDR c, GM_ADDR y, GM_ADDR yScale, int64_t m, int64_t n,
                                          int64_t k, uint32_t groupNum, uint32_t baseM, uint32_t baseN, uint32_t baseK,
                                          uint32_t kAL1, uint32_t kBL1, uint32_t scaleKAL1, uint32_t scaleKBL1,
-                                         uint32_t dbL0C, uint32_t l1BufferStage, uint32_t scaleAlg, float dstTypeMax)
+                                         uint32_t dbL0C, uint32_t l1BufferStage, uint32_t scaleAlg, float dstTypeMax,
+                                         uint32_t outputUbBufferCount)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     AscendC::InitSocState();
@@ -80,6 +81,7 @@ __global__ __aicore__ void GmmaqMxKernel(GM_ADDR x, GM_ADDR weight, GM_ADDR weig
     params.problemShape = {m, n, k, 0};
     params.mmadParams = {x, weight, c, nullptr, xScale, weightScale};
     params.epilogueParams = {y, yScale, baseM, baseN, scaleAlg, dstTypeMax};
+    params.epilogueParams.outputUbBufferCount = static_cast<uint8_t>(outputUbBufferCount);
     params.groupListGmAddr = groupList;
     params.gmmParams = {groupNum,
                         m,
@@ -104,7 +106,8 @@ __global__ __aicore__ void GmmaqMxKernel(GM_ADDR x, GM_ADDR weight, GM_ADDR weig
 
 __global__ __aicore__ void GmmaqA8W4Kernel(GM_ADDR x, GM_ADDR weight, GM_ADDR weightScale, GM_ADDR xScale,
                                            GM_ADDR groupList, GM_ADDR y, GM_ADDR yScale, uint64_t n, uint64_t k,
-                                           uint32_t groupNum, uint32_t baseM, uint32_t baseN, uint32_t scaleAlg)
+                                           uint32_t groupNum, uint32_t baseM, uint32_t baseN, uint32_t scaleAlg,
+                                           uint32_t outputUbBufferCount)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     AscendC::InitSocState();
@@ -136,6 +139,7 @@ __global__ __aicore__ void GmmaqA8W4Kernel(GM_ADDR x, GM_ADDR weight, GM_ADDR we
     params.scheduler.nSize = n;
     params.scheduler.mAlignment = BLOCK_CUBE;
     params.epilogue = {y, yScale, baseM, baseN, scaleAlg, 0.0F};
+    params.epilogue.outputUbBufferCount = static_cast<uint8_t>(outputUbBufferCount);
     params.ptrGroupList = groupList;
     params.groupListType = GROUP_LIST_TYPE_LENGTH;
     Op op;
@@ -162,6 +166,8 @@ struct Config {
     std::string inputDir;
     std::string outputY;
     std::string outputScale;
+    bool scalePaddingCheck;
+    uint32_t outputUbBufferCount;
 };
 
 static size_t AlignUp(size_t value, size_t alignment) { return (value + alignment - 1) / alignment * alignment; }
@@ -245,20 +251,23 @@ static void Run(const Config& config)
     ACL_CHECK(aclrtMalloc(reinterpret_cast<void**>(&yScale), yScaleBytes, ACL_MEM_MALLOC_HUGE_FIRST));
     ACL_CHECK(aclrtMemset(c, cBytes, 0, cBytes));
     ACL_CHECK(aclrtMemset(y, yBytes, 0, yBytes));
-    ACL_CHECK(aclrtMemset(yScale, yScaleBytes, 0, yScaleBytes));
+    constexpr int SCALE_PADDING_SENTINEL = 0xff;
+    ACL_CHECK(aclrtMemset(yScale, yScaleBytes, config.scalePaddingCheck ? SCALE_PADDING_SENTINEL : 0, yScaleBytes));
 
     aclrtStream stream = nullptr;
     ACL_CHECK(aclrtCreateStream(&stream));
     if constexpr (A8W4) {
         GmmaqA8W4Kernel<<<static_cast<uint32_t>(GetAicCoreNum()), 0, stream>>>(
             x, weight, weightScale, xScale, groupList, y, yScale, config.n, config.k, config.groupNum, config.baseM,
-            config.baseN, config.scaleAlg);
+            config.baseN, config.scaleAlg, config.outputUbBufferCount);
     } else {
-        GmmaqMxKernel<AType, BType, OutType><<<static_cast<uint32_t>(GetAicCoreNum()), 0, stream>>>(
+        // Keep the full N tiles and the tail on the same AIC/AIV pair for slot reuse.
+        const uint32_t blockDim = config.scalePaddingCheck ? 1U : static_cast<uint32_t>(GetAicCoreNum());
+        GmmaqMxKernel<AType, BType, OutType><<<blockDim, 0, stream>>>(
             x, weight, weightScale, xScale, groupList, c, y, yScale, config.m, config.n, config.k, config.groupNum,
             config.baseM, config.baseN, config.baseK, config.kAL1, config.kBL1, config.scaleKAL1, config.scaleKBL1,
             static_cast<uint32_t>(config.dbL0C), static_cast<uint32_t>(config.l1BufferStage), config.scaleAlg,
-            config.dstTypeMax);
+            config.dstTypeMax, config.outputUbBufferCount);
     }
     ACL_CHECK(aclrtSynchronizeStream(stream));
 
@@ -276,9 +285,15 @@ static void Run(const Config& config)
 
 static Config ParseConfig(int argc, char** argv)
 {
-    if (argc != 20) {
+    constexpr int BUFFER_COUNT_ARG = 21;
+    if (argc < 20 || argc > BUFFER_COUNT_ARG + 1) {
         throw std::invalid_argument("usage: group_num m n k base_m base_n base_k k_a_l1 k_b_l1 scale_a_l1 scale_b_l1 "
-                                    "db_l0c l1_stage dtype scale_alg dst_type_max input_dir output_y output_scale");
+                                    "db_l0c l1_stage dtype scale_alg dst_type_max input_dir output_y output_scale "
+                                    "[scale_padding_check [output_ub_buffer_count]]");
+    }
+    const std::string slots = argc > BUFFER_COUNT_ARG ? argv[BUFFER_COUNT_ARG] : "1";
+    if (slots != "1" && slots != "2") {
+        throw std::invalid_argument("output_ub_buffer_count must be 1 or 2");
     }
     Config config{static_cast<uint32_t>(std::stoul(argv[1])),
                   std::stoll(argv[2]),
@@ -298,7 +313,9 @@ static Config ParseConfig(int argc, char** argv)
                   std::stof(argv[16]),
                   argv[17],
                   argv[18],
-                  argv[19]};
+                  argv[19],
+                  argc > 20 && std::string(argv[20]) == "1",
+                  static_cast<uint32_t>(std::stoul(slots))};
     if (config.groupNum == 0 || config.m <= 0 || config.n <= 0 || config.k <= 0 || config.groupNum > 8 ||
         config.n % (config.dtype == "mxfp4_e2m1" ? 64 : 32) != 0 || config.k % 16 != 0 ||
         (config.l1BufferStage != 2 && config.l1BufferStage != 3) || config.dbL0C == 0 || config.dbL0C > 2 ||

@@ -31,20 +31,20 @@ $$
 
 ### MX A8W4权重转换流水
 
-`BlockEpilogueGeluTanhMxQuant<OutputType, float>`通过`Params`接收权重转换流水的UB输入偏移和缩放系数。
-MX A8W4 Kernel将输入偏移设为80KiB，并在GELU前乘以64恢复权重转换的数值比例。
-该路径使用普通除法计算GELU，沿用BF16舍入和MX量化组件，支持两种FP8输出。
-共享UB时，输出DMA使用独立的事件编号。Epilogue在返回前等待当前tile的输出搬运完成，随后权重转换可复用UB。
+`BlockEpilogueGeluTanhMxQuant<OutputType, float>` 通过 `Params` 接收权重转换流水的 UB 输入偏移和缩放系数。
+MX A8W4 Kernel 将输入偏移设为 80 KiB，并在 GELU 前乘以 64 恢复权重转换的数值比例。
+该路径使用普通除法计算 GELU，沿用 BF16 舍入和 MX 量化组件，支持两种 FP8 输出。
+共享 UB 时，输出 DMA 使用独立的事件编号。Epilogue 在返回前等待当前 tile 的输出搬运完成，随后权重转换可复用 UB。
 
 ## 支持范围
 
 - 输入累加类型：仅支持`float`。
 - 输出类型：`fp8_e4m3fn_t`、`fp8_e5m2_t`、`fp4x2_e2m1_t`、`fp4x2_e1m2_t`。
-- 激活函数：仅支持GELU（tanh），不支持GELU（erf）。
-- yScale类型：`fp8_e8m0_t`，以E8M0 shared exponent表示。
-- 执行位置：AIV，配合AIC:AIV = 1:2的MIX Kernel。
-- 上游Kernel：`KernelGroupedMmadWithScaleMxActivationQuant`，即GMMAQ/QGMM
-  的AIC+AIV融合路径。
+- 激活函数：仅支持 GELU（tanh），不支持 GELU（erf）。
+- yScale 类型：`fp8_e8m0_t`，以 E8M0 shared exponent 表示。
+- 执行位置：AIV，配合 AIC:AIV=1:2 的 MIX Kernel。
+- 上游 Kernel 为普通 GMMAQ 的 `KernelGroupedMmadWithScaleMxActivationQuant`
+  和带权重转换的 `GmmWeightQuantMxEpilogueKernel`。
 
 ## 动态MX量化
 
@@ -101,6 +101,25 @@ scaleN = ceil(N / 64) * 2
 地址偏移、拷贝长度和行间stride均按2个元素/字节进行换算；yScale
 仍按E8M0字节存储。
 
+FP4 的 UB 输出槽按打包后的字节数分配。当前 tile 的量化视图按
+`ceil(mSize * Align32(singleN) / 2)` 字节计算，每个槽的容量按该 AIV
+可处理的最大 tile 计算并向上对齐到 32 字节。
+
+## 模板参数
+
+~~~cpp
+template <typename DataTypeOut_, typename DataTypeIn_ = float>
+class BlockEpilogueGeluTanhMxQuant;
+~~~
+
+| 参数 | 说明 |
+|------|------|
+| `DataTypeOut_` | 量化输出类型 |
+| `DataTypeIn_` | FP32 累加类型，默认 `float` |
+
+普通 GMMAQ 的输出 `MTE3_V` 事件从 0 开始。共享 UB 时，权重 prologue
+使用事件 0–3，epilogue 的输出事件从 4 开始，事件 ID 为基址加输出槽号。
+
 ## 特殊类型别名
 
 | 类型 | 说明 |
@@ -139,19 +158,21 @@ struct Params {
     uint32_t inputUbOffset{0};
     float inputScale{1.0F};
     bool shareOutputUb{false};
+    uint8_t outputUbBufferCount{1};
 };
 ```
 
 | 参数 | 说明 |
 |------|------|
-| `yGmAddr` | 量化输出y的GM地址 |
-| `yScaleGmAddr` | E8M0 yScale的GM地址 |
-| `baseM`、`baseN` | 基础tile大小，用于UB临时空间规划 |
-| `scaleAlg` | MX scale算法，支持OCP、cuBLAS和FP4动态范围路径 |
-| `dstTypeMax` | FP4动态范围路径使用的目标dtype最大值 |
-| `inputUbOffset` | FP32累加结果的UB字节偏移 |
-| `inputScale` | GELU前施加到FP32累加结果的缩放系数 |
-| `shareOutputUb` | 启用时在当前tile写回后等待搬运完成，以便权重转换复用UB |
+| `yGmAddr` | 量化输出 y 的 GM 地址 |
+| `yScaleGmAddr` | E8M0 yScale 的 GM 地址 |
+| `baseM`、`baseN` | 基础 tile 大小，用于 UB 临时空间规划 |
+| `scaleAlg` | MX scale 算法，支持 OCP、cuBLAS 和 FP4 动态范围路径 |
+| `dstTypeMax` | FP4 动态范围路径使用的目标 dtype 最大值 |
+| `inputUbOffset` | FP32 累加结果的 UB 字节偏移 |
+| `inputScale` | GELU 前施加到 FP32 累加结果的缩放系数 |
+| `shareOutputUb` | 普通 GMMAQ 默认使用 `false`。A8W4 权重转换 kernel 初始化 epilogue 时设为 `true` |
+| `outputUbBufferCount` | 输出 UB 槽数，由调用方根据 UB 容量设置 |
 
 ## 接口
 
@@ -161,13 +182,18 @@ struct Params {
 __aicore__ inline void Init(const Params& params)
 ```
 
-仅AIV执行初始化：
+两侧都保存参数引用，AIV 另外执行以下初始化：
 
 1. 根据`DataTypeOut`设置目标类型的最大指数和默认最大值。
 2. 按最大tile规模规划输入、激活、scale、量化输出和临时UB空间。
 3. 保存y/yScale的GM基地址。
 
 AIC侧不分配和初始化epilogue的vector临时资源。
+
+### `GetAccumulatorTensor`
+
+返回 Fixpipe 写入的 FP32 UB 视图。地址由 `inputUbOffset` 指定，M 向上对齐
+到 2，N 行跨度向上对齐到 32 个元素。
 
 ### `UpdateNextProblem`
 
@@ -201,22 +227,14 @@ __aicore__ inline void operator()(const BlockShape& blockShape, const OutputOffs
 
 处理一个AIC/AIV tile：
 
-1. 两个AIV按M维均分当前tile；没有分配到有效行的AIV直接返回。
-2. 读取AIC从L0C写入UB的FP32结果。全量化使用地址0，A8W4权重转换流水使用80 KiB偏移。
-3. 计算GELU（tanh），并将激活结果转换为bf16。
-4. 按32个元素计算MX shared exponent和reciprocal scale。
-5. 将激活结果量化为FP8或FP4。
-6. 转换yScale的行布局，并将y与yScale写回GM。
+1. 两个 AIV 按 M 维拆分当前 tile。普通 GMMAQ 中，没有分到有效行的 AIV 在返回前仍会向 AIC 发一次 ACK。
+2. 从 `inputUbOffset` 读取 AIC 写入 UB 的 FP32 结果。普通 GMMAQ 默认使用 0，A8W4 权重转换流水使用 80 KiB 偏移。
+3. 计算 GELU（tanh），并将激活结果转换为 bf16。
+4. 按 32 个元素计算 MX shared exponent 和 reciprocal scale。
+5. 将激活结果量化为 FP8 或 FP4。
+6. 转换 yScale 的行布局，并将 y 与 yScale 写回 GM。
 
-## `DrainOutput`
-
-```cpp
-__aicore__ inline void DrainOutput()
-```
-
-AIV等待当前输出槽的GM搬运完成。A8W4 Kernel在权重转换重新使用这段UB前调用。
-
-## GMMAQ/QGMM组合方式
+## GMMAQ/QGMM 组合方式
 
 典型组合如下：
 
@@ -241,12 +259,14 @@ using GmmaqKernel = Blaze::Gemm::Kernel::GemmUniversal<
 
 QGMM Kernel按group list逐组更新问题形状和GM偏移：
 
-1. scheduler计算当前group的A/B/Scale/Bias输入偏移和y/yScale输出偏移。
-2. AIC使用`BlockMmad`完成MX Grouped Matmul，并通过DualDst fixpipe
-   将float L0C结果写到UB。
-3. AIC调用`NotifyVector()`，AIV调用`WaitForCube()`后执行本epilogue。
-4. AIV完成y/yScale写回后调用`NotifyCube()`，允许AIC复用UB和继续
-   下一个tile。
+1. scheduler 计算当前 group 的 A/B/Scale/Bias 输入偏移和 y/yScale 输出偏移。
+2. AIC 使用 `BlockMmad` 完成 MX Grouped Matmul，并通过 DualDst fixpipe
+   将 float L0C 结果写到 UB。
+3. AIC 调用 `NotifyVector()`，AIV 调用 `WaitForCube()` 后执行本 epilogue。
+4. 每个负责当前 tile 的 AIV 在 GELU 结束、FP32 输入 UB 已读完后调用一次
+   `NotifyCube()`。AIC 等到两个 AIV 的 ACK 后，下一块 Fixpipe 可复用该输入区。
+5. AIV 在 Quant 前等待所选输出槽的上一轮 MTE3 搬运完成，再执行 Quant 和
+   y/yScale 写回。Quant 从独立的 BF16 激活区读取，可以和下一块 Fixpipe 重叠。
 
 对应的上游实现为：
 
@@ -272,8 +292,11 @@ QGMM Kernel按group list逐组更新问题形状和GM偏移：
   ceil(baseM / 2) * baseN <= 128 * 256
   ```
 
-- AIC写入UB的float行跨度按`Align32(N)`，M方向按2对齐。
-- N维量化以32个元素为基本归约粒度，yScale以64个N元素为地址
+- `Init()` 检查 `baseN` 的对齐要求。FP8 输出时，`baseN` 须为 32 的正整数倍；FP4 输出时，须为 64 的正整数倍。
+- AIC 写入 UB 的 FP32 行跨度按 `Align32(singleN)`，M 方向按 2 对齐。
+- 当前 FP4 直接搬出要求调用方保证输出 tile 的起始列按 64 个元素对齐，
+  `singleN`（含尾块）为 64 的倍数，使打包后的 UB 行距按 32 字节对齐。
+- N 维量化以 32 个元素为基本归约粒度，yScale 以 64 个 N 元素为地址
   粒度。
 
 ### Group与tail约束
@@ -286,9 +309,13 @@ QGMM Kernel按group list逐组更新问题形状和GM偏移：
 
 ### AIC/AIV同步约束
 
-- AIV必须在读取UB前等待AIC完成L0C→UB。
-- AIV完成y/yScale写回后必须通知AIC，AIC才能复用UB。
-- Kernel的`BlockMmad`必须使用支持DualDst的ActivationQuant
+- AIV 必须在读取 UB 前等待 AIC 完成 L0C→UB。
+- 普通 GMMAQ 依赖每个 AIV 在读完 FP32 累加器后发一次 ACK。下一块 Fixpipe
+  只复用 FP32 输入区域，BF16 激活区、量化输出槽和 Scale 临时区须与该区域分开。
+- A8W4 共享路径由上游 kernel 负责共享区握手。Epilogue 在 GELU 前等待所选
+  输出槽可用，并在返回前等待当前 y/yScale 的 MTE3 搬运完成，随后权重
+  prologue 才能复用共享 UB。该路径使用自己的握手事件。
+- Kernel 的 `BlockMmad` 必须使用支持 DualDst 的 ActivationQuant
   dispatch policy。
 
 ## 与QBMMAQ Epilogue的关系

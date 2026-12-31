@@ -449,9 +449,10 @@ private:
                 isVecSetSyncCom_ = true;
                 if ASCEND_IS_AIV {
                     Sync::WaitForCube();
+                    // The epilogue must ACK each tile once per AIV sub-block after its last read of the input UB.
+                    // Sub-blocks that skip the tile must still ACK before returning.
                     epilogueOp_({blockM, blockN, static_cast<int64_t>(0), static_cast<int64_t>(0)},
                                 {blockInfo.outputOffsets.outputOffset, blockInfo.outputOffsets.outputScaleOffset});
-                    Sync::NotifyCube();
                 }
             } else {
                 auto gmBlockC = gmC.slice(asc::te::make_coord(mPos, nPos), asc::te::make_shape(blockM, blockN));

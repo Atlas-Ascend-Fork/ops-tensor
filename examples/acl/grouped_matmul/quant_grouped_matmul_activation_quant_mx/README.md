@@ -17,11 +17,12 @@ Grouped MX MatMul -> GeluTanh 激活 -> MX 动态量化 -> Y/YScale 输出
 
 ## 支持场景
 
-当前样例覆盖以下MXFP8/MXFP4场景：
+当前样例覆盖以下场景：
 
-- MXFP8 E4M3输入和WeightNZ，`scaleAlg=1`，输出MXFP8 E4M3；
-- MXFP4 E2M1输入和WeightNZ，`scaleAlg=2`，输出MXFP4 E2M1；
-- 单group、双group、四group的M轴分组；
+- MXFP8 E4M3 输入和 WeightNZ，常规用例使用 `scaleAlg=1`，YScale 尾块补零用例使用 `scaleAlg=0`，输出 MXFP8 E4M3；
+- MXFP4 E2M1 输入和 WeightNZ，`scaleAlg=2`，输出 MXFP4 E2M1；
+- MXA8W4 E4M3/E2M1 输入和转置 WeightNZ，`scaleAlg=0`，输出 MXFP8 E4M3；
+- 单 group、双 group、四 group 的 M 轴分组；
 - `dbL0C=1/2`；
 - `l1BufferStage=2/3`；
 - MXFP4 `dstTypeMax=0/6/9/12`；
@@ -29,32 +30,55 @@ Grouped MX MatMul -> GeluTanh 激活 -> MX 动态量化 -> Y/YScale 输出
 
 样例固定使用以下布局和参数，生产代码及Kernel UT覆盖更多组合：
 
-- A使用ND布局，按M轴分组（`groupType=0`）；
-- Weight使用单张量FRACTAL_NZ布局（`singleW=1`）；
-- `groupListType=1`，CSV中的`groupList`填每个group的M长度；
-- 激活函数固定为`gelu_tanh`，偏置关闭；
-- K为64，MXFP8的N为32的倍数，MXFP4的N为64的倍数；
-- 为匹配当前Ascend950 Blaze tile约束，`baseM`使用不小于16的值；
-- 当前数据生成脚本采用全零payload和E8M0 scale = 1，便于对比Y/YScale的字节级golden。
+- A 使用 ND 布局，按 M 轴分组（`groupType=0`）；
+- Weight 使用单张量 FRACTAL_NZ 布局（`singleW=1`）；
+- `groupListType=1`，CSV 中的 `groupList` 填每个 group 的 M 长度；
+- 激活函数固定为 `gelu_tanh`，偏置关闭；
+- MXFP8 的 N 为 32 的倍数，MXFP4 输出的 N 为 64 的倍数。MXA8W4 的 N 和 K 为 128 的倍数；
+- 为匹配当前 Ascend950 Blaze tile 约束，`baseM` 使用不小于 16 的值；
+- 所有用例的输入和权重 scale 均为 E8M0 格式，取值为 1。
 
-## CSV字段
+当前 CSV 用例中，数据生成脚本按以下方式构造输入和权重：
+
+| 场景 | K | 输入 X | 权重 |
+| --- | --- | --- | --- |
+| 常规 MXFP8 和 MXFP4 | 64 | 全 0 | 全 0 |
+| MXFP8 YScale 尾块补零（`scalePaddingCheck=1`） | 128 | 全 1 | 全 1 |
+| MXA8W4 | 128 | 全 1 | 沿 N 维按列交替取 0.5 和 1 |
+
+## UB 与同步
+
+普通 MX 的 epilogue 参数 `shareOutputUb` 默认为 `false`。GELU 最后一次读取 FP32
+累加器后，每个 AIV 向 AIC 发一次 ACK，再在 Quant 前等待输出槽可用。下一块
+Fixpipe 可复用 FP32 输入区，Quant 使用独立的 BF16 激活区。
+
+MXA8W4 kernel 初始化 epilogue 时将 `shareOutputUb` 设为 `true`。权重 prologue 使用 `MTE3_V`
+事件 0–3，epilogue 的输出事件从 4 起。共享区由权重转换 kernel 的握手管理，
+epilogue 在返回前等待本 tile 的 Y/YScale 搬出完成。
+
+FP4 输出每字节打包两个元素。配置 FP4 输出用例时，`baseN` 和实际输出 tile 的
+N 宽度（含尾块）使用 64 的倍数，使打包后的行距按 32 字节对齐。
+
+## CSV 字段
 
 测试用例定义在`quant_grouped_matmul_activation_quant_mx.csv`中：
 
 | 字段 | 含义 |
 | --- | --- |
 | `caseName` | 用例名称 |
-| `groupNum` | group数量 |
-| `m/n/k` | 每个group的矩阵M/N/K |
-| `baseM/baseN/baseK` | L0计算块大小 |
-| `kAL1/kBL1` | A、B在L1中的K切分 |
-| `scaleKAL1/scaleKBL1` | ScaleA、ScaleB在L1中的K切分 |
-| `dbL0C` | L0C buffer数量，支持1或2 |
-| `l1BufferStage` | L1 buffer数量，支持2或3 |
-| `dtype` | `mxfp8_e4m3`或`mxfp4_e2m1` |
-| `scaleAlg` | MX量化算法，FP8使用1，FP4 E2M1使用2 |
-| `dstTypeMax` | FP4动态量化的目标类型最大值，样例覆盖0、6、9、12 |
-| `groupList` | Length类型的group列表，以分号分隔 |
+| `groupNum` | group 数量 |
+| `m/n/k` | 每个 group 的矩阵 M/N/K |
+| `baseM/baseN/baseK` | L0 计算块大小 |
+| `kAL1/kBL1` | A、B 在 L1 中的 K 切分 |
+| `scaleKAL1/scaleKBL1` | ScaleA、ScaleB 在 L1 中的 K 切分 |
+| `dbL0C` | L0C buffer 数量，支持 1 或 2 |
+| `l1BufferStage` | L1 buffer 数量，支持 2 或 3 |
+| `dtype` | `mxfp8_e4m3`、`mxfp4_e2m1` 或 `mxa8w4_e2m1` |
+| `scaleAlg` | MXFP8 尾块补零用例和 MXA8W4 使用 0，常规 MXFP8 使用 1，MXFP4 E2M1 使用 2 |
+| `dstTypeMax` | FP4 动态量化的目标类型最大值，样例覆盖 0、6、9、12 |
+| `groupList` | Length 类型的 group 列表，以分号分隔 |
+| `scalePaddingCheck` | 设为 1 时检查 YScale 尾块补零 |
+| `outputUbBufferCount` | Y 和 YScale 的 UB 输出槽数，1 为单缓冲，2 为双缓冲，与 `dbL0C` 独立 |
 
 ## 编译和运行
 

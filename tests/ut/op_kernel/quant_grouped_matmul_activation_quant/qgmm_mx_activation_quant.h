@@ -51,8 +51,8 @@ struct QgmmMxActivationQuantTypes {
 namespace GMMAQUT {
 // The host-side kernel UT is compiled by the system C++ compiler. Expanding the production epilogue's
 // device-only MicroAPI Cast instructions in that compiler is unsupported and triggers a GCC 14 ICE. Keep the
-// production epilogue in QgmmMxActivationQuantTypes for assembly-contract checks, and use this no-op epilogue only
-// for KERNEL_RUN_KF smoke execution of the real grouped scheduler, BlockMmad, and kernel control flow.
+// production epilogue in QgmmMxActivationQuantTypes for assembly-contract checks, and use this synchronization-only
+// epilogue for KERNEL_RUN_KF smoke execution of the real grouped scheduler, BlockMmad, and kernel control flow.
 template <typename DataTypeOut_, typename DataTypeIn_ = float>
 class KernelSmokeEpilogue {
 public:
@@ -83,7 +83,7 @@ public:
     }
     __aicore__ inline void UpdateGlobalAddr(const OutputOffsets&) {}
     __aicore__ inline void UpdateNextProblem(const ProblemShape&) {}
-    __aicore__ inline void operator()(const BlockShape&, const OutputOffsets&) {}
+    __aicore__ inline void operator()(const BlockShape&, const OutputOffsets&) { Blaze::Gemm::Sync::NotifyCube(); }
 };
 
 template <typename AType_, typename BType_, typename OutputType_, typename LayoutB_>

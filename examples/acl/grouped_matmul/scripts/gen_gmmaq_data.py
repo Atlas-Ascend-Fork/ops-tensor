@@ -26,6 +26,7 @@ _FP4_VALUES_PER_BYTE = 2
 _MX_SCALE_BLOCK = 64
 _MX_SCALE_PAIR = 2
 _A8W4_GOLDEN_K = 128
+_SCALE_PADDING_GOLDEN_K = 128
 _A8W4_N_ALIGNMENT = 128
 _ALTERNATING_COLUMN_PERIOD = 2
 _E4M3FN_ONE = 0x38
@@ -56,6 +57,7 @@ def main():
     )
     parser.add_argument("--group-list", required=True)
     parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--scale-padding-check", type=int, choices=(0, 1), default=0)
     args = parser.parse_args()
 
     if min(args.group_num, args.m, args.n, args.k) <= 0:
@@ -70,6 +72,14 @@ def main():
     c0 = _FP4_NZ_C0 if args.dtype == "mxfp4_e2m1" else _FP8_NZ_C0
     if args.n % c0 != 0:
         raise ValueError(f"N must be a multiple of {c0} for this fixed NZ example")
+    if args.scale_padding_check and (
+        args.dtype != "mxfp8_e4m3"
+        or args.k != _SCALE_PADDING_GOLDEN_K
+        or args.n % _MX_SCALE_BLOCK != c0
+    ):
+        raise ValueError(
+            "scale padding check requires MXFP8, K=128 and an odd number of N32 scale groups"
+        )
 
     group_list = np.asarray(
         [int(value) for value in args.group_list.split(";")], dtype=np.int64
@@ -94,7 +104,9 @@ def main():
     scale_n = mx_scale_elements(args.n)
 
     np.full(
-        args.group_num * value_bytes, _E4M3FN_ONE if a8w4 else 0, dtype=np.uint8
+        args.group_num * value_bytes,
+        _E4M3FN_ONE if a8w4 or args.scale_padding_check else 0,
+        dtype=np.uint8,
     ).tofile(os.path.join(args.output_dir, "input_x.bin"))
     if a8w4:
         # C0=32 packs 16 bytes per K32 row. Alternate 0.5 and 1.0 across N.
@@ -114,7 +126,11 @@ def main():
             ),
         )
     else:
-        weight_nz = np.zeros(args.group_num * weight_bytes, dtype=np.uint8)
+        weight_nz = np.full(
+            args.group_num * weight_bytes,
+            _E4M3FN_ONE if args.scale_padding_check else 0,
+            dtype=np.uint8,
+        )
     weight_nz.tofile(os.path.join(args.output_dir, "input_weight.bin"))
     np.full(args.group_num * args.m * scale_k, _E8M0_ONE, dtype=np.uint8).tofile(
         os.path.join(args.output_dir, "x_scale.bin")
@@ -136,13 +152,24 @@ def main():
         y_columns = np.where(even_columns, _E4M3FN_128, _E4M3FN_256).astype(np.uint8)
         golden_y = np.broadcast_to(y_columns, (args.group_num, args.m, args.n))
     else:
-        golden_y = np.zeros(output_bytes, dtype=np.uint8)
+        golden_y = np.full(
+            output_bytes,
+            _E4M3FN_256 if args.scale_padding_check else 0,
+            dtype=np.uint8,
+        )
     golden_y.tofile(os.path.join(args.output_dir, "golden_y.bin"))
     # A zero activation has exponent zero; the MX epilogue emits the minimum
     # E8M0 exponent for this empty dynamic range.
-    np.full(
-        args.group_num * args.m * scale_n, _E8M0_HALF if a8w4 else 0, dtype=np.uint8
-    ).tofile(os.path.join(args.output_dir, "golden_y_scale.bin"))
+    golden_scale = np.full(
+        (args.group_num * args.m, scale_n),
+        _E8M0_HALF if a8w4 or args.scale_padding_check else 0,
+        dtype=np.uint8,
+    )
+    if args.scale_padding_check:
+        # All-one operands give 128 after GEMM and GELU. The OCP scale
+        # is 2^-1 for each valid group, leaving one zero padding byte per row.
+        golden_scale[:, -1] = 0
+    golden_scale.tofile(os.path.join(args.output_dir, "golden_y_scale.bin"))
 
 
 if __name__ == "__main__":
